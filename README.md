@@ -155,3 +155,9 @@ This project is an independent reverse-engineering and static-recompilation rese
 
 - This repository contains **zero** copyrighted Nintendo code, game assets, shaders, textures, audio, save files, or decryption keys.
 - Building or running the recompiled output requires a legally obtained copy of *Animal Crossing: New Horizons* (Nintendo Switch v1.0.0) dumped from your own hardware, along with your own Wii U console keys if packaging WUP installers.
+
+## License
+
+Released under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).
+
+This software is provided **"AS IS"**, without warranty of any kind, express or implied. The entire risk as to the quality, performance, and use of the software is with you (see Sections 15–16 of [LICENSE](LICENSE)).
