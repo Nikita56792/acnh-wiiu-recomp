@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""Unicorn AArch64 vs host-compiled C exact differential verification suite for Tier-14
+Wait-Wall Terminator HLEs (runtime/hle/game_hot_hle_t14_wait.c):
+
+   1. 0x031fe930  mc::JobPool::waitAll
+   2. 0x031ff560  mc::JobPool::dequeue
+   3. 0x031fedf0  mc::JobPool::updateDoneEvents
+   4. 0x03200b70  mc::Job::request
+   5. 0x015397c0  FieldRenderCache Pass 1
+   6. 0x01539890  FieldRenderCache Pass 2
+
+Runs Unicorn UC_ARCH_ARM64 directly on the real ACNH v1.0.0 `main` NSO binary bytes and compares:
+  - Exact mocked virtual/external call sequences (target PC, arguments)
+  - Exact guest memory mutations (byte-for-byte over all touched regions)
+  - Exact return values (x0 where non-void)
+  - Strict ABI preservation of ALL callee-saved registers (x19..x29, x30, sp)
+"""
+import ctypes
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_ALL, UC_HOOK_CODE
+from unicorn.arm64_const import (
+    UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+    UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7,
+    UC_ARM64_REG_X19, UC_ARM64_REG_X20, UC_ARM64_REG_X21, UC_ARM64_REG_X22,
+    UC_ARM64_REG_X23, UC_ARM64_REG_X24, UC_ARM64_REG_X25, UC_ARM64_REG_X26,
+    UC_ARM64_REG_X27, UC_ARM64_REG_X28, UC_ARM64_REG_X29, UC_ARM64_REG_X30,
+    UC_ARM64_REG_SP, UC_ARM64_REG_PC, UC_ARM64_REG_TPIDRRO_EL0, UC_ARM64_REG_CPACR_EL1,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools" / "recomp"))
+from nso import Nso, R_AARCH64_RELATIVE
+
+MAIN_NSO_CANDIDATES = [
+    ROOT / "build" / "title" / "content" / "exefs" / "main",
+    Path("../game/decrypted/"
+         "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"),
+]
+
+MAIN_BASE  = 0x01000000
+RET_LR     = 0x00800000
+STUB_BASE  = 0x00810000
+TLS_PAGE   = 0x04B40000
+STACK_BASE = 0x06300000
+STACK_SIZE = 0x00020000
+HEAP_BASE  = 0x06400000
+HEAP_SIZE  = 0x00200000
+ARENA_SIZE = 0x06600000
+
+ARM64_RET_INSN = struct.pack("<I", 0xD65F03C0)
+
+CALLEE_SAVED_REGS = [
+    ("x19", 19, UC_ARM64_REG_X19),
+    ("x20", 20, UC_ARM64_REG_X20),
+    ("x21", 21, UC_ARM64_REG_X21),
+    ("x22", 22, UC_ARM64_REG_X22),
+    ("x23", 23, UC_ARM64_REG_X23),
+    ("x24", 24, UC_ARM64_REG_X24),
+    ("x25", 25, UC_ARM64_REG_X25),
+    ("x26", 26, UC_ARM64_REG_X26),
+    ("x27", 27, UC_ARM64_REG_X27),
+    ("x28", 28, UC_ARM64_REG_X28),
+    ("x29", 29, UC_ARM64_REG_X29),
+    ("x30", 30, UC_ARM64_REG_X30),
+]
+
+
+class V128(ctypes.Structure):
+    _fields_ = [("b", ctypes.c_uint8 * 16)]
+
+
+class Cpu(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_uint64 * 32),
+        ("sp", ctypes.c_uint64),
+        ("pc", ctypes.c_uint64),
+        ("nzcv", ctypes.c_uint64),
+        ("tpidr", ctypes.c_uint64),
+        ("tpidrro", ctypes.c_uint64),
+        ("excl_addr", ctypes.c_uint64),
+        ("excl_val", ctypes.c_uint64),
+        ("mem", ctypes.c_void_p),
+        ("thread", ctypes.c_void_p),
+        ("fpcr", ctypes.c_uint64),
+        ("fpsr", ctypes.c_uint64),
+        ("_pad_v", ctypes.c_uint64),
+        ("v", V128 * 32),
+    ]
+
+
+GUEST_CALL_CB = ctypes.CFUNCTYPE(None, ctypes.POINTER(Cpu), ctypes.c_uint64)
+
+
+def find_main_nso() -> Path:
+    for p in MAIN_NSO_CANDIDATES:
+        if p.exists():
+            return p
+    raise FileNotFoundError(f"Could not find main NSO in {MAIN_NSO_CANDIDATES}")
+
+
+def load_relocated_nso(path: Path, base: int) -> bytearray:
+    nso = Nso(str(path))
+    img = bytearray(nso.image)
+    for off, rtype, sym, addend in nso.relocs:
+        if rtype == R_AARCH64_RELATIVE:
+            struct.pack_into("<Q", img, off, (base + addend) & 0xFFFFFFFFFFFFFFFF)
+    return img
+
+
+def compile_host_lib(tmpdir: Path):
+    shim_c = tmpdir / "t14_test_shim.c"
+    shim_c.write_text(
+        '#include <stdint.h>\n'
+        '#include "cpu.h"\n'
+        '#include "game_hot_hle_t14_wait.h"\n'
+        'typedef void (*GuestCallFn)(Cpu *c, uint64_t addr);\n'
+        'static GuestCallFn g_cb = 0;\n'
+        'void set_guest_call_cb(GuestCallFn fn) { g_cb = fn; }\n'
+        'void guest_call(Cpu *c, uint64_t addr) { if (g_cb) g_cb(c, addr); }\n'
+        'uint32_t test_entry_count(void) { uint32_t n = 0; game_hot_hle_t14_wait_entries(&n); return n; }\n'
+        'uint32_t test_export_count(void) { return g_game_hot_hle_t14_wait_count; }\n'
+        'uint32_t test_entry_pc(uint32_t idx) {\n'
+        '    uint32_t n = 0;\n'
+        '    const GameHotHleEntry *e = game_hot_hle_t14_wait_entries(&n);\n'
+        '    return (idx < n) ? e[idx].guest_pc : 0u;\n'
+        '}\n'
+        'int test_call_pc(Cpu *c, uint32_t pc) {\n'
+        '    uint32_t n = 0;\n'
+        '    const GameHotHleEntry *e = game_hot_hle_t14_wait_entries(&n);\n'
+        '    for (uint32_t i = 0; i < n; i++) {\n'
+        '        if (e[i].guest_pc == pc) { e[i].fn(c); return 1; }\n'
+        '    }\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    so_path = tmpdir / "libt14_wait_test.so"
+    cmd = [
+        "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-DGAME_HOT_HLE_STANDALONE",
+        f"-I{ROOT / 'runtime' / 'include'}",
+        str(ROOT / "runtime" / "hle" / "game_hot_hle_t14_wait.c"),
+        str(shim_c),
+        "-o", str(so_path),
+    ]
+    subprocess.run(cmd, check=True)
+    lib = ctypes.CDLL(str(so_path))
+    lib.set_guest_call_cb.argtypes = [GUEST_CALL_CB]
+    lib.test_entry_count.restype = ctypes.c_uint32
+    lib.test_export_count.restype = ctypes.c_uint32
+    lib.test_entry_pc.argtypes = [ctypes.c_uint32]
+    lib.test_entry_pc.restype = ctypes.c_uint32
+    lib.test_call_pc.argtypes = [ctypes.POINTER(Cpu), ctypes.c_uint32]
+    lib.test_call_pc.restype = ctypes.c_int
+    return lib
+
+
+class MemCtx:
+    def get_x(self, i: int) -> int: raise NotImplementedError
+    def set_x(self, i: int, val: int): raise NotImplementedError
+    def r8(self, a: int) -> int: raise NotImplementedError
+    def r32(self, a: int) -> int: raise NotImplementedError
+    def r64(self, a: int) -> int: raise NotImplementedError
+    def w8(self, a: int, v: int): raise NotImplementedError
+    def w32(self, a: int, v: int): raise NotImplementedError
+    def w64(self, a: int, v: int): raise NotImplementedError
+
+
+class UcMemCtx(MemCtx):
+    X_REGS = [
+        UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+        UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7,
+    ]
+    def __init__(self, mu: Uc):
+        self.mu = mu
+    def get_x(self, i: int) -> int:
+        return self.mu.reg_read(self.X_REGS[i])
+    def set_x(self, i: int, val: int):
+        self.mu.reg_write(self.X_REGS[i], val & 0xFFFFFFFFFFFFFFFF)
+    def r8(self, a: int) -> int:
+        return self.mu.mem_read(a, 1)[0]
+    def r32(self, a: int) -> int:
+        return struct.unpack("<I", self.mu.mem_read(a, 4))[0]
+    def r64(self, a: int) -> int:
+        return struct.unpack("<Q", self.mu.mem_read(a, 8))[0]
+    def w8(self, a: int, v: int):
+        self.mu.mem_write(a, bytes([v & 0xFF]))
+    def w32(self, a: int, v: int):
+        self.mu.mem_write(a, struct.pack("<I", v & 0xFFFFFFFF))
+    def w64(self, a: int, v: int):
+        self.mu.mem_write(a, struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF))
+
+
+class HostMemCtx(MemCtx):
+    def __init__(self, cpu_ptr, arena: bytearray):
+        self.c = cpu_ptr.contents
+        self.arena = arena
+    def get_x(self, i: int) -> int:
+        return int(self.c.x[i])
+    def set_x(self, i: int, val: int):
+        self.c.x[i] = val & 0xFFFFFFFFFFFFFFFF
+    def r8(self, a: int) -> int:
+        return self.arena[a]
+    def r32(self, a: int) -> int:
+        return struct.unpack_from("<I", self.arena, a)[0]
+    def r64(self, a: int) -> int:
+        return struct.unpack_from("<Q", self.arena, a)[0]
+    def w8(self, a: int, v: int):
+        self.arena[a] = v & 0xFF
+    def w32(self, a: int, v: int):
+        struct.pack_into("<I", self.arena, a, v & 0xFFFFFFFF)
+    def w64(self, a: int, v: int):
+        struct.pack_into("<Q", self.arena, a, v & 0xFFFFFFFFFFFFFFFF)
+
+
+class DifferentialRunner:
+    def __init__(self, nso_img: bytearray, lib):
+        self.lib = lib
+        self.nso_size = len(nso_img)
+        self.base_arena = bytearray(ARENA_SIZE)
+        self.base_arena[MAIN_BASE:MAIN_BASE + self.nso_size] = nso_img
+
+        self.mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        self.mu.reg_write(UC_ARM64_REG_CPACR_EL1, 3 << 20)
+        self.mu.mem_map(RET_LR, 0x00020000, UC_PROT_ALL)
+        self.mu.mem_write(RET_LR, ARM64_RET_INSN)
+        nso_map_size = (self.nso_size + 0xFFF) & ~0xFFF
+        self.mu.mem_map(MAIN_BASE, nso_map_size, UC_PROT_ALL)
+        self.mu.mem_write(MAIN_BASE, bytes(nso_img))
+        self.mu.mem_map(TLS_PAGE, 0x00010000, UC_PROT_ALL)
+        self.mu.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_ALL)
+        self.mu.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
+
+        self.active_uc_stubs = {}
+        self.mu.hook_add(UC_HOOK_CODE, self._uc_code_hook)
+
+        self.active_host_stubs = {}
+        self.active_host_arena = None
+        self._cb_ref = GUEST_CALL_CB(self._host_guest_call)
+        self.lib.set_guest_call_cb(self._cb_ref)
+
+        self.dirty_writes = []
+
+    def _uc_code_hook(self, mu: Uc, addr: int, size: int, user_data):
+        fn = self.active_uc_stubs.get(addr)
+        if fn is not None:
+            fn(UcMemCtx(mu), addr)
+            lr = mu.reg_read(UC_ARM64_REG_X30)
+            mu.reg_write(UC_ARM64_REG_PC, lr)
+
+    def _host_guest_call(self, cpu_ptr, addr: int):
+        fn = self.active_host_stubs.get(int(addr))
+        if fn is None:
+            raise AssertionError(f"Unexpected host guest_call to 0x{int(addr):08x}")
+        fn(HostMemCtx(cpu_ptr, self.active_host_arena), int(addr))
+
+    def reset_heap(self):
+        self.dirty_writes.clear()
+
+    def w8(self, a: int, v: int):
+        self.dirty_writes.append((a, bytes([v & 0xFF])))
+    def w32(self, a: int, v: int):
+        self.dirty_writes.append((a, struct.pack("<I", v & 0xFFFFFFFF)))
+    def w64(self, a: int, v: int):
+        self.dirty_writes.append((a, struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF)))
+
+    def run_diff(self, pc: int, args_x=(), stubs=None, check_mem=(), check_ret_x0=False, label=""):
+        stubs = stubs or {}
+        arena = bytearray(self.base_arena)
+        for a, data in self.dirty_writes:
+            arena[a:a + len(data)] = data
+
+        # Restore touched regions in Unicorn
+        self.mu.mem_write(HEAP_BASE, b"\x00" * 0x40000)
+        self.mu.mem_write(STACK_BASE + STACK_SIZE - 0x2000, b"\x00" * 0x2000)
+        self.mu.mem_write(TLS_PAGE, b"\x00" * 0x2000)
+        saved_nso_writes = []
+        for a, data in self.dirty_writes:
+            if MAIN_BASE <= a < MAIN_BASE + self.nso_size:
+                saved_nso_writes.append((a, bytes(self.base_arena[a:a + len(data)])))
+            self.mu.mem_write(a, data)
+
+        # Ensure stub addresses in STUB_BASE have valid instructions for Unicorn hook
+        for sa in stubs.keys():
+            if STUB_BASE <= sa < STUB_BASE + 0x10000:
+                self.mu.mem_write(sa, ARM64_RET_INSN)
+
+        init_sp = STACK_BASE + STACK_SIZE - 0x400
+        sentinels = {i: 0xDEADBEEF00000000 | (i << 8) | 0xA5 for _, i, _ in CALLEE_SAVED_REGS}
+        sentinels[30] = RET_LR
+
+        # ---- Run Unicorn AArch64 ----
+        uc_log = []
+        self.active_uc_stubs = {addr: factory(uc_log) for addr, factory in stubs.items()}
+        self.mu.reg_write(UC_ARM64_REG_SP, init_sp)
+        self.mu.reg_write(UC_ARM64_REG_TPIDRRO_EL0, TLS_PAGE)
+        for _, idx, ucreg in CALLEE_SAVED_REGS:
+            self.mu.reg_write(ucreg, sentinels[idx])
+        for i in range(8):
+            self.mu.reg_write(UcMemCtx.X_REGS[i], args_x[i] if i < len(args_x) else 0)
+
+        self.mu.emu_start(pc, RET_LR, timeout=5_000_000, count=200_000)
+        uc_x0 = self.mu.reg_read(UC_ARM64_REG_X0)
+        uc_sp = self.mu.reg_read(UC_ARM64_REG_SP)
+        assert uc_sp == init_sp, f"[{label}] Unicorn SP mismatch: 0x{uc_sp:x} != 0x{init_sp:x}"
+        uc_mem = [(a, bytes(self.mu.mem_read(a, sz))) for a, sz in check_mem]
+
+        # Restore any NSO bytes touched by dirty_writes or execution
+        for a, orig in saved_nso_writes:
+            self.mu.mem_write(a, orig)
+
+        # ---- Run Host C HLE ----
+        host_log = []
+        self.active_host_stubs = {addr: factory(host_log) for addr, factory in stubs.items()}
+        self.active_host_arena = arena
+        buf = (ctypes.c_uint8 * len(arena)).from_buffer(arena)
+        cpu = Cpu()
+        cpu.mem = ctypes.addressof(buf)
+        cpu.sp = init_sp
+        cpu.tpidrro = TLS_PAGE
+        for _, idx, _ in CALLEE_SAVED_REGS:
+            cpu.x[idx] = sentinels[idx]
+        for i, val in enumerate(args_x):
+            cpu.x[i] = val & 0xFFFFFFFFFFFFFFFF
+
+        ok = self.lib.test_call_pc(ctypes.byref(cpu), pc)
+        assert ok == 1, f"HLE 0x{pc:08x} not found in table"
+
+        # Verify strict ABI callee-saved register preservation
+        assert int(cpu.sp) == init_sp, f"[{label}] Host SP corrupted: 0x{int(cpu.sp):x} != 0x{init_sp:x}"
+        for name, idx, _ in CALLEE_SAVED_REGS:
+            assert int(cpu.x[idx]) == sentinels[idx], (
+                f"[{label}] Host {name} corrupted: 0x{int(cpu.x[idx]):x} != 0x{sentinels[idx]:x}"
+            )
+
+        # Compare call logs
+        assert host_log == uc_log, (
+            f"[{label}] Call trace mismatch!\n  Host: {host_log}\n  UC:   {uc_log}"
+        )
+        if check_ret_x0:
+            assert int(cpu.x[0]) == uc_x0, (
+                f"[{label}] x0 mismatch: host=0x{int(cpu.x[0]):x} uc=0x{uc_x0:x}"
+            )
+        for (a, uc_bytes), (_, sz) in zip(uc_mem, check_mem):
+            host_bytes = bytes(arena[a:a + sz])
+            if host_bytes != uc_bytes:
+                for off in range(sz):
+                    if host_bytes[off] != uc_bytes[off]:
+                        raise AssertionError(
+                            f"[{label}] Mem diff at 0x{a+off:08x} (+0x{off:x}): "
+                            f"host=0x{host_bytes[off]:02x} uc=0x{uc_bytes[off]:02x}"
+                        )
+
+
+# ============================================================================
+# Site 1 Tests: 0x031fe930, 0x031ff560, 0x031fedf0, 0x03200b70
+# ============================================================================
+
+def test_01_jobpool_waitall(r: DifferentialRunner, rng: random.Random):
+    """0x031fe930: mc::JobPool::waitAll."""
+    cnt = 0
+    pool    = HEAP_BASE + 0x1000
+    vtbl    = HEAP_BASE + 0x1400
+    warr    = HEAP_BASE + 0x1500
+    w0, w1  = HEAP_BASE + 0x1600, HEAP_BASE + 0x1800
+    buckets = HEAP_BASE + 0x1A00
+    fn_lk   = STUB_BASE + 0x100
+    fn_ulk  = STUB_BASE + 0x110
+
+    for lock_flag in (0, 1):
+        for nworkers, paused_mask in ((0, 0), (2, 0b11), (2, 0b01), (2, 0b00)):
+            for b_case in (0, 1, 2):
+                r.reset_heap()
+                r.w64(vtbl + 0x20, fn_lk)
+                r.w64(vtbl + 0x28, fn_ulk)
+                r.w64(pool, vtbl)
+                r.w8(pool + 8, lock_flag)
+                r.w32(pool + 0x68, nworkers)
+                r.w64(pool + 0x70, warr)
+                r.w64(warr + 0, w0)
+                r.w64(warr + 8, w1)
+                r.w32(pool + 0x28, 3)
+                r.w64(pool + 0x30, buckets)
+                if b_case == 1:
+                    # Paused but empty bucket -> still waits
+                    r.w8(buckets + 0x40, 1)
+                    r.w64(buckets + 0x48, 0)
+                elif b_case == 2:
+                    # Paused and non-empty bucket -> early return
+                    r.w8(buckets + 0x80, 1)
+                    r.w64(buckets + 0x88, HEAP_BASE + 0x3000)
+
+                def mk_void(tag):
+                    def factory(log):
+                        def fn(ctx: MemCtx, pc: int):
+                            log.append((tag, ctx.get_x(0)))
+                        return fn
+                    return factory
+
+                def mk_paused(pm):
+                    def factory(log):
+                        def fn(ctx: MemCtx, pc: int):
+                            w = ctx.get_x(0)
+                            rv = ((pm >> (0 if w == w0 else 1)) & 1)
+                            log.append(("is_paused", w, rv))
+                            ctx.set_x(0, rv)
+                        return fn
+                    return factory
+
+                r.run_diff(
+                    0x031FE930, args_x=(pool,),
+                    stubs={
+                        fn_lk:      mk_void("lock"),
+                        fn_ulk:     mk_void("unlock"),
+                        0x031FFDC0: mk_paused(paused_mask),
+                        0x029A27D0: mk_void("ev_wait"),
+                    },
+                    check_mem=[(pool, 0x100)],
+                    label=f"031fe930_lf{lock_flag}_nw{nworkers}_pm{paused_mask}_bc{b_case}",
+                )
+                cnt += 1
+    return cnt
+
+
+def test_02_jobpool_dequeue(r: DifferentialRunner, rng: random.Random):
+    """0x031ff560: mc::JobPool::dequeue."""
+    cnt = 0
+    pool    = HEAP_BASE + 0x2000
+    vtbl    = HEAP_BASE + 0x2400
+    warr    = HEAP_BASE + 0x2500
+    w0, w1  = HEAP_BASE + 0x2600, HEAP_BASE + 0x2800
+    buckets = HEAP_BASE + 0x2A00
+    out_va  = HEAP_BASE + 0x2F00
+    sorter  = HEAP_BASE + 0x3000
+    s_vtbl  = HEAP_BASE + 0x3100
+    j0, j1, j2 = HEAP_BASE + 0x3200, HEAP_BASE + 0x3400, HEAP_BASE + 0x3600
+    fn_lk   = STUB_BASE + 0x200
+    fn_ulk  = STUB_BASE + 0x210
+    fn_sort = STUB_BASE + 0x220
+    list_off = 0x48
+
+    # Case A: empty queue (running=0 signals event; running=1 does not)
+    for lock_flag in (0, 1):
+        for running in (0, 1):
+            r.reset_heap()
+            r.w64(vtbl + 0x20, fn_lk)
+            r.w64(vtbl + 0x28, fn_ulk)
+            r.w64(pool, vtbl)
+            r.w8(pool + 8, lock_flag)
+            r.w32(pool + 0x20, 0)
+            r.w32(pool + 0x24, list_off)
+            r.w32(pool + 0x28, 3)
+            r.w64(pool + 0x30, buckets)
+            r.w32(pool + 0x68, 2)
+            r.w64(pool + 0x70, warr)
+            r.w64(warr + 0, w0)
+            r.w64(warr + 8, w1)
+            r.w64(out_va, 0x12345678)
+
+            def mk_void(tag):
+                def factory(log):
+                    def fn(ctx: MemCtx, pc: int):
+                        log.append((tag, ctx.get_x(0)))
+                    return fn
+                return factory
+
+            def mk_run(rn):
+                def factory(log):
+                    def fn(ctx: MemCtx, pc: int):
+                        w = ctx.get_x(0)
+                        rv = 1 if (rn and w == w1) else 0
+                        log.append(("is_run", w, rv))
+                        ctx.set_x(0, rv)
+                    return fn
+                return factory
+
+            r.run_diff(
+                0x031FF560, args_x=(pool, out_va),
+                stubs={
+                    fn_lk:      mk_void("lock"),
+                    fn_ulk:     mk_void("unlock"),
+                    0x031FFF40: mk_run(running),
+                    0x029A2810: mk_void("ev_sig"),
+                },
+                check_mem=[(pool, 0x100), (out_va, 8)],
+                label=f"031ff560_empty_lf{lock_flag}_run{running}",
+            )
+            cnt += 1
+
+    # Case B: populated buckets (no sorter, paused top bucket, same-prio next vs diff-prio next vs sentinel)
+    # and custom sorter returning 0 or a non-head job!
+    for mode in ("same_prio_next", "diff_prio_next", "sentinel_next", "paused_top", "sorter_pick", "sorter_skip"):
+        r.reset_heap()
+        r.w64(vtbl + 0x20, fn_lk)
+        r.w64(vtbl + 0x28, fn_ulk)
+        r.w64(s_vtbl, fn_sort)
+        r.w64(sorter, s_vtbl)
+
+        r.w64(pool, vtbl)
+        r.w8(pool + 8, 1)
+        r.w32(pool + 0x20, 3)
+        r.w32(pool + 0x24, list_off)
+        r.w32(pool + 0x28, 3)
+        r.w64(pool + 0x30, buckets)
+        r.w32(pool + 0x68, 2)
+        r.w64(pool + 0x70, warr)
+        r.w64(warr + 0, w0)
+        r.w64(warr + 8, w1)
+        r.w64(pool + 0x78, sorter if mode.startswith("sorter") else 0)
+
+        sent = pool + 0x10
+        # Link j0 -> j1 -> j2 -> sent
+        nodes = [j0 + list_off, j1 + list_off, j2 + list_off]
+        r.w64(sent + 8, nodes[0])
+        r.w64(sent + 0, nodes[2])
+        for i, n in enumerate(nodes):
+            r.w64(n + 0, sent if i == 0 else nodes[i - 1])
+            r.w64(n + 8, sent if i == 2 else nodes[i + 1])
+
+        if mode == "same_prio_next":
+            r.w8(j0 + 8, 2); r.w8(j1 + 8, 2); r.w8(j2 + 8, 1)
+            r.w64(buckets + 2 * 0x40 + 8, j0)
+            r.w64(buckets + 1 * 0x40 + 8, j2)
+        elif mode == "diff_prio_next":
+            r.w8(j0 + 8, 2); r.w8(j1 + 8, 1); r.w8(j2 + 8, 0)
+            r.w64(buckets + 2 * 0x40 + 8, j0)
+            r.w64(buckets + 1 * 0x40 + 8, j1)
+        elif mode == "sentinel_next":
+            r.w8(j2 + 8, 2)
+            r.w64(buckets + 2 * 0x40 + 8, j2)
+        elif mode == "paused_top":
+            r.w8(j0 + 8, 2); r.w8(j1 + 8, 1); r.w8(j2 + 8, 1)
+            r.w8(buckets + 2 * 0x40 + 0, 1)  # paused!
+            r.w64(buckets + 2 * 0x40 + 8, j0)
+            r.w64(buckets + 1 * 0x40 + 8, j1)
+        elif mode in ("sorter_pick", "sorter_skip"):
+            r.w8(j0 + 8, 2); r.w8(j1 + 8, 2); r.w8(j2 + 8, 0)
+            r.w64(buckets + 2 * 0x40 + 8, j0)
+            r.w64(buckets + 0 * 0x40 + 8, j2)
+
+        def mk_void(tag):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append((tag, ctx.get_x(0)))
+                return fn
+            return factory
+
+        def mk_prio():
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    j = ctx.get_x(0)
+                    p = ctx.r8(j + 8)
+                    log.append(("prio", j, p))
+                    ctx.set_x(0, p)
+                return fn
+            return factory
+
+        def mk_erase():
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    n = ctx.get_x(0)
+                    log.append(("erase", n))
+                    prev_n = ctx.r64(n)
+                    next_n = ctx.r64(n + 8)
+                    if prev_n: ctx.w64(prev_n + 8, next_n)
+                    if next_n: ctx.w64(next_n, prev_n)
+                    ctx.w64(n, 0); ctx.w64(n + 8, 0)
+                return fn
+            return factory
+
+        def mk_set3():
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    j = ctx.get_x(0)
+                    log.append(("set3", j))
+                    ctx.w32(j + 0x40, 3)
+                return fn
+            return factory
+
+        def mk_sort(pick_mode):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    arg = ctx.get_x(1)
+                    prio = ctx.r8(arg)
+                    it_b = ctx.r64(arg + 8)
+                    it_e = ctx.r64(arg + 16)
+                    log.append(("sort", prio, ctx.r64(it_b), ctx.r64(it_b + 8), ctx.r64(it_e), ctx.r64(it_e + 8)))
+                    if pick_mode == "sorter_pick" and prio == 2:
+                        ctx.set_x(0, j1)  # pick non-head job!
+                    else:
+                        ctx.set_x(0, 0)
+                return fn
+            return factory
+
+        r.run_diff(
+            0x031FF560, args_x=(pool, out_va),
+            stubs={
+                fn_lk:      mk_void("lock"),
+                fn_ulk:     mk_void("unlock"),
+                fn_sort:    mk_sort(mode),
+                0x03200F70: mk_prio(),
+                0x02967C60: mk_erase(),
+                0x032012E0: mk_set3(),
+                0x029A2810: mk_void("ev_sig"),
+                0x031FFF40: mk_void("is_run"),
+            },
+            check_mem=[(pool, 0x100), (buckets, 0xC0), (out_va, 8), (j0, 0x60), (j1, 0x60), (j2, 0x60)],
+            label=f"031ff560_{mode}",
+        )
+        cnt += 1
+    return cnt
+
+
+def test_03_jobpool_update_done(r: DifferentialRunner, rng: random.Random):
+    """0x031fedf0: mc::JobPool::updateDoneEvents."""
+    cnt = 0
+    pool    = HEAP_BASE + 0x4000
+    vtbl    = HEAP_BASE + 0x4400
+    warr    = HEAP_BASE + 0x4500
+    w0, w1  = HEAP_BASE + 0x4600, HEAP_BASE + 0x4800
+    buckets = HEAP_BASE + 0x4A00
+    j0      = HEAP_BASE + 0x4E00
+    fn_lk   = STUB_BASE + 0x300
+    fn_ulk  = STUB_BASE + 0x310
+
+    for lock_flag in (0, 1):
+        for queued in (0, 1):
+            for running in (0, 1):
+                for w_has_job in (0, 1):
+                    r.reset_heap()
+                    r.w64(vtbl + 0x20, fn_lk)
+                    r.w64(vtbl + 0x28, fn_ulk)
+                    r.w64(pool, vtbl)
+                    r.w8(pool + 8, lock_flag)
+                    r.w32(pool + 0x20, queued)
+                    r.w32(pool + 0x28, 3)
+                    r.w64(pool + 0x30, buckets)
+                    r.w32(pool + 0x68, 2)
+                    r.w64(pool + 0x70, warr)
+                    r.w64(warr + 0, w0)
+                    r.w64(warr + 8, w1)
+                    r.w8(j0 + 8, 1)
+                    r.w64(w0 + 0x108, j0 if w_has_job else 0)
+                    r.w64(w1 + 0x108, 0)
+                    r.w64(buckets + 0 * 0x40 + 8, 0)
+                    r.w64(buckets + 1 * 0x40 + 8, 0)
+                    r.w64(buckets + 2 * 0x40 + 8, j0 if queued else 0)
+
+                    def mk_void(tag):
+                        def factory(log):
+                            def fn(ctx: MemCtx, pc: int):
+                                log.append((tag, ctx.get_x(0)))
+                            return fn
+                        return factory
+
+                    def mk_run(rn):
+                        def factory(log):
+                            def fn(ctx: MemCtx, pc: int):
+                                w = ctx.get_x(0)
+                                rv = 1 if (rn and w == w0) else 0
+                                log.append(("is_run", w, rv))
+                                ctx.set_x(0, rv)
+                            return fn
+                        return factory
+
+                    def mk_prio():
+                        def factory(log):
+                            def fn(ctx: MemCtx, pc: int):
+                                j = ctx.get_x(0)
+                                p = ctx.r8(j + 8)
+                                log.append(("prio", j, p))
+                                ctx.set_x(0, p)
+                            return fn
+                        return factory
+
+                    r.run_diff(
+                        0x031FEDF0, args_x=(pool,),
+                        stubs={
+                            fn_lk:      mk_void("lock"),
+                            fn_ulk:     mk_void("unlock"),
+                            0x031FFF40: mk_run(running),
+                            0x03200F70: mk_prio(),
+                            0x029A2810: mk_void("ev_sig"),
+                        },
+                        check_mem=[(pool, 0x100)],
+                        label=f"031fedf0_lf{lock_flag}_q{queued}_r{running}_wj{w_has_job}",
+                    )
+                    cnt += 1
+    return cnt
+
+
+def test_04_job_request(r: DifferentialRunner, rng: random.Random):
+    """0x03200b70: mc::Job::request."""
+    cnt = 0
+    job     = HEAP_BASE + 0x5000
+    req     = HEAP_BASE + 0x5200
+    vtbl    = HEAP_BASE + 0x5400
+    worker  = HEAP_BASE + 0x5600
+    pool    = HEAP_BASE + 0x5900
+    tls_p   = HEAP_BASE + 0x5B00
+    tls_obj = HEAP_BASE + 0x5C00
+    fn_v28  = STUB_BASE + 0x400
+
+    cases = [
+        ("null_both",      0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        ("bad_state3",     3, 0, 0, pool, 0, 0, 0, 0, 0, 1),
+        ("self_req_miss",  5, worker, 0x9999, pool, 0, 0, 0, 0, 0, 1),
+        ("self_req_hit",   5, worker, worker, pool, 0, 0, 1, 0, 0, 1),
+        ("pending_link",   0, 0, 0, pool, 0, 1, 0, 0, 0, 1),
+        ("async_from_w",   1, 0, 0, 0, worker, 0, 1, 0, 0, 1),
+        ("async_fail_enq", 6, 0, 0, pool, 0, 0, 0, 0, 0, 0),
+        ("sync_direct",    0, 0, 0, pool, 0, 0, 0, 1, 0x06481111, 1),
+        ("sync_wait",      0, 0, 0, pool, 0, 0, 0, 1, 0, 1),
+    ]
+
+    for name, st, jw, tls_ret, req_pool, req_w, has_link, f8, f9, fefa_ret, enq_ret in cases:
+        r.reset_heap()
+        r.w64(0x042D1F90, tls_p)
+        r.w64(tls_p, tls_obj)
+        r.w32(tls_obj + 0x68, 12)
+
+        r.w64(vtbl + 0x28, fn_v28)
+        r.w64(job, vtbl)
+        r.w8(job + 9, 0x04)
+        r.w64(job + 0x28, jw)
+        r.w32(job + 0x40, st)
+        r.w64(job + 0x48, 0x06482222 if has_link else 0)
+        r.w64(job + 0x50, 0)
+
+        r.w8(req + 8, f8)
+        r.w8(req + 9, f9)
+        r.w8(req + 0x0A, 2)
+        r.w64(req + 0x10, req_w)
+        r.w64(req + 0x18, req_pool)
+        r.w64(req + 0x20, 0x1111)
+        r.w64(req + 0x28, 0x2222)
+        r.w64(req + 0x30, 0x3333)
+        r.w64(req + 0x38, 0x4444)
+
+        r.w64(worker + 0x180, pool)
+
+        def mk_void(tag, nargs=1):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append((tag,) + tuple(ctx.get_x(i) for i in range(nargs)))
+                return fn
+            return factory
+
+        def mk_ret(tag, rv):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append((tag, ctx.get_x(0), rv))
+                    ctx.set_x(0, rv)
+                return fn
+            return factory
+
+        def mk_enq(rv):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    p = ctx.get_x(0)
+                    d = ctx.get_x(1)
+                    log.append(("enq", p, ctx.r8(d), ctx.r64(d + 8), rv))
+                    ctx.set_x(0, rv)
+                return fn
+            return factory
+
+        r.run_diff(
+            0x03200B70, args_x=(job, req),
+            stubs={
+                0x0320E5C0: mk_ret("tls", tls_ret),
+                0x029A2820: mk_void("ev_clr"),
+                0x029904F0: mk_void("strcpy", 2),
+                fn_v28:     mk_void("v28", 2),
+                0x031FEFA0: mk_ret("fefa", fefa_ret),
+                0x03200DA0: mk_void("0da0", 2),
+                0x031FF260: mk_enq(enq_ret),
+                0x029A27D0: mk_void("ev_wait"),
+            },
+            check_mem=[(job, 0xA0), (req, 0x50)],
+            check_ret_x0=True,
+            label=f"03200b70_{name}",
+        )
+        cnt += 1
+    return cnt
+
+
+# ============================================================================
+# Site 4 Tests: 0x015397c0 & 0x01539890
+# ============================================================================
+
+def test_05_field_render_cache_pass1(r: DifferentialRunner, rng: random.Random):
+    """0x015397c0: FieldRenderCache Pass 1."""
+    cnt = 0
+    self_va = HEAP_BASE + 0x6000
+    g_ba8   = HEAP_BASE + 0x6400
+    g_d68   = HEAP_BASE + 0x6410
+    res_obj = HEAP_BASE + 0x6500
+    exec_va = HEAP_BASE + 0x6700
+
+    for ret_nonnull in (0, 1):
+        for flag_en in (0, 1):
+            for has_exec in (0, 1):
+                r.reset_heap()
+                r.w64(0x042D1BA8, g_ba8)
+                r.w64(g_ba8, 0x06485555)
+                r.w64(0x042D3D68, g_d68)
+                r.w64(g_d68, exec_va if has_exec else 0)
+                r.w64(res_obj + 0xA8, 0x0648AAAA)
+                r.w64(res_obj + 0xB0, 0x0648BBBB)
+                r.w8(self_va + 8, flag_en)
+                r.w32(self_va + 0xF8, 12345)
+
+                def mk_565070(nn):
+                    def factory(log):
+                        def fn(ctx: MemCtx, pc: int):
+                            log.append(("565070", ctx.get_x(0), ctx.get_x(1)))
+                            ctx.set_x(0, res_obj if nn else 0)
+                        return fn
+                    return factory
+
+                def mk_void(tag, nargs=1):
+                    def factory(log):
+                        def fn(ctx: MemCtx, pc: int):
+                            log.append((tag,) + tuple(ctx.get_x(i) for i in range(nargs)))
+                        return fn
+                    return factory
+
+                r.run_diff(
+                    0x015397C0, args_x=(self_va,),
+                    stubs={
+                        0x01565070: mk_565070(ret_nonnull),
+                        0x010C29B0: mk_void("exec_begin", 2),
+                        0x010C2A10: mk_void("exec_add", 2),
+                        0x010C2A90: mk_void("exec_wait", 1),
+                        0x01539890: mk_void("pass2_tail", 1),
+                    },
+                    check_mem=[(self_va, 0x120)],
+                    label=f"015397c0_nn{ret_nonnull}_en{flag_en}_ex{has_exec}",
+                )
+                cnt += 1
+    return cnt
+
+
+def test_06_field_render_cache_pass2(r: DifferentialRunner, rng: random.Random):
+    """0x01539890: FieldRenderCache Pass 2."""
+    cnt = 0
+    self_va  = HEAP_BASE + 0x7000
+    actor_va = HEAP_BASE + 0x7400
+    a_vtbl   = HEAP_BASE + 0x7500
+    guard_va = HEAP_BASE + 0x7600
+    rtti_dst = HEAP_BASE + 0x7610
+    g_d68    = HEAP_BASE + 0x7620
+    exec_va  = HEAP_BASE + 0x7700
+    fn_rtti  = STUB_BASE + 0x500
+
+    cases = [
+        ("null_actor",   0, 0, 1, 1, 1, 1),
+        ("rtti_fail",    1, 1, 1, 0, 0, 1),
+        ("guard_init",   1, 1, 0, 1, 1, 1),
+        ("valid_noexec", 1, 1, 1, 0, 1, 0),
+        ("valid_exec",   1, 1, 1, 0, 1, 1),
+        ("invalid_flag", 1, 0, 1, 0, 1, 1),
+    ]
+
+    for name, has_actor, init_valid, guard_done, acq_ret, rtti_ok, has_exec in cases:
+        r.reset_heap()
+        r.w64(0x042D1D68, 0x06487000)
+        r.w64(0x042D1D70, guard_va)
+        r.w64(0x042D1D78, rtti_dst)
+        r.w64(0x042D1620, 0x06487100)
+        r.w64(0x042D1598, 0x06487200)
+        r.w64(0x042D3D68, g_d68)
+        r.w64(g_d68, exec_va if has_exec else 0)
+        r.w8(guard_va, guard_done)
+        r.w64(rtti_dst, 0x06487110 if guard_done else 0)
+        r.w64(a_vtbl + 0x20, fn_rtti)
+        r.w64(actor_va, a_vtbl)
+        r.w32(self_va + 0xF8, 999)
+
+        def mk_fe00(ha, iv):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    h = ctx.get_x(0)
+                    log.append(("03fe00", ctx.get_x(1), ctx.get_x(2)))
+                    ctx.w64(h, actor_va if ha else 0)
+                    ctx.w8(h + 0x0A, iv)
+                return fn
+            return factory
+
+        def mk_ret(tag, rv):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append((tag, ctx.get_x(0), rv))
+                    ctx.set_x(0, rv)
+                return fn
+            return factory
+
+        def mk_rtti(ok):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append(("rtti", ctx.get_x(0), ctx.get_x(1), ok))
+                    ctx.set_x(0, ok)
+                return fn
+            return factory
+
+        def mk_bd40():
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append(("bd40", ctx.get_x(1), ctx.get_x(2), ctx.get_x(3)))
+                return fn
+            return factory
+
+        def mk_c400():
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    p = ctx.get_x(1)
+                    log.append(("c400", ctx.r64(p), ctx.r64(p + 8)))
+                return fn
+            return factory
+
+        def mk_void(tag, nargs=1):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append((tag,) + tuple(ctx.get_x(i) for i in range(nargs)))
+                return fn
+            return factory
+
+        r.run_diff(
+            0x01539890, args_x=(self_va,),
+            stubs={
+                0x0103FE00: mk_fe00(has_actor, init_valid),
+                0x0320E3E0: mk_ret("guard_acq", acq_ret),
+                0x0320E3F0: mk_void("guard_rel"),
+                fn_rtti:    mk_rtti(rtti_ok),
+                0x01133C80: mk_ret("get_pos", 0x06488888),
+                0x0152BD40: mk_bd40(),
+                0x0152C400: mk_c400(),
+                0x0156BE40: mk_void("be40", 0),
+                0x0156C010: mk_void("c010", 1),
+                0x010C29B0: mk_void("exec_begin", 2),
+                0x010C2A10: mk_void("exec_add", 2),
+                0x010C2A90: mk_void("exec_wait", 1),
+                0x0156BF80: mk_void("bf80", 0),
+                0x0152C0E0: mk_void("c0e0", 0),
+                0x01040040: mk_void("040040", 0),
+            },
+            check_mem=[(self_va, 0x120), (rtti_dst, 8)],
+            label=f"01539890_{name}",
+        )
+        cnt += 1
+    return cnt
+
+
+def main():
+    nso_path = find_main_nso()
+    print(f"Loading real ACNH v1.0.0 main NSO: {nso_path}")
+    nso_img = load_relocated_nso(nso_path, MAIN_BASE)
+
+    with tempfile.TemporaryDirectory() as td:
+        lib = compile_host_lib(Path(td))
+        n_entries = lib.test_entry_count()
+        n_export  = lib.test_export_count()
+        pcs = [lib.test_entry_pc(i) for i in range(n_entries)]
+        print(f"Compiled host T14_wait library: {n_entries} entries (export count={n_export}): " +
+              ", ".join(f"0x{p:08x}" for p in pcs))
+        assert n_entries == 6 and n_export == 6
+
+        runner = DifferentialRunner(nso_img, lib)
+        rng = random.Random(0x54313457)
+
+        suites = [
+            ("0x031fe930 mc::JobPool::waitAll",          test_01_jobpool_waitall),
+            ("0x031ff560 mc::JobPool::dequeue",          test_02_jobpool_dequeue),
+            ("0x031fedf0 mc::JobPool::updateDoneEvents", test_03_jobpool_update_done),
+            ("0x03200b70 mc::Job::request",              test_04_job_request),
+            ("0x015397c0 FieldRenderCache Pass 1",       test_05_field_render_cache_pass1),
+            ("0x01539890 FieldRenderCache Pass 2",       test_06_field_render_cache_pass2),
+        ]
+
+        total = 0
+        for name, fn in suites:
+            n = fn(runner, rng)
+            total += n
+            print(f"  [PASS] {name:42s} ({n} cases)")
+
+        print(f"\nALL {total}/{total} Unicorn AArch64 differential tests PASSED (6/6 functions bit-exact)!")
+
+
+if __name__ == "__main__":
+    main()

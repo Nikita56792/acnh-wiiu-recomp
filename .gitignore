@@ -1,0 +1,48 @@
+# Build outputs and generated recompiled C sources
+build/
+*.o
+*.d
+*.a
+*.so
+*.dylib
+*.exe
+*.elf
+*.rpx
+*.rpl
+*.gsh
+*.pak
+
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local caches, prebuilt host tools, saves, and Nintendo dump artifacts
+tools/cache/
+tools/test_save_*/
+tools/assets/texdecode_cli
+tools/packaging/templates/*.png
+tools/packaging/templates/*.tga
+tools/packaging/templates/*.jpg
+tools/packaging/templates/*.h264
+*.nso
+*.nca
+*.nsp
+*.xci
+*.keys
+prod.keys
+title.keys
+otp.bin
+*.app
+*.h3
+*.tik
+*.tmd
+*.cert
+*.dat
+*.bin
+*.tar*
+*.zip
+
+# OS junk
+.DS_Store
+._*
