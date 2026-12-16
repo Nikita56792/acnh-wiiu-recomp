@@ -230,7 +230,6 @@ typedef struct T30AnimIdleEnt {
 } T30AnimIdleEnt;
 
 static uint32_t       s_t30_eui_calc_gen = 1u;
-static uint32_t       s_t30_eui_draw_st_depth = 0u; // Core-1 single-threaded eui::Draw depth
 static T30VisDrawEnt  s_t30_scr_vis[3][128];
 static T30VisDrawEnt  s_t30_lx_vis[3][128];
 static T30VisDrawEnt  s_t30_lay_vis[3][128];
@@ -1358,9 +1357,15 @@ ACNH_ALWAYS_INLINE void t30_call(Cpu *c, uint64_t addr, uint64_t ret_lr) {
         t30_inline_02d9f220(c);
         return;
     }
-#endif
+    uint64_t saved_lr = c->x[30];
+    c->x[30] = ret_lr;
+    c->pc = addr;
+    rt_dispatch(c);
+    c->x[30] = saved_lr;
+#else
     c->x[30] = ret_lr;
     guest_call(c, addr);
+#endif
 }
 
 ACNH_ALWAYS_INLINE void t30_tailcall(Cpu *c, uint64_t addr) {
@@ -1376,8 +1381,11 @@ ACNH_ALWAYS_INLINE void t30_tailcall(Cpu *c, uint64_t addr) {
         t30_inline_02d9f220(c);
         return;
     }
-#endif
+    c->pc = addr;
+    rt_dispatch(c);
+#else
     guest_call(c, addr);
+#endif
 }
 
 #ifndef GAME_HOT_HLE_STANDALONE
@@ -1646,9 +1654,15 @@ ACNH_ALWAYS_INLINE void t30_pane_get_vtx_pos_inline(const uint8_t *m, uint32_t p
 // 1. 0x02a27e80: agl::lyr::RenderDisplay::draw (88 insns, COLD main_p6)
 // ============================================================================
 void hle_game_02a27e80(Cpu *c) {
-#if !defined(GAME_HOT_HLE_STANDALONE) && ACNH_PHASE_TIMERS
-    const int      ph_on = (g_acnh_phase_timers.main_cpu == (const void *)c);
+#if !defined(GAME_HOT_HLE_STANDALONE)
+    const int ph_main = (g_acnh_phase_timers.main_cpu == (const void *)c);
+    if (ph_main) {
+        t12_eui_calc_join_if_pending();
+    }
+#if ACNH_PHASE_TIMERS
+    const int      ph_on = ph_main;
     const uint64_t ph_t0 = ph_on ? wiiu_time_ns() : 0ull;
+#endif
 #endif
     uint8_t *m        = c->mem;
     uint64_t saved_sp = c->sp;
@@ -1987,27 +2001,7 @@ void hle_game_02dd44c0(Cpu *c) {
 
     c->x[0] = m_ld64(m, (uint32_t)x20 + 0x448u);
     c->x[1] = sp + 8ull;
-#ifndef GAME_HOT_HLE_STANDALONE
-    {
-        uint32_t job_mgr = ((uint32_t)x20 >= (uint32_t)GUEST_LO) ? m_ldp32(m, (uint32_t)x20 + 0x420u) : 0u;
-        bool st_draw = (
-#ifdef __WIIU__
-            wiiu_current_core() == 1 &&
-#endif
-            job_mgr >= (uint32_t)GUEST_LO &&
-            m_ld32(m, job_mgr + 0x858u) == 0u &&
-            (m_ld32(m, job_mgr + 0x850u) & 0xff00u) == 0u);
-        if (st_draw) {
-            s_t30_eui_draw_st_depth++;
-        }
-        t30_call_hle(c, hle_game_02da4db0, 0x02da4db0ull, 0x02dd4544ull);
-        if (st_draw) {
-            s_t30_eui_draw_st_depth--;
-        }
-    }
-#else
     t30_call_hle(c, hle_game_02da4db0, 0x02da4db0ull, 0x02dd4544ull);
-#endif
 
     c->sp    = saved_sp;
     c->x[30] = saved_lr;
@@ -2045,27 +2039,7 @@ void hle_game_02dd4560(Cpu *c) {
     m_st64(m, (uint32_t)sp + 8u, c->x[2]);
     c->x[0] = m_ld64(m, (uint32_t)ui_mgr_va + 0x448u);
     c->x[1] = sp;
-#ifndef GAME_HOT_HLE_STANDALONE
-    {
-        uint32_t job_mgr = ((uint32_t)ui_mgr_va >= (uint32_t)GUEST_LO) ? m_ldp32(m, (uint32_t)ui_mgr_va + 0x420u) : 0u;
-        bool st_draw = (
-#ifdef __WIIU__
-            wiiu_current_core() == 1 &&
-#endif
-            job_mgr >= (uint32_t)GUEST_LO &&
-            m_ld32(m, job_mgr + 0x858u) == 0u &&
-            (m_ld32(m, job_mgr + 0x850u) & 0xff00u) == 0u);
-        if (st_draw) {
-            s_t30_eui_draw_st_depth++;
-        }
-        t30_call_hle(c, hle_game_02da4db0, 0x02da4db0ull, 0x02dd457cull);
-        if (st_draw) {
-            s_t30_eui_draw_st_depth--;
-        }
-    }
-#else
     t30_call_hle(c, hle_game_02da4db0, 0x02da4db0ull, 0x02dd457cull);
-#endif
 
     c->sp    = saved_sp;
     c->x[30] = saved_lr;
@@ -2092,20 +2066,11 @@ void hle_game_02da4db0(Cpu *c) {
     uint64_t x20      = x21 + 0x110ull;
 
 #ifndef GAME_HOT_HLE_STANDALONE
-    uint64_t fn = m_ld64(m, m_ldp32(m, (uint32_t)x21) + 0x78u);
-    // Wave Q5 E2b: During single-threaded Core 1 eui::Draw with all EUI workers confirmed idle
-    // and this Screen's ReadWriteLock uncontended, skip 5 atomic RMWs per screen node.
-    bool skip_rwlock = (s_t30_eui_draw_st_depth != 0u &&
-                        fn == 0x02da5780ull &&
-                        m_ld32(m, (uint32_t)x20 + 0x00u) == 0u &&
-                        m_ld32(m, (uint32_t)x20 + 0x50u) == 0u &&
-                        m_ld32(m, (uint32_t)x20 + 0xa0u) == 0u);
-    if (!skip_rwlock) {
-        c->x[0] = x20;
-        t30_rwlock_read_lock_inline(c, x20);
-    }
+    c->x[0] = x20;
+    t30_rwlock_read_lock_inline(c, x20);
 
     {
+        uint64_t fn = m_ld64(m, m_ldp32(m, (uint32_t)x21) + 0x78u);
         c->x[0] = x21;
         c->x[1] = x19;
         if (fn == 0x02da5780ull) {
@@ -2145,10 +2110,8 @@ void hle_game_02da4db0(Cpu *c) {
 
     c->x[30] = saved_lr;
 #ifndef GAME_HOT_HLE_STANDALONE
-    if (!skip_rwlock) {
-        c->x[0] = x20;
-        t30_rwlock_read_unlock_inline(c, x20);
-    }
+    c->x[0] = x20;
+    t30_rwlock_read_unlock_inline(c, x20);
 #else
     c->x[0] = x20;
     t30_tailcall(c, 0x029a35d0ull);
@@ -3809,8 +3772,23 @@ void hle_game_0292fb20(Cpu *c) {
     uint64_t child_node = m_ld64(m, (uint32_t)x21 + 0x28u);
     while (child_node != x22) {
         uint64_t child = child_node - 8ull;
-        uint64_t fn    = m_ld64(m, m_ldp32(m, (uint32_t)child) + 0xa0u);
 #ifndef GAME_HOT_HLE_STANDALONE
+        uint32_t cvt = 0u;
+        uint64_t fn  = 0ull;
+        if (__builtin_expect(child_node < (uint64_t)GUEST_LO + 8ull ||
+                             child_node >= (uint64_t)GUEST_HI ||
+                             (cvt = m_ldp32(m, (uint32_t)child)) < (uint32_t)GUEST_LO ||
+                             cvt >= (uint32_t)GUEST_HI ||
+                             (fn = m_ld64(m, cvt + 0xa0u)) == 0ull, 0)) {
+            static uint32_t s_bad_pane_log = 0u;
+            if (s_bad_pane_log < 4u) {
+                s_bad_pane_log++;
+                LOG("[t30/guard] Pane::Draw bad child=0x%llx vt=0x%x fn=0x%llx parent=0x%llx\n",
+                    (unsigned long long)child, (unsigned)cvt,
+                    (unsigned long long)fn, (unsigned long long)x21);
+            }
+            break;
+        }
         if (fn == 0x0292fb20ull) {
             // Safe hidden-pane short-circuit: 0x0292fb20 returns immediately on entry when
             // (flags58 & 0x81) != 0x81 without touching any state or children.
@@ -3834,13 +3812,28 @@ void hle_game_0292fb20(Cpu *c) {
             c->x[2] = x19;
             t30_call(c, fn, 0x0292fc00ull);
         }
+        uint64_t next_node = m_ld64(m, (uint32_t)child + 0x10u);
+        if (__builtin_expect(next_node == child_node ||
+                             next_node < (uint64_t)GUEST_LO ||
+                             next_node >= (uint64_t)GUEST_HI, 0)) {
+            static uint32_t s_bad_pane_next_log = 0u;
+            if (s_bad_pane_next_log < 4u) {
+                s_bad_pane_next_log++;
+                LOG("[t30/guard] Pane::Draw bad next=0x%llx child_node=0x%llx parent=0x%llx\n",
+                    (unsigned long long)next_node, (unsigned long long)child_node,
+                    (unsigned long long)x21);
+            }
+            break;
+        }
+        child_node = next_node;
 #else
+        uint64_t fn = m_ld64(m, m_ldp32(m, (uint32_t)child) + 0xa0u);
         c->x[0] = child;
         c->x[1] = x20;
         c->x[2] = x19;
         t30_call(c, fn, 0x0292fc00ull);
-#endif
         child_node = m_ld64(m, (uint32_t)child + 0x10u);
+#endif
     }
 
     c->x[30] = saved_lr;
@@ -5760,13 +5753,31 @@ void hle_game_02cf1740(Cpu *c) {
         uint64_t end_obj = head - (uint64_t)off;
         uint64_t cur_obj = node - (uint64_t)off;
         do {
-            uint64_t layout = m_ld64(m, (uint32_t)cur_obj + 0x18u);
-            uint64_t cmd    = m_ld64(m, (uint32_t)x20 + 0x50u) + 8ull;
-            uint64_t fn     = m_ld64(m, m_ldp32(m, (uint32_t)layout) + 0x60u);
+#ifndef GAME_HOT_HLE_STANDALONE
+            uint64_t cur_node = cur_obj + (uint64_t)off;
+            uint64_t layout   = 0ull;
+            uint32_t lvt      = 0u;
+            uint64_t fn       = 0ull;
+            if (__builtin_expect(cur_obj < (uint64_t)GUEST_LO || cur_obj >= (uint64_t)GUEST_HI ||
+                                 cur_node < (uint64_t)GUEST_LO || cur_node >= (uint64_t)GUEST_HI ||
+                                 (layout = m_ld64(m, (uint32_t)cur_obj + 0x18u)) < (uint64_t)GUEST_LO ||
+                                 layout >= (uint64_t)GUEST_HI ||
+                                 (lvt = m_ldp32(m, (uint32_t)layout)) < (uint32_t)GUEST_LO ||
+                                 lvt >= (uint32_t)GUEST_HI ||
+                                 (fn = m_ld64(m, lvt + 0x60u)) == 0ull, 0)) {
+                static uint32_t s_bad_lx_log = 0u;
+                if (s_bad_lx_log < 4u) {
+                    s_bad_lx_log++;
+                    LOG("[t30/guard] LayoutEx::draw bad cur_obj=0x%llx layout=0x%llx vt=0x%x fn=0x%llx lx=0x%llx\n",
+                        (unsigned long long)cur_obj, (unsigned long long)layout,
+                        (unsigned)lvt, (unsigned long long)fn, (unsigned long long)x19);
+                }
+                break;
+            }
+            uint64_t cmd = m_ld64(m, (uint32_t)x20 + 0x50u) + 8ull;
             c->x[0] = layout;
             c->x[1] = m_ld64(m, (uint32_t)x19 + 0x28u);
             c->x[2] = cmd;
-#ifndef GAME_HOT_HLE_STANDALONE
             if (fn == 0x0291c360ull) {
                 if (!acnh_render_trace_active() &&
                     t30_vis_is_zero(s_t30_lay_vis, (uint32_t)layout, t30_eui_load_gen())) {
@@ -5783,11 +5794,31 @@ void hle_game_02cf1740(Cpu *c) {
             } else {
                 t30_call(c, fn, 0x02cf17a0ull);
             }
+            uint64_t next_node = m_ld64(m, (uint32_t)cur_node + 8u);
+            if (__builtin_expect(next_node == cur_node ||
+                                 next_node < (uint64_t)GUEST_LO ||
+                                 next_node >= (uint64_t)GUEST_HI, 0)) {
+                static uint32_t s_bad_lx_next_log = 0u;
+                if (s_bad_lx_next_log < 4u) {
+                    s_bad_lx_next_log++;
+                    LOG("[t30/guard] LayoutEx::draw bad next=0x%llx cur_node=0x%llx lx=0x%llx\n",
+                        (unsigned long long)next_node, (unsigned long long)cur_node,
+                        (unsigned long long)x19);
+                }
+                break;
+            }
+            cur_obj = next_node - (uint64_t)off;
 #else
+            uint64_t layout = m_ld64(m, (uint32_t)cur_obj + 0x18u);
+            uint64_t cmd    = m_ld64(m, (uint32_t)x20 + 0x50u) + 8ull;
+            uint64_t fn     = m_ld64(m, m_ldp32(m, (uint32_t)layout) + 0x60u);
+            c->x[0] = layout;
+            c->x[1] = m_ld64(m, (uint32_t)x19 + 0x28u);
+            c->x[2] = cmd;
             t30_call(c, fn, 0x02cf17a0ull);
-#endif
             uint64_t next_node = m_ld64(m, (uint32_t)(cur_obj + (uint64_t)off) + 8u);
             cur_obj = next_node - (uint64_t)off;
+#endif
         } while (cur_obj != end_obj);
     }
 

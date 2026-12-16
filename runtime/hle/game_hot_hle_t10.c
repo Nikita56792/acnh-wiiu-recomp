@@ -2030,6 +2030,16 @@ static int t10_jq_assist_batch_eligible(const uint8_t *m, uint32_t jq,
             if (game_hot_hle_t22_in_layer_fanout() != 0u) {
                 return 0;
             }
+            uint32_t w8    = m_ld32(m, (uint32_t)job + 0x18u);
+            uint64_t layer = m_ld64(m, (uint32_t)job + 0x20u);
+            if (w8 > 1u || layer < 0x03200000ull || (layer >> 32) != 0ull) {
+                return 0;
+            }
+            uint64_t lvt = m_ld64(m, (uint32_t)layer);
+            if (lvt < 0x03200000ull || (lvt >> 32) != 0ull ||
+                m_ld64(m, (uint32_t)lvt + 0x50u) != 0x02ab4090ull) {
+                return 0;
+            }
             needs_arena = 1u;
         }
     }

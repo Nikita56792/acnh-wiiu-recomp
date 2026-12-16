@@ -1,6 +1,6 @@
 # Animal Crossing: New Horizons — Wii U Clean-Room Porting Notes
 
-This document summarizes the ACNH-specific systems engineering challenges encountered while bringing *Animal Crossing: New Horizons* (v1.0.0, ARM64 / Nintendo Switch) to retail Wii U hardware (tri-core 1.243 GHz PowerPC 750CL Espresso, Latte R600-family GPU, 32 MiB MEM1 eDRAM, ~844–855 MiB usable MEM2 DDR3), along with the clean-room runtime solutions validated through Waves Q, T, W.9, W.10, and W.10.2-safe.
+This document summarizes the ACNH-specific systems engineering challenges encountered while bringing *Animal Crossing: New Horizons* (v1.0.0, ARM64 / Nintendo Switch) to retail Wii U hardware (tri-core 1.243 GHz PowerPC 750CL Espresso, Latte R600-family GPU, 32 MiB MEM1 eDRAM, ~844–855 MiB usable MEM2 DDR3), along with the clean-room runtime solutions validated through Waves Q, T, W.9, W.10, W.10.2-safe, and W.10.3-safe.
 
 ---
 
@@ -176,6 +176,14 @@ Rather than layering more hotfixes onto a speculative diff, **W.10.2-safe** rest
 - **Archive Every Known-Good & Pre-Rollback Artifact**: Archived W.10.1 (`build/archive/w10_1_pre_rollback/code/`) and W.10.2-safe (`build/archive/w10_2_safe/code/`) and restored all **11 untouched W.9 RPLs** from `build/rpls/` (removing all 20 speculative `-O2` UI promotions while keeping `0x029d81c0` in `NO_DIRECT_CALL`).
 - **Preserve the Proven Cafe OS Priority Ladder**: Restored W.9's exact scheduler (`UILoad = 15 @ Core 0`, `ldr = 16`, `fs = 16`, `WORKER_3D_EXIT_DRAWS = 42`, zero prio-14 preemption of Core 0 frame workers, no `ui-destroy` boost or `AppJobW` join-boost).
 - **Revert Speculative Churn, Cherry-Pick Only Proven Fixes**: Restored W.9 `mem2-cmdbuf` (`8.0 MiB`) and `FS=32 / VS=384 / GMEM=48` pool caps while keeping strictly the **4 isolated user fixes** (FXAA/DRS, live `MyDesign`, `cBoard` stylus, HOME Menu UI canvas) plus **verified safety invariants** (2-zone HEAD/TAIL `movie_slab` RT allocation, `t22` Dekker/quarantine/`t22_mask_busy_helper_cores()`, Cemu 2.6 `rA=0 lwarx/stwcx.` Dekker, `kernel_notify_stage_loading()`, and `thr+0xb0` lock-bit-0 validation).
+
+### Wave W.10.3-safe: Tent-Exit UI Draw / Worker1 Concurrency Fix
+Targeted concurrency hardening eliminated residual Tent-exit races between async UI workers and `eui::Draw` / `UIStageHeap` teardown across five runtime files:
+- **`runtime/core/kernel.c`**: Permanently serialized both `UILoad #0` and `UILoad #1` onto a single core in all modes (`0x1` Core 1 in `LOAD`, `0x2` Core 0 in `3D`) and initialized `thread_start()` affinity through `kernel_worker_affinity_for_thread()`, eliminating cross-core `eui::PaneFactory` / `UIStageHeap` races during transitions.
+- **`runtime/core/loader.c`**: Added a `WIIU_CORE_MAIN` UI teardown join guard (`t12_eui_calc_join_if_pending()`) in both `ExpHeap::destroyAndGetAllocatableSize` and `~ExpHeap` D2/D0 destructors for `UIStageHeap`, `StageUI`, `Scene`, UI child heaps, `c*`, `PageHolder_*`, and `Layout/` heaps.
+- **`runtime/hle/game_hot_hle_t12_sys.c`**: Closed EUI worker publish/drain races (RACE B: seq_cst `xchg`/fence + post-publish re-check and rollback when the EUI frame ends; RACE C: cancel `SIGNALED` slots and bounded spin-yield for `RUNNING`/`TRANS` workers before rebinding `active_mgr`), and gated async `eui::Calc` dispatch on `g_nvn_last_frame_draws >= 180` during transitions.
+- **`runtime/hle/game_hot_hle_t30_ui_draw.c`**: Joined pending async `eui::Calc` on `main_cpu` at `agl::lyr::RenderDisplay::draw` (`0x02a27e80`) entry, removed the unsafe `s_t30_eui_draw_st_depth` / `skip_rwlock` bypass so `eui::Screen::Draw` always acquires its `ReadWriteLock`, restored `rt_dispatch` / `x[30]` hygiene in `t30_call`/`t30_tailcall`, and added bounds/vtable/cycle guards in `Pane::Draw` and `LayoutEx::draw`.
+- **`runtime/hle/game_hot_hle_t10.c`**: Validated `w8 <= 1`, guest-range `layer`/`lvt`, and `lvt+0x50 == 0x02ab4090` before taking the `0x02a29050` render-job fast path.
 
 ### Core Takeaways
 1. **Never bundle user-facing bug fixes with speculative scheduler, allocator, or RPL codegen experiments** in the same console build; isolate each performance axis behind a clean archive checkpoint.

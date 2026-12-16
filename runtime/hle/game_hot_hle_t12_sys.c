@@ -57,10 +57,12 @@ __attribute__((weak)) void     t10_worker_latch_wake_mq(uint32_t mq_va)         
 extern void t22_notify_gx2_idle(void);
 extern void t22_notify_audren_idle(void);
 extern void t10_jq_assist_signal_stop(void);
+extern volatile uint32_t g_nvn_last_frame_draws;
 #else
 __attribute__((weak)) void t22_notify_gx2_idle(void) {}
 __attribute__((weak)) void t22_notify_audren_idle(void) {}
 __attribute__((weak)) void t10_jq_assist_signal_stop(void) {}
+__attribute__((weak)) volatile uint32_t g_nvn_last_frame_draws = 0u;
 #endif
 #ifndef __WIIU__
 // Weak fallbacks so POSIX single-TU harnesses (without kernel.c/rt.c) link cleanly;
@@ -1460,6 +1462,20 @@ static void t12_eui_ensure_cv(void) {
 static inline void t12_eui_bind_mgr(uint32_t mgr) {
     uint32_t prev_mgr = t12_host_load_acq32(&s_eui_wstate.active_mgr);
     if (__builtin_expect(prev_mgr != mgr, 0)) {
+        // Wave W.10.3-safe (RACE C): When switching from a non-zero prior mgr, cancel any
+        // unstarted SIGNALED slot and spin-yield (bounded) for live RUNNING/TRANS workers
+        // to reach IDLE before clearing in_host_loop/state.
+        if (prev_mgr != 0u) {
+            (void)t12_host_cas32_val(&s_eui_wstate.slot[0].state, T12_EUI_WS_SIGNALED, T12_EUI_WS_IDLE);
+            (void)t12_host_cas32_val(&s_eui_wstate.slot[1].state, T12_EUI_WS_SIGNALED, T12_EUI_WS_IDLE);
+            for (uint32_t it = 0u; it < 4096u; it++) {
+                if (t12_host_load_acq32(&s_eui_wstate.slot[0].state) == T12_EUI_WS_IDLE &&
+                    t12_host_load_acq32(&s_eui_wstate.slot[1].state) == T12_EUI_WS_IDLE) {
+                    break;
+                }
+                wiiu_thread_yield();
+            }
+        }
         for (uint32_t s = 0u; s < 2u; s++) {
             t12_host_store_rel32(&s_eui_wstate.slot[s].in_host_loop, 0u);
             t12_host_store_rel32(&s_eui_wstate.slot[s].state, T12_EUI_WS_IDLE);
@@ -1751,7 +1767,18 @@ ACNH_HOT void hle_game_02da7ac0(Cpu *c) {
                     if (t12_host_cas32_val(&sl->state,
                                            T12_EUI_WS_IDLE, T12_EUI_WS_TRANS) == T12_EUI_WS_IDLE) {
                         (void)t12_atomic_and_or32(c, cur_mgr + 0x858u, 0xffffffffu, sbit);
-                        t12_host_store_rel32(&sl->state, T12_EUI_WS_RUNNING);
+                        (void)t12_host_xchg32(&sl->state, T12_EUI_WS_RUNNING);
+                        // Wave W.10.3-safe (RACE B): Post-publish re-check after seq_cst xchg;
+                        // if Core 1 already observed all_workers_idle() and ended the EUI frame
+                        // (or drained the queue), undo immediately and exit the drain loop
+                        // (which wakes done_cv if Core 1 is sleeping).
+                        if (__builtin_expect(m_ld32(m, cur_mgr + 0x48u) != 2u ||
+                                             (m_ld32(m, cur_mgr + 0x854u) & sbit) == 0u ||
+                                             (m_ld32(m, cur_mgr + 0x850u) & 0xff00u) == 0u, 0)) {
+                            (void)t12_atomic_and_or32(c, cur_mgr + 0x858u, ~sbit, 0u);
+                            (void)t12_host_xchg32(&sl->state, T12_EUI_WS_IDLE);
+                            break;
+                        }
                         continue;
                     }
                     if (t12_host_cas32_val(&sl->state,
@@ -1794,7 +1821,15 @@ ACNH_HOT void hle_game_02da7ac0(Cpu *c) {
                                      (rechk_q2 >> 20) != exit_gen &&
                                      (m_ld32(m, cur_mgr + 0x854u) & cur_bit) != 0u &&
                                      m_ld32(m, cur_mgr + 0x48u) == 2u, 0)) {
-                    t12_atomic_and_or32(c, cur_mgr + 0x858u, 0xffffffffu, cur_bit);
+                    (void)t12_atomic_and_or32(c, cur_mgr + 0x858u, 0xffffffffu, cur_bit);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    // Wave W.10.3-safe (RACE B): Post-OR re-check; undo & exit if frame ended.
+                    if (__builtin_expect(m_ld32(m, cur_mgr + 0x48u) != 2u ||
+                                         (m_ld32(m, cur_mgr + 0x854u) & cur_bit) == 0u ||
+                                         (m_ld32(m, cur_mgr + 0x850u) & 0xff00u) == 0u, 0)) {
+                        (void)t12_atomic_and_or32(c, cur_mgr + 0x858u, ~cur_bit, 0u);
+                        break;
+                    }
                     continue;
                 }
                 break;
@@ -2372,6 +2407,7 @@ ACNH_HOT void hle_game_02dd43b0(Cpu *c) {
         uint32_t mgr = m_ldp32(m, self + 0x420u);
         if (__builtin_expect(mgr != 0u &&
                              wiiu_current_core() == 1 &&
+                             g_nvn_last_frame_draws >= 180u &&
                              !acnh_perf_is_cam_cut_cooldown() &&
                              m_ld32(m, mgr + 0x48u) == 1u, 1)) {
             uint32_t qcount = (m_ld32(m, mgr + 0x850u) >> 8) & 0xffu;
