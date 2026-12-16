@@ -50,6 +50,12 @@
 
 #ifndef GAME_HOT_HLE_STANDALONE
 #include "rt.h"
+#include "wiiu_platform.h"
+#ifdef __WIIU__
+extern WiiuMutex *g_t12_npc_p1_ai_mtx;
+#else
+__attribute__((weak)) WiiuMutex *g_t12_npc_p1_ai_mtx = NULL;
+#endif
 extern void hle_game_0115e120(Cpu *c);
 extern void hle_game_0118b470(Cpu *c);
 extern void hle_game_0152b280(Cpu *c);
@@ -312,6 +318,8 @@ ACNH_HOT void hle_game_0115f290(Cpu *c) {
 
 // ============================================================================
 // 2. 0x029daa30: sead::GfxBuffer::copyStridedRows (88 insns, 0.6% cpuprof/pc)
+//    Wave Q4: Inline vt+0x18 == 0x029da180, bulk memcpy for packed rows, and
+//    direct raw uint32_t word copies (zero BE byte-swaps) for 4/8/12/16B rows!
 // ============================================================================
 ACNH_HOT void hle_game_029daa30(Cpu *c) {
     uint8_t *m = c->mem;
@@ -329,39 +337,198 @@ ACNH_HOT void hle_game_029daa30(Cpu *c) {
     uint32_t w24_type = (uint32_t)m_ld8(m, entry_ptr + 8u);
     uint64_t fn = m_ld64(m, vtbl + 0x18u);
 
-    uint64_t saved_sp = c->sp;
-    c->sp = saved_sp - 0x50ull;
-
-    c->x[0] = (uint64_t)x0_self;
-    c->x[1] = (uint64_t)w24_type;
-    t24_call(c, fn, 0x029daa7cull);
+    uint32_t stride_words;
+    if (__builtin_expect(fn == 0x029da180ull, 1)) {
+        // Inline 0x029da180 (5-insn pure leaf): *(u8*)(0x03a57180 + (w24_type << 2) + 2)
+        stride_words = (uint32_t)m_ld8(m, 0x03a57180u + (w24_type << 2) + 2u);
+    } else {
+        uint64_t saved_sp = c->sp;
+        c->sp = saved_sp - 0x50ull;
+        c->x[0] = (uint64_t)x0_self;
+        c->x[1] = (uint64_t)w24_type;
+        t24_call(c, fn, 0x029daa7cull);
+        stride_words = (uint32_t)c->x[0] & 0xffu;
+        c->sp = saved_sp;
+    }
 
     if (w19_row_count >= 1) {
-        uint32_t stride_words = (uint32_t)c->x[0] & 0xffu;
         uint32_t n_words = (uint32_t)m_ld8(m, 0x03a57180u + (w24_type << 2));
-        uint32_t field_off = (uint32_t)m_ld16(m, entry_ptr + 4u);
-        int32_t start_words = (int32_t)(stride_words * w22_start_row);
-        uint32_t dst = (uint32_t)(x21_dst_base + field_off + (uint32_t)(start_words * 4));
-        uint32_t row_stride_bytes = stride_words << 2;
-        uint32_t copy_bytes = n_words << 2;
-
         if (n_words > 0u) {
+            uint32_t field_off = (uint32_t)m_ld16(m, entry_ptr + 4u);
+            int32_t  start_words = (int32_t)(stride_words * w22_start_row);
+            uint32_t dst = (uint32_t)(x21_dst_base + field_off + (uint32_t)(start_words * 4));
             uint32_t src = x20_src;
-            for (int32_t r = 0; r < w19_row_count; r++) {
-                if (dst + copy_bytes <= src || src + copy_bytes <= dst) {
-                    memcpy(m + dst, m + src, copy_bytes);
+            uint32_t row_stride_bytes = stride_words << 2;
+            uint32_t copy_bytes = n_words << 2;
+
+            // Wave W.6: Fast-path single-row uniform copy (w19_row_count == 1: scalar/vec2/vec3/vec4/mat34/mat44).
+            // Bypasses 64-bit overlap math and out-of-line memcpy PLT calls while staying 100% overlap-safe!
+            if (__builtin_expect(w19_row_count == 1, 1)) {
+                uint8_t *dp = m + dst;
+                const uint8_t *sp = m + src;
+                if (n_words == 1u) {
+                    *(acnh_u32u *)dp = *(const acnh_u32u *)sp;
+                    return;
+                }
+                uint32_t diff = dst - src;
+                if (__builtin_expect(diff >= copy_bytes && (uint32_t)(0u - diff) >= copy_bytes, 1)) {
+                    if (n_words == 4u) {
+                        uint32_t w0 = *(const acnh_u32u *)(sp + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + 4u);
+                        uint32_t w2 = *(const acnh_u32u *)(sp + 8u);
+                        uint32_t w3 = *(const acnh_u32u *)(sp + 12u);
+                        *(acnh_u32u *)(dp + 0u)  = w0;
+                        *(acnh_u32u *)(dp + 4u)  = w1;
+                        *(acnh_u32u *)(dp + 8u)  = w2;
+                        *(acnh_u32u *)(dp + 12u) = w3;
+                        return;
+                    }
+                    if (n_words == 2u) {
+                        uint32_t w0 = *(const acnh_u32u *)(sp + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + 4u);
+                        *(acnh_u32u *)(dp + 0u) = w0;
+                        *(acnh_u32u *)(dp + 4u) = w1;
+                        return;
+                    }
+                    if (n_words == 3u) {
+                        uint32_t w0 = *(const acnh_u32u *)(sp + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + 4u);
+                        uint32_t w2 = *(const acnh_u32u *)(sp + 8u);
+                        *(acnh_u32u *)(dp + 0u) = w0;
+                        *(acnh_u32u *)(dp + 4u) = w1;
+                        *(acnh_u32u *)(dp + 8u) = w2;
+                        return;
+                    }
+                    if (n_words == 12u) {
+                        for (uint32_t o = 0u; o < 48u; o += 16u) {
+                            uint32_t w0 = *(const acnh_u32u *)(sp + o + 0u);
+                            uint32_t w1 = *(const acnh_u32u *)(sp + o + 4u);
+                            uint32_t w2 = *(const acnh_u32u *)(sp + o + 8u);
+                            uint32_t w3 = *(const acnh_u32u *)(sp + o + 12u);
+                            *(acnh_u32u *)(dp + o + 0u)  = w0;
+                            *(acnh_u32u *)(dp + o + 4u)  = w1;
+                            *(acnh_u32u *)(dp + o + 8u)  = w2;
+                            *(acnh_u32u *)(dp + o + 12u) = w3;
+                        }
+                        return;
+                    }
+                    if (n_words == 16u) {
+                        for (uint32_t o = 0u; o < 64u; o += 16u) {
+                            uint32_t w0 = *(const acnh_u32u *)(sp + o + 0u);
+                            uint32_t w1 = *(const acnh_u32u *)(sp + o + 4u);
+                            uint32_t w2 = *(const acnh_u32u *)(sp + o + 8u);
+                            uint32_t w3 = *(const acnh_u32u *)(sp + o + 12u);
+                            *(acnh_u32u *)(dp + o + 0u)  = w0;
+                            *(acnh_u32u *)(dp + o + 4u)  = w1;
+                            *(acnh_u32u *)(dp + o + 8u)  = w2;
+                            *(acnh_u32u *)(dp + o + 12u) = w3;
+                        }
+                        return;
+                    }
+                    uint32_t k = 0u;
+                    for (; k + 4u <= n_words; k += 4u) {
+                        uint32_t o = k << 2;
+                        uint32_t w0 = *(const acnh_u32u *)(sp + o + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + o + 4u);
+                        uint32_t w2 = *(const acnh_u32u *)(sp + o + 8u);
+                        uint32_t w3 = *(const acnh_u32u *)(sp + o + 12u);
+                        *(acnh_u32u *)(dp + o + 0u)  = w0;
+                        *(acnh_u32u *)(dp + o + 4u)  = w1;
+                        *(acnh_u32u *)(dp + o + 8u)  = w2;
+                        *(acnh_u32u *)(dp + o + 12u) = w3;
+                    }
+                    for (; k < n_words; k++) {
+                        *(acnh_u32u *)(dp + (k << 2)) = *(const acnh_u32u *)(sp + (k << 2));
+                    }
+                    return;
+                }
+                for (uint32_t k = 0u; k < n_words; k++) {
+                    *(acnh_u32u *)(dp + (k << 2)) = *(const acnh_u32u *)(sp + (k << 2));
+                }
+                return;
+            }
+
+            uint64_t src_end = (uint64_t)src + (uint64_t)(uint32_t)w19_row_count * (uint64_t)copy_bytes;
+            uint64_t dst_end = (uint64_t)dst +
+                               (uint64_t)(uint32_t)(w19_row_count - 1) * (uint64_t)row_stride_bytes +
+                               (uint64_t)copy_bytes;
+            int no_overlap = (dst_end <= (uint64_t)src || src_end <= (uint64_t)dst);
+
+            if (stride_words == n_words) {
+                if (__builtin_expect(no_overlap, 1)) {
+                    memcpy(m + dst, m + src, (size_t)((uint32_t)w19_row_count * copy_bytes));
                 } else {
-                    for (uint32_t k = 0u; k < n_words; k++) {
-                        m_st32(m, dst + (k << 2), m_ld32(m, src + (k << 2)));
+                    uint32_t total_words = (uint32_t)w19_row_count * n_words;
+                    uint8_t *dp = m + dst;
+                    const uint8_t *sp = m + src;
+                    for (uint32_t k = 0u; k < total_words; k++) {
+                        *(acnh_u32u *)(dp + (k << 2)) = *(const acnh_u32u *)(sp + (k << 2));
                     }
                 }
-                src += copy_bytes;
-                dst += row_stride_bytes;
+            } else if (__builtin_expect(no_overlap, 1)) {
+                uint8_t *dp = m + dst;
+                const uint8_t *sp = m + src;
+                if (n_words == 1u) {
+                    for (int32_t r = 0; r < w19_row_count; r++) {
+                        *(acnh_u32u *)dp = *(const acnh_u32u *)sp;
+                        sp += 4u;
+                        dp += row_stride_bytes;
+                    }
+                } else if (n_words == 2u) {
+                    for (int32_t r = 0; r < w19_row_count; r++) {
+                        uint32_t w0 = *(const acnh_u32u *)(sp + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + 4u);
+                        *(acnh_u32u *)(dp + 0u) = w0;
+                        *(acnh_u32u *)(dp + 4u) = w1;
+                        sp += 8u;
+                        dp += row_stride_bytes;
+                    }
+                } else if (n_words == 3u) {
+                    for (int32_t r = 0; r < w19_row_count; r++) {
+                        uint32_t w0 = *(const acnh_u32u *)(sp + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + 4u);
+                        uint32_t w2 = *(const acnh_u32u *)(sp + 8u);
+                        *(acnh_u32u *)(dp + 0u) = w0;
+                        *(acnh_u32u *)(dp + 4u) = w1;
+                        *(acnh_u32u *)(dp + 8u) = w2;
+                        sp += 12u;
+                        dp += row_stride_bytes;
+                    }
+                } else if (n_words == 4u) {
+                    for (int32_t r = 0; r < w19_row_count; r++) {
+                        uint32_t w0 = *(const acnh_u32u *)(sp + 0u);
+                        uint32_t w1 = *(const acnh_u32u *)(sp + 4u);
+                        uint32_t w2 = *(const acnh_u32u *)(sp + 8u);
+                        uint32_t w3 = *(const acnh_u32u *)(sp + 12u);
+                        *(acnh_u32u *)(dp + 0u)  = w0;
+                        *(acnh_u32u *)(dp + 4u)  = w1;
+                        *(acnh_u32u *)(dp + 8u)  = w2;
+                        *(acnh_u32u *)(dp + 12u) = w3;
+                        sp += 16u;
+                        dp += row_stride_bytes;
+                    }
+                } else {
+                    for (int32_t r = 0; r < w19_row_count; r++) {
+                        memcpy(dp, sp, copy_bytes);
+                        sp += copy_bytes;
+                        dp += row_stride_bytes;
+                    }
+                }
+            } else {
+                for (int32_t r = 0; r < w19_row_count; r++) {
+                    if (dst + copy_bytes <= src || src + copy_bytes <= dst) {
+                        memcpy(m + dst, m + src, copy_bytes);
+                    } else {
+                        for (uint32_t k = 0u; k < n_words; k++) {
+                            *(acnh_u32u *)(m + dst + (k << 2)) = *(const acnh_u32u *)(m + src + (k << 2));
+                        }
+                    }
+                    src += copy_bytes;
+                    dst += row_stride_bytes;
+                }
             }
         }
     }
-
-    c->sp = saved_sp;
 }
 
 // ============================================================================
@@ -531,7 +698,9 @@ ACNH_HOT void hle_game_01c1e2e0(Cpu *c) {
         t24_call(c, 0x01d49cc0ull, 0x01c1e478ull);
     }
 
-    // 0x01c1e478..0x01c1e4a8
+    // 0x01c1e478..0x01c1e4a8: Wave R2 A5 — 0x01ceb1f0 (768-fn callgraph, 0 refs to 0x042f9000) and
+    // vt[+0x250] (0x01c20df0 -> 0x01cfa8d0 across all 14 NpcAct vtables; 1,220-fn callgraph, 0 refs
+    // to 0x042f9000) are 100% disjoint from global navgrid *(0x042f9000) and run lock-free across Core 0/1/2!
     {
         uint64_t f = m_ld64(m, x22 + 0x33d8u) | 0x2000000ull;
         m_st64(m, x22 + 0x33d8u, f);
@@ -545,40 +714,57 @@ ACNH_HOT void hle_game_01c1e2e0(Cpu *c) {
         t24_call(c, fn_250, 0x01c1e4acull);
     }
 
-    // 0x01c1e4ac..0x01c1e504
-    {
-        int do_step = 1;
-        if ((uint32_t)(m_ld32(m, x22) - 3u) <= 4u) {
-            uint64_t f = m_ld64(m, x22 + 0x33d8u);
-            if (((f >> 0x2c) & 1ull) == 0ull) {
-                if (((f >> 0x29) & 1ull) == 0ull) {
+    // 0x01c1e4ac..0x01c1e4dc: evaluate do_step (incl. pure 2-insn read leaf 0x01c774a0) lock-free!
+    int do_step = 1;
+    if ((uint32_t)(m_ld32(m, x22) - 3u) <= 4u) {
+        uint64_t f = m_ld64(m, x22 + 0x33d8u);
+        if (((f >> 0x2c) & 1ull) == 0ull) {
+            if (((f >> 0x29) & 1ull) == 0ull) {
+                do_step = 0;
+            } else {
+                c->x[0] = (uint64_t)(x19 + 0x7c10u);
+                t24_call(c, 0x01c774a0ull, 0x01c1e4d4ull);
+                if ((c->x[0] & 1ull) != 0ull) {
                     do_step = 0;
-                } else {
-                    c->x[0] = (uint64_t)(x19 + 0x7c10u);
-                    t24_call(c, 0x01c774a0ull, 0x01c1e4d4ull);
-                    if ((c->x[0] & 1ull) != 0ull) {
-                        do_step = 0;
-                    }
                 }
             }
         }
-        if (do_step) {
-            uint32_t cnt = m_ld32(m, x22 + 0x3544u);
-            if (cnt != 0u) {
-                m_st32(m, x22 + 0x3544u, cnt - 1u);
-            }
-            uint32_t vt = m_ldp32(m, x19);
-            uint64_t fn_88 = m_ld64(m, vt + 0x88u);
-            c->x[0] = (uint64_t)x19;
-            t24_call(c, fn_88, 0x01c1e4f8ull);
-            uint64_t f = m_ld64(m, x22 + 0x33d8u) & 0xfffffdffffffffffull;
-            m_st64(m, x22 + 0x33d8u, f);
+    }
+
+    // 0x01c1e4dc..0x01c1e50c: Wave Q17.4 + Wave R2 A5 — narrow g_t12_npc_p1_ai_mtx strictly around
+    // vt[+0x88] (NpcAct AI selector -> 0x01c451f0/0x01bfc930 -> 0x01c5c200 -> 0x01d3c120 -> 0x025bf840
+    // -> 0x025bf150) and 0x02f06900 (StateMachine -> 0x01c5e...), which mutate the unsynchronized
+    // singleton global navgrid *(0x042f9000) = 0x04574a28. Zero early returns in this block.
+#ifndef GAME_HOT_HLE_STANDALONE
+    WiiuMutex *npc_ai_mtx = g_t12_npc_p1_ai_mtx;
+    if (npc_ai_mtx) {
+        wiiu_mutex_lock(npc_ai_mtx);
+    }
+#endif
+
+    if (do_step) {
+        uint32_t cnt = m_ld32(m, x22 + 0x3544u);
+        if (cnt != 0u) {
+            m_st32(m, x22 + 0x3544u, cnt - 1u);
         }
+        uint32_t vt = m_ldp32(m, x19);
+        uint64_t fn_88 = m_ld64(m, vt + 0x88u);
+        c->x[0] = (uint64_t)x19;
+        t24_call(c, fn_88, 0x01c1e4f8ull);
+        uint64_t f = m_ld64(m, x22 + 0x33d8u) & 0xfffffdffffffffffull;
+        m_st64(m, x22 + 0x33d8u, f);
     }
 
     // 0x01c1e504..0x01c1e51c
     c->x[0] = (uint64_t)x20_sub;
     t24_call_02f06900(c, 0x01c1e50cull);
+
+#ifndef GAME_HOT_HLE_STANDALONE
+    if (npc_ai_mtx) {
+        wiiu_mutex_unlock(npc_ai_mtx);
+    }
+#endif
+
     c->x[0] = (uint64_t)x19;
     c->sp = saved_sp;
     t24_tailcall(c, 0x01c1e010ull);

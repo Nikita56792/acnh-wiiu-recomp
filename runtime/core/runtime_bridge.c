@@ -203,45 +203,101 @@ static inline uint8_t clamp_u8(int32_t v) {
 typedef struct Nv12UploadArgs {
     NvnTexture    *tex;
     const uint8_t *src;
+    size_t         avail_bytes;
     uint32_t       pitch;
     uint32_t       w;
     uint32_t       h;
+    uint64_t       out_ts;
 } Nv12UploadArgs;
 
 static void nv12_upload_on_owner(void *arg) {
     Nv12UploadArgs *a = (Nv12UploadArgs *)arg;
-    gx2_tex_upload_linear_region(a->tex, a->src, a->pitch, 0, 0, a->w, a->h, 0, 0);
+    a->out_ts = gx2_tex_upload_linear_zerocopy(a->tex, a->src, a->avail_bytes, a->pitch, a->w, a->h);
 }
+
+static uint8_t *s_nv12_rgba_buf        = NULL;
+static size_t   s_nv12_rgba_cap        = 0u;
+static bool     s_nv12_rgba_in_mem1    = false;
+static uint32_t s_nv12_rgba_mem1_epoch = 0u;
 #endif
 
-bool hle_nvn_upload_nv12(uint64_t guest_tex, const uint8_t *nv12,
-                         uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
-    if (!guest_tex || !nv12 || w == 0 || h == 0) return false;
+void hle_nvn_release_nv12_scratch(void) {
+#ifdef __WIIU__
+    if (s_nv12_rgba_buf) {
+        if (s_nv12_rgba_in_mem1) {
+            if (s_nv12_rgba_mem1_epoch == wiiu_mem1_epoch()) {
+                wiiu_mem1_free(s_nv12_rgba_buf);
+            }
+        } else {
+            wiiu_mem2_free(s_nv12_rgba_buf);
+        }
+        s_nv12_rgba_buf        = NULL;
+        s_nv12_rgba_cap        = 0u;
+        s_nv12_rgba_in_mem1    = false;
+        s_nv12_rgba_mem1_epoch = 0u;
+    }
+#endif
+}
+
+uint64_t hle_nvn_upload_nv12_ts(uint64_t guest_tex, const uint8_t *nv12, size_t avail_bytes,
+                                uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
+    if (!guest_tex || !nv12 || w == 0 || h == 0) return 0ull;
     NvnTexture *t = NVN_HOST(NvnTexture, guest_tex);
-    if (!t) return false;
+    if (!t) return 0ull;
     if (stride < w) stride = w;
 
 #ifdef __WIIU__
-    // Single-plane R8 (luma Y) or RG8 (chroma UV) NVN texture targets
-    // Marshal GX2 surface uploads onto Core 1 GX2 owner thread for cross-core safety.
+    // Single-plane R8 (luma Y) or RG8 (chroma UV) NVN texture targets:
+    // Zero-copy GX2CopySurface directly from the 256B/4KiB-aligned NV12 frame buffer!
     if (t->format == 0x01u) {
-        Nv12UploadArgs a = { t, nv12, stride, w, h };
+        Nv12UploadArgs a = { t, nv12, avail_bytes, stride, w, h, 0ull };
         gx2_exec_on_owner(nv12_upload_on_owner, &a);
-        return true;
+        return a.out_ts;
     }
     if (t->format == 0x0Du) {
         // NV12 interleaved UV chroma plane is half-width x half-height in RG8 texels (stride bytes/row)
         uint32_t cw = (w + 1u) >> 1;
         uint32_t ch = (h + 1u) >> 1;
-        Nv12UploadArgs a = { t, nv12 + uv_off, stride, cw, ch };
+        size_t uv_avail = (avail_bytes > (size_t)uv_off) ? (avail_bytes - (size_t)uv_off) : 0u;
+        Nv12UploadArgs a = { t, nv12 + uv_off, uv_avail, stride, cw, ch, 0ull };
         gx2_exec_on_owner(nv12_upload_on_owner, &a);
-        return true;
+        return a.out_ts;
     }
 
-    // Full RGBA8 software YUV420 (NV12) -> RGBA8 upload (BT.709 fast integer path)
+    // Full RGBA8 software YUV420 (NV12) -> RGBA8 upload (BT.709 fast integer path).
+    // Reuse a persistent 256B-aligned scratch buffer instead of per-frame malloc/free (3.69 MiB @ 720p).
+    if (!wiiu_platform_in_foreground()) return 0ull;
+    if (s_nv12_rgba_buf && s_nv12_rgba_in_mem1 &&
+        s_nv12_rgba_mem1_epoch != wiiu_mem1_epoch()) {
+        // MEM1 heap was torn down across a HOME Menu release/acquire cycle.
+        s_nv12_rgba_buf        = NULL;
+        s_nv12_rgba_cap        = 0u;
+        s_nv12_rgba_in_mem1    = false;
+        s_nv12_rgba_mem1_epoch = 0u;
+    }
     size_t rgba_sz = (size_t)w * (size_t)h * 4u;
-    uint8_t *rgba = (uint8_t *)malloc(rgba_sz);
-    if (!rgba) return false;
+    if (s_nv12_rgba_cap < rgba_sz) {
+        hle_nvn_release_nv12_scratch();
+        s_nv12_rgba_buf = (uint8_t *)wiiu_mem2_alloc(rgba_sz, 256u);
+        if (s_nv12_rgba_buf) {
+            s_nv12_rgba_in_mem1    = false;
+            s_nv12_rgba_mem1_epoch = 0u;
+        } else {
+            s_nv12_rgba_buf = (uint8_t *)wiiu_mem1_alloc(rgba_sz, 256u);
+            if (s_nv12_rgba_buf) {
+                s_nv12_rgba_in_mem1    = true;
+                s_nv12_rgba_mem1_epoch = wiiu_mem1_epoch();
+            } else {
+                // Coalescing RT heap fallback (wiiu_mem2_free routes rt_owns automatically)
+                s_nv12_rgba_buf        = (uint8_t *)wiiu_mem2_rt_alloc(rgba_sz, 256u);
+                s_nv12_rgba_in_mem1    = false;
+                s_nv12_rgba_mem1_epoch = 0u;
+            }
+        }
+        if (!s_nv12_rgba_buf) return 0ull;
+        s_nv12_rgba_cap = rgba_sz;
+    }
+    uint8_t *rgba = s_nv12_rgba_buf;
 
     const uint8_t *y_plane  = nv12;
     const uint8_t *uv_plane = nv12 + uv_off;
@@ -263,15 +319,28 @@ bool hle_nvn_upload_nv12(uint64_t guest_tex, const uint8_t *nv12,
             dst += 4;
         }
     }
+    DCFlushRange(rgba, (uint32_t)rgba_sz);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    Nv12UploadArgs a = { t, rgba, w * 4u, w, h };
+    Nv12UploadArgs a = { t, rgba, rgba_sz, w * 4u, w, h, 0ull };
     gx2_exec_on_owner(nv12_upload_on_owner, &a);
-    free(rgba);
-    return true;
+    return a.out_ts;
 #else
+    (void)avail_bytes;
     (void)uv_off;
-    return true;
+    return 0ull;
 #endif
+}
+
+bool hle_nvn_upload_nv12(uint64_t guest_tex, const uint8_t *nv12,
+                         uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
+    if (!guest_tex || !nv12 || w == 0 || h == 0) return false;
+    NvnTexture *t = NVN_HOST(NvnTexture, guest_tex);
+    if (!t) return false;
+    uint32_t eff_stride = (stride < w) ? w : stride;
+    size_t avail = (size_t)uv_off + (size_t)((h + 1u) >> 1) * (size_t)eff_stride;
+    (void)hle_nvn_upload_nv12_ts(guest_tex, nv12, avail, w, h, eff_stride, uv_off);
+    return true;
 }
 
 // ============================================================================
@@ -286,6 +355,7 @@ void nvn_wiiu_init(void) {
 }
 
 void nvn_wiiu_frame_pump(void) {
+    if (!wiiu_platform_in_foreground()) return;
     wiiu_input_poll();
 #ifdef __WIIU__
     gx2_pump_owner_queue(16000000ull);
@@ -295,6 +365,7 @@ void nvn_wiiu_frame_pump(void) {
 extern void vi_wiiu_shutdown(void);
 
 void nvn_wiiu_shutdown(void) {
+    hle_nvn_release_nv12_scratch();
     fs_wiiu_shutdown();
     audio_wiiu_shutdown();
     vi_wiiu_shutdown();

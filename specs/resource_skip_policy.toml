@@ -1,0 +1,234 @@
+# ACNH Wii U — Tier-0 RomFS Completeness & Resource Skip-Safety Specification
+#
+# Single source of truth for all active RomFS preload skips, on-demand caches,
+# spill caps, CompWeak eviction guards, optional media streams, and virtual
+# audio transforms in runtime/core/loader.c, runtime/services/fs_wiiu.c, and
+# runtime/hle/movie_wiiu.c.
+#
+# Verified against build/title/content/romfs_index.bin + romfs_*.pak by:
+#   python3 acnh-wiiu/tools/verify_romfs_completeness.py
+
+schema_version = 1
+
+[romfs]
+wrfx_version = 2
+max_paks = 16
+max_pak_bytes = 2146435072 # 2047 MiB (32-bit fseek limit on Wii U Cafe OS)
+min_total_files = 66000
+
+[message_heap_budgets]
+# Mirrors hle_exp_heap_try_create_wrap() for "MsgHeapTextRes" in runtime/core/loader.c:2711-2719
+heap_name = "MsgHeapTextRes"
+base_kib = 13696
+extra_1536_kib_regions = ["EUde", "EUfr", "USfr"]
+extra_768_kib_regions = ["EUes", "EUit", "EUnl", "USes"]
+expected_regions = [
+    "CNzh",
+    "EUde",
+    "EUen",
+    "EUes",
+    "EUfr",
+    "EUit",
+    "EUnl",
+    "EUru",
+    "JPja",
+    "KRko",
+    "TWzh",
+    "USen",
+    "USes",
+    "USfr",
+]
+files_per_region = 11
+
+# ============================================================================
+# 1. On-demand FldOut*_pbc LRU cache (loader.c:4339-4343, 5629-5798)
+# ============================================================================
+[rules.fldout_pbc_on_demand]
+kind = "on_demand_cache"
+description = "Skip boot-preload of Model/FldOut*_pbc in ResUnitMgr and serve via 16x54 KiB on-demand WLZ4->SARC->pbc LRU cache"
+parent_heap = "ResUnitMgr"
+retail_only = false
+max_uncomp_bytes = 55296 # 54 KiB = PBC_CACHE_SLOT_BYTES
+cache_slots = 16
+container = "SARC"
+inner_magic = "pbc\\0"
+min_files = 136          # 84 non-sea + 52 sea
+min_non_sea_files = 84
+min_sea_files = 52
+must_not_match = [
+    "Model/FldOutS00.Nin_NX_NVN.zs",
+    "Model/FldOutE00.Nin_NX_NVN.zs",
+    "Model/FldOutW00.Nin_NX_NVN.zs",
+    "Model/FldOutN00.Nin_NX_NVN.zs",
+    "Model/FldOutSAirPortLeft00.Nin_NX_NVN.zs",
+]
+
+[rules.fldout_pbc_on_demand.match]
+prefix = "Model/FldOut"
+substrings = ["_pbc"]
+suffixes = [".Nin_NX_NVN.zs"]
+
+[rules.fldout_pbc_on_demand.provider]
+source = "runtime/core/loader.c"
+hooks = ["0x01169660", "0x010c6930", "0x010c69e0", "0x02c84e50"]
+
+# ============================================================================
+# 2. Distant outer-horizon sea tiles (loader.c:4339-4343, 4509)
+# ============================================================================
+[rules.fldout_sea_horizon]
+kind = "boot_preload_skip"
+description = "Skip distant outer-horizon Model/FldOutSea* tiles in ResUnitMgr while keeping all visual beach/rock/airport strips"
+parent_heap = "ResUnitMgr"
+retail_only = false
+min_files = 104 # 52 visual + 52 _pbc
+must_not_match = [
+    "Model/FldOutS00.Nin_NX_NVN.zs",
+    "Model/FldOutE00.Nin_NX_NVN.zs",
+    "Model/FldOutW00.Nin_NX_NVN.zs",
+    "Model/FldOutN00.Nin_NX_NVN.zs",
+    "Model/FldOutSAirPortLeft00.Nin_NX_NVN.zs",
+]
+must_exist_in_romfs = [
+    "Model/FldOutS00.Nin_NX_NVN.zs",
+    "Model/FldOutE00.Nin_NX_NVN.zs",
+    "Model/FldOutW00.Nin_NX_NVN.zs",
+    "Model/FldOutSAirPortLeft00.Nin_NX_NVN.zs",
+]
+
+[rules.fldout_sea_horizon.match]
+prefix = "Model/FldOutSea"
+
+[rules.fldout_sea_horizon.provider]
+source = "runtime/core/loader.c"
+hooks = []
+
+# ============================================================================
+# 3. Fence* preload skip with FenceShareTexture spill exception (loader.c:5899, 6099-6100)
+# ============================================================================
+[rules.fence_preload]
+kind = "boot_preload_skip"
+description = "Skip bulk StaticResUnitMgr boot-preload of Model/Fence*; Model/FenceShareTexture.Nin_NX_NVN retains CompWeak spill exception"
+parent_heap = "StaticResUnitMgr"
+retail_only = false
+min_files = 18
+spill_exceptions = ["Model/FenceShareTexture.Nin_NX_NVN"]
+must_exist_in_romfs = [
+    "Model/FenceShareTexture.Nin_NX_NVN.zs",
+]
+must_not_match = []
+
+[rules.fence_preload.match]
+prefix = "Model/Fence"
+
+[rules.fence_preload.provider]
+source = "runtime/core/loader.c"
+hooks = []
+
+# ============================================================================
+# 4. Retail-only FldUnitRoad* preload skip (loader.c:5900, 6101)
+# ============================================================================
+[rules.fld_unit_road_retail]
+kind = "boot_preload_skip"
+description = "Skip StaticResUnitMgr boot-preload of Model/FldUnitRoad* path overlays in retail Wii U memory mode (-11.61 MiB)"
+parent_heap = "StaticResUnitMgr"
+retail_only = true
+min_files = 18
+must_not_match = []
+
+[rules.fld_unit_road_retail.match]
+prefix = "Model/FldUnitRoad"
+
+[rules.fld_unit_road_retail.provider]
+source = "runtime/core/loader.c"
+hooks = []
+
+# ============================================================================
+# 5. Ambient Insect* spill cap + AS animation guard (loader.c:4510, 4524, 5027-5043)
+# ============================================================================
+[rules.insect_ambient_cap]
+kind = "spill_cap"
+description = "Cap CompWeak spill for ambient Model/Insect* assets to 320 KiB and guard Actor AS animation lookup against NULL slot array"
+parent_heap = "ResUnitMgr"
+retail_only = false
+max_spill_bytes = 327680 # 320 KiB
+min_files = 92
+must_not_match = []
+
+[rules.insect_ambient_cap.match]
+prefix = "Model/Insect"
+
+[rules.insect_ambient_cap.provider]
+source = "runtime/core/loader.c"
+hooks = ["0x01046b40"]
+
+# ============================================================================
+# 6. CompWeak shader compressed-source-only eviction (loader.c:4166-4172)
+# ============================================================================
+[rules.compweak_shader_eviction]
+kind = "compweak_eviction"
+description = "Allow ResMgr_CompWeak to evict compressed Shader/*.szs and Shader/*.zs source archives only; unpacked shader archives own live reflection/UBO tables"
+parent_heap = "ResMgr_CompWeak"
+retail_only = false
+min_files = 3
+must_not_match = [
+    "Shader/Park_UBER_All.Nin_NX_NVN",
+    "Shader/Park_Proc.Nin_NX_NVN.release",
+    "Shader/apkg.Nin_NX_NVN.release",
+]
+
+[rules.compweak_shader_eviction.match]
+prefix = "Shader/"
+suffixes = [".szs", ".zs"]
+
+[rules.compweak_shader_eviction.provider]
+source = "runtime/core/loader.c"
+hooks = []
+
+# ============================================================================
+# 7. Opening movie H.264 with graceful EOS fallback (runtime/hle/movie_wiiu.c)
+# ============================================================================
+[rules.opening_movie_h264]
+kind = "optional_stream"
+description = "Hardware H.264 playback of Movie/OpeningMovie.h264 with graceful instant EOS fallback in movie_wiiu.c if absent or skipped"
+parent_heap = "HLE_Movie"
+retail_only = false
+min_files = 1
+must_not_match = []
+
+[rules.opening_movie_h264.match]
+prefix = "Movie/OpeningMovie.h264"
+suffixes = [".h264"]
+
+[rules.opening_movie_h264.provider]
+source = "runtime/hle/movie_wiiu.c"
+fallback = "graceful_eos"
+hooks = []
+
+# ============================================================================
+# 8. Virtual 24 kHz IMA-ADPCM .bars compression (fs_wiiu.c:2560-2670, loader.c:5529-5627)
+# ============================================================================
+[rules.bars_ima_virtual_compression]
+kind = "virtual_transform"
+description = "Offline pre-baked (Wave V) + runtime-compatible 4-bit IMA-ADPCM Sound/Resource/*.bars (48 kHz Mode A for Doubutsugo_*, 24 kHz Mode B for SFX, excluding Bgm_Base.bars); 582 banks baked offline (398 remain >= 128 KiB post-compression); Doubutsugo_* decoded on-demand via 53248 B scratch"
+parent_heap = "ForXLinkAsset"
+retail_only = false
+min_files = 390
+doubutsugo_prefix = "Sound/Resource/Doubutsugo_"
+min_doubutsugo_files = 8
+scratch_bytes = 53248 # 0xD000 = DOUBUTSUGO_SCRATCH_SZ (48 KiB PCM + 1200 zero guard samples)
+must_not_match = [
+    "Sound/Resource/Bgm_Base.bars",
+]
+must_exist_in_romfs = [
+    "Sound/Resource/Bgm_Base.bars",
+]
+
+[rules.bars_ima_virtual_compression.match]
+prefix = "Sound/Resource/"
+suffixes = [".bars"]
+exclude_paths = ["Sound/Resource/Bgm_Base.bars"]
+min_virtual_bytes = 131072 # 128 KiB
+
+[rules.bars_ima_virtual_compression.provider]
+source = "runtime/services/fs_wiiu.c"
+hooks = ["0x02bf9d30"]

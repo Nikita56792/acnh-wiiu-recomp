@@ -1,0 +1,86 @@
+# Fast incremental Shadow HLE Differential Oracle build (<3s) for acnh-wiiu.
+# Reuses prebuilt build/obj_host/libacnh_gen_host.a and portable runtime objects in build/obj_host/rt/
+# (excluding host_main.o, dispatch.o, and any non-oracle oracle.o), compiling ONLY
+# oracle.o and dispatch_oracle.o with -DACNH_SHADOW_ORACLE=1 -O2 -ffp-contract=off.
+#
+# Usage:
+#   make -f Makefile.oracle
+#   ./build/acnh_oracle --fuzz-all --iters 2000 [--world-probes] [--json]
+
+CC            := clang
+BUILD_DIR     := build
+GEN_DIR       := $(BUILD_DIR)/gen_turbo
+HOST_OBJ_DIR  := $(BUILD_DIR)/obj_host
+ORACLE_OBJ_DIR:= $(BUILD_DIR)/obj_oracle
+HOST_COMPAT_H := $(HOST_OBJ_DIR)/host_compat.h
+GEN_ARCHIVE   := $(HOST_OBJ_DIR)/libacnh_gen_host.a
+TARGET        := $(BUILD_DIR)/acnh_oracle
+
+# Auto-detect macOS Homebrew / conda / /usr/local prefixes for lz4 and zstd
+LZ4_CANDIDATES  := /opt/homebrew/opt/lz4 /opt/homebrew /usr/local/opt/lz4 /usr/local /opt/miniconda3
+ZSTD_CANDIDATES := /opt/homebrew/opt/zstd /opt/homebrew /usr/local/opt/zstd /usr/local /opt/miniconda3
+
+LZ4_PREFIX    := $(firstword $(foreach d,$(LZ4_CANDIDATES),$(if $(wildcard $(d)/include/lz4.h),$(d))))
+ZSTD_PREFIX   := $(firstword $(foreach d,$(ZSTD_CANDIDATES),$(if $(wildcard $(d)/include/zstd.h),$(d))))
+ifeq ($(LZ4_PREFIX),)
+LZ4_PREFIX    := $(shell brew --prefix lz4 2>/dev/null)
+endif
+ifeq ($(ZSTD_PREFIX),)
+ZSTD_PREFIX   := $(shell brew --prefix zstd 2>/dev/null)
+endif
+
+EXTRA_INCS    := $(if $(LZ4_PREFIX),-I$(LZ4_PREFIX)/include) \
+                 $(if $(ZSTD_PREFIX),-I$(ZSTD_PREFIX)/include)
+EXTRA_LIBS    := $(if $(LZ4_PREFIX),-L$(LZ4_PREFIX)/lib -Xlinker -rpath -Xlinker $(LZ4_PREFIX)/lib) \
+                 $(if $(ZSTD_PREFIX),-L$(ZSTD_PREFIX)/lib -Xlinker -rpath -Xlinker $(ZSTD_PREFIX)/lib)
+
+INC_FLAGS     := -Iruntime/include -Iruntime/nvn -Iruntime/core \
+                 -I$(GEN_DIR)/main/hot_0 \
+                 $(EXTRA_INCS)
+
+ORACLE_CFLAGS := -O2 -ffp-contract=off -DACNH_SHADOW_ORACLE=1 -MMD -MP \
+                 -include $(HOST_COMPAT_H) \
+                 -Wall -Wextra \
+                 -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-variable \
+                 $(INC_FLAGS)
+
+LDFLAGS       := $(EXTRA_LIBS)
+LIBS          := -llz4 -lzstd -lz -lpthread -lm
+
+# Reuse all portable runtime objects from build/obj_host/rt/ except host_main.o, dispatch.o, oracle.o
+HOST_RT_OBJS  := $(filter-out %/host_main.o %/dispatch.o %/oracle.o, \
+                     $(sort $(wildcard $(HOST_OBJ_DIR)/rt/*/*.o)))
+
+ORACLE_O      := $(ORACLE_OBJ_DIR)/oracle.o
+DISPATCH_O    := $(ORACLE_OBJ_DIR)/dispatch_oracle.o
+
+.PHONY: all clean info
+
+all: $(TARGET)
+
+info:
+	@echo "HOST_RT_OBJS: $(words $(HOST_RT_OBJS))"
+	@echo "GEN_ARCHIVE:  $(GEN_ARCHIVE)"
+	@echo "TARGET:       $(TARGET)"
+
+$(HOST_COMPAT_H):
+	@mkdir -p $(dir $@)
+	@printf '#pragma once\n#include "rt.h"\n#undef ACNH_HOT\n#define ACNH_HOT\n' > $@
+
+$(ORACLE_O): runtime/core/oracle.c runtime/core/oracle.h | $(HOST_COMPAT_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(ORACLE_CFLAGS) -c runtime/core/oracle.c -o $@
+
+$(DISPATCH_O): runtime/core/dispatch.c | $(HOST_COMPAT_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(ORACLE_CFLAGS) -c runtime/core/dispatch.c -o $@
+
+$(TARGET): $(ORACLE_O) $(DISPATCH_O) $(HOST_RT_OBJS) $(GEN_ARCHIVE)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(LDFLAGS) $(ORACLE_O) $(DISPATCH_O) $(HOST_RT_OBJS) $(GEN_ARCHIVE) $(LIBS) -o $@
+	@echo "Built $@ ($$(stat -f%z $@ 2>/dev/null || stat -c%s $@) bytes)"
+
+clean:
+	rm -rf $(ORACLE_OBJ_DIR) $(TARGET)
+
+-include $(ORACLE_O:.o=.d) $(DISPATCH_O:.o=.d)

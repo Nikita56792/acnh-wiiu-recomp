@@ -16,12 +16,13 @@ typedef uint64_t OSTime;
 static bool s_force_draw_serial;
 static unsigned seq, flush_order, drain_order, wait_order;
 static OSTime submitted=27,retired;
+static void gx2_replay_flush_staged_cpu_to_gpu(void) {}
 static void GX2Flush(void) { flush_order=++seq; }
 static bool gx2_drain_completed(void) { drain_order=++seq; return false; }
 static OSTime GX2GetLastSubmittedTimeStamp(void) { return submitted; }
 static OSTime GX2GetRetiredTimeStamp(void) { return retired; }
 static void GX2WaitTimeStamp(OSTime ts) { assert(ts==submitted);wait_order=++seq;retired=ts; }
-'''+function(s,'diag_wait_after_draw')+r'''
+'''+function(s,'diag_wait_after_draw_slow')+'\n'+function(s,'diag_wait_after_draw')+r'''
 int main(void) {
  diag_wait_after_draw(); assert(!seq);
  s_force_draw_serial=true;diag_wait_after_draw();

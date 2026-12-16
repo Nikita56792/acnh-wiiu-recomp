@@ -9,6 +9,7 @@
 // all cloth substeps, Verlet integration, link/local-range constraints, and capsule
 // collisions operate on native PPC32 floats without per-access lwbrx/stwbrx stalls.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #include "cpu.h"
@@ -21,15 +22,15 @@ extern "C" {
 
 #define CLOTH_NBUF_MAX 256u
 
-typedef struct {
+typedef struct __attribute__((aligned(16))) {
     float x, y, z, w;
 } ClothVec4;
 
-typedef struct {
+typedef struct __attribute__((aligned(16))) {
     float mass, inv_mass, rad, fric;
 } ClothPData;
 
-typedef struct {
+typedef struct __attribute__((aligned(16))) {
     uint32_t   sim_data;    // guest VA of hclSimClothInstance
     uint32_t   setup_data;  // guest VA of hclSimClothData
     uint32_t   pos_base;    // guest VA of currentPositions (sim_data + 0x20)
@@ -40,10 +41,27 @@ typedef struct {
     uint8_t    prev_dirty;  // 1 if prev[] has unflushed writes
     uint8_t    valid;       // 1 if pos[] & prev[] are synced with guest RAM
     uint8_t    _pad;
+    uint32_t   _pad2;       // pads header to +0x20 so pos/prev/pdata are 16-byte aligned
     ClothVec4  pos[CLOTH_NBUF_MAX];
     ClothVec4  prev[CLOTH_NBUF_MAX];
     ClothPData pdata[CLOTH_NBUF_MAX];
 } ClothNativeBuf;
+
+#if defined(__cplusplus)
+static_assert((offsetof(ClothNativeBuf, pos) % 16u) == 0u,
+              "ClothNativeBuf.pos must be 16-byte aligned");
+static_assert((offsetof(ClothNativeBuf, prev) % 16u) == 0u,
+              "ClothNativeBuf.prev must be 16-byte aligned");
+static_assert((offsetof(ClothNativeBuf, pdata) % 16u) == 0u,
+              "ClothNativeBuf.pdata must be 16-byte aligned");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert((offsetof(ClothNativeBuf, pos) % 16u) == 0u,
+               "ClothNativeBuf.pos must be 16-byte aligned");
+_Static_assert((offsetof(ClothNativeBuf, prev) % 16u) == 0u,
+               "ClothNativeBuf.prev must be 16-byte aligned");
+_Static_assert((offsetof(ClothNativeBuf, pdata) % 16u) == 0u,
+               "ClothNativeBuf.pdata must be 16-byte aligned");
+#endif
 
 ACNH_ALWAYS_INLINE void cloth_nbuf_load_pos_prev(const uint8_t *m, ClothNativeBuf *nb) {
     uint32_t n = nb->num_parts;

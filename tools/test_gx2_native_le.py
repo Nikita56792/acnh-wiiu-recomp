@@ -15,6 +15,7 @@ REPLAY_SRC = (ROOT / 'runtime/nvn/gx2/gx2_replay.c').read_text()
 TEX_SRC = (ROOT / 'runtime/nvn/gx2/gx2_textures.c').read_text()
 HDR_SRC = (ROOT / 'runtime/nvn/gx2/gx2_backend.h').read_text()
 MAIN_SRC = (ROOT / 'runtime/core/main_wiiu.c').read_text()
+PLAT_SRC = (ROOT / 'runtime/core/wiiu_platform.c').read_text()
 DEV_SRC = (ROOT / 'runtime/nvn/gx2/gx2_device.c').read_text()
 
 # Structural invariants across production files
@@ -22,8 +23,24 @@ assert 'extern bool      g_gx2_is_real_wiiu;' in HDR_SRC
 assert 'bool g_gx2_is_real_wiiu = false;' in DEV_SRC
 assert 'g_gx2_is_real_wiiu = (s_init_mem2_before > 0u && s_init_mem2_before <= (920u << 20));' in MAIN_SRC
 assert 'LOG("[gx2/hw] real_wiiu=%d (init_mem2=%zu MiB)\\n"' in MAIN_SRC
+assert 'wiiu_mem2_rt_init(16u * 1024u * 1024u);' in MAIN_SRC
+assert 'wiiu_mem2_movie_init(23u * 1024u * 1024u);' in MAIN_SRC
+assert 'wiiu_mem2_cmdbuf_init(6u * 1024u * 1024u);' in MAIN_SRC
+assert PLAT_SRC.count('MEM_EXP_HEAP_MODE_FIRST_FREE);') >= 5
+assert 'MEM_EXP_HEAP_MODE_NEAREST_SIZE' not in PLAT_SRC
+assert 'void wiiu_mem2_free_cache_invalidate(void)' in PLAT_SRC
+assert 'size_t wiiu_mem2_free_bytes_uncached(void)' in PLAT_SRC
+assert 'void gx2_tex_evict_guest_range(uint64_t base, uint64_t size)' in TEX_SRC
+assert 'static volatile uint32_t s_font_atlas_write_gen      = 1u;' in TEX_SRC
+assert 'GX2CalcDepthBufferHiZInfo(' in TEX_SRC
 assert '#define UBO_RING_HALF_SIZE (1024u << 10)' in REPLAY_SRC
+assert 'const uint32_t cmd_buf_sz = 1024u * 1024u;' in DEV_SRC
 assert 'GX2_INDEX_TYPE_U32_LE' in REPLAY_SRC
+assert 'lequal_slack' not in REPLAY_SRC
+assert '#define RSCALE_STEP_COUNT  8u' in REPLAY_SRC
+assert '#define RSCALE_STEP_FULL   (RSCALE_STEP_COUNT - 1u)' in REPLAY_SRC
+assert '#define DRS_STEP_COUNT         8u' in DEV_SRC
+assert '#define DRS_MAX_STEP           (DRS_STEP_COUNT - 1u)' in DEV_SRC
 assert 'uint64_t _rw0 = s_ring_reuse_wait_ns;' in REPLAY_SRC
 assert 'uint64_t rw_dt  = s_ring_reuse_wait_ns - _rw0;' in REPLAY_SRC
 
@@ -35,6 +52,19 @@ fill_sent_fn = function(REPLAY_SRC, 'fill_tex2d_sentinel_row')
 fill_rows_fn = function(REPLAY_SRC, 'fill_tex2d_rows')
 ring_lookup_fn = function(REPLAY_SRC, 'ring_tex2d_lookup')
 ubo_flush_fn = function(REPLAY_SRC, 'ubo_ring_flush_dirty')
+flush_before_draw_fn = function(REPLAY_SRC, 'gx2_replay_flush_staged_before_draw')
+tri_pt_fn = function(REPLAY_SRC, 'tri_contains_pt')
+tri_cov_fn = function(REPLAY_SRC, 'tri_covers_ndc_square')
+quad_cov_fn = function(REPLAY_SRC, 'strip_quad_covers_ndc_square')
+coh_snap_decls_start = REPLAY_SRC.index('typedef struct CohSnapEntry {')
+coh_snap_decls_end = REPLAY_SRC.index('static __attribute__((noinline)) void materialize_pending_clears')
+coh_snap_decls = REPLAY_SRC[coh_snap_decls_start:coh_snap_decls_end]
+coh_snap_set_fn = function(REPLAY_SRC, 'coh_snap_set')
+coh_snap_get_fn = function(REPLAY_SRC, 'coh_snap_get_or_alloc')
+drs_decls_start = DEV_SRC.index('#define DRS_STEP_COUNT')
+drs_decls_end = DEV_SRC.index('// Safe PPC32 rA=0')
+drs_decls = DEV_SRC[drs_decls_start:drs_decls_end]
+drs_update_fn = function(DEV_SRC, 'gx2_drs_update_gpu')
 
 HARNESS = r'''
 #include <assert.h>
@@ -88,6 +118,7 @@ enum {
     GX2_SURFACE_FORMAT_SINT_R32_G32_B32_A32 = 0x335u,
     GX2_SURFACE_FORMAT_UINT_R16_G16_B16_A16 = 0x11Fu,
     GX2_SURFACE_FORMAT_SINT_R16_G16_B16_A16 = 0x31Fu,
+    GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER = 1u << 0,
     GX2_INVALIDATE_MODE_CPU = 1u << 6,
     GX2_INVALIDATE_MODE_UNIFORM_BLOCK = 1u << 2,
 };
@@ -99,6 +130,10 @@ static bool g_gx2_is_real_wiiu = false;
 static uint32_t s_tex2d_nonce = 0u;
 static uint32_t g_bswap_copies = 0u;
 static uint32_t g_gx2_inval_calls = 0u;
+static GX2InvalidateMode g_gx2_last_inval_mode = 0u;
+static uint32_t g_dc_store_calls = 0u;
+static void *g_dc_store_last_ptr = NULL;
+static uint32_t g_dc_store_last_sz = 0u;
 
 static void GX2InitTextureRegs(GX2Texture *t) {
     // Match real Wii U gx2.rpl: sets ENDIAN_SWAP=0 in regs[2] bits [13:12], leaves other bits intact
@@ -106,8 +141,15 @@ static void GX2InitTextureRegs(GX2Texture *t) {
 }
 
 static void GX2Invalidate(GX2InvalidateMode mode, void *p, uint32_t sz) {
-    (void)mode; (void)p; (void)sz;
+    (void)p; (void)sz;
+    g_gx2_last_inval_mode = mode;
     g_gx2_inval_calls++;
+}
+
+static void DCStoreRange(void *p, uint32_t sz) {
+    g_dc_store_last_ptr = p;
+    g_dc_store_last_sz  = sz;
+    g_dc_store_calls++;
 }
 
 static void copy_le32_to_be32(uint8_t *dst, const uint8_t *src, size_t n) {
@@ -137,6 +179,7 @@ typedef struct {
     bool is_host_be;
     bool is_coh;
     bool is_guest;
+    uint8_t miss_streak;
     uint32_t p0, p1, dirty_gen;
     uint64_t quick_hash;
 } RingTex2dCacheEntry;
@@ -154,7 +197,13 @@ static bool mut_gen_pages_clean(uint32_t a, uint32_t b, uint16_t g) { (void)a; (
 static void invalidate_last_tex_ptr(const GX2Texture *t) { (void)t; }
 static uint64_t g_to_guest(const void *p) { return (uint64_t)(uintptr_t)p; }
 static uint32_t gx2_guest_dirty_gen_at(uint64_t ga, uint64_t sz, bool *coh) { (void)ga; (void)sz; *coh = true; return 0u; }
-static uint64_t ubo_quick_hash(const uint8_t *src, uint64_t sz) { (void)src; (void)sz; return 1ull; }
+static uint32_t g_ubo_hash_calls = 0u;
+static uint64_t ubo_quick_hash(const uint8_t *src, uint64_t sz) { (void)src; (void)sz; g_ubo_hash_calls++; return 1ull; }
+static bool s_coalesce_staged_dcstore = true;
+static uint32_t s_tex2d_dirty_pool_mask = 0u;
+static uint32_t g_tex2d_flush_calls = 0u;
+static void tex2d_pools_flush_dirty(void) { g_tex2d_flush_calls++; s_tex2d_dirty_pool_mask = 0u; }
+static inline void ubo_ring_flush_dirty(void);
 
 static struct {
     uint8_t *ubo_ring;
@@ -163,7 +212,45 @@ static struct {
     uint32_t ubo_ring_dirty_start;
     uint32_t ubo_ring_dirty_end;
     uint32_t ubo_ring_dirty_modes;
+    uint32_t cemu_staged_draws;
 } s_st;
+
+static void ubo_ring_flush_dirty_fast(void) {
+    if (s_st.ubo_ring_dirty_start == 0xFFFFFFFFu) return;
+    ubo_ring_flush_dirty();
+}
+
+static struct {
+    float    last_gpu_busy_ms;
+    int8_t   drs_override_step;
+    bool     drs_enabled;
+    uint32_t drs_low_draw_streak;
+    uint8_t  drs_step_idx;
+    uint8_t  drs_panic_streak;
+    uint8_t  drs_high_streak;
+    uint8_t  drs_low_streak;
+    float    drs_ema_ms;
+    float    drs_scale_x;
+    float    drs_scale_y;
+    float    frame_drs_scale;
+    float    drs_min_scale;
+    float    drs_max_scale;
+} g_gx2;
+
+static uint8_t  g_snap_ring[256u * 1024u];
+static uint32_t g_snap_ring_pos = 0u;
+static uint32_t g_snap_alloc_calls = 0u;
+static uint8_t *ubo_ring_alloc(uint32_t sz, uint32_t align) {
+    if (align < 256u) align = 256u;
+    uint32_t pos = (g_snap_ring_pos + (align - 1u)) & ~(align - 1u);
+    if (pos + sz > sizeof(g_snap_ring)) return NULL;
+    g_snap_ring_pos = pos + sz;
+    g_snap_alloc_calls++;
+    return g_snap_ring + pos;
+}
+static void ubo_ring_mark_dirty(const uint8_t *dst, uint32_t sz, GX2InvalidateMode mode) {
+    (void)dst; (void)sz; (void)mode;
+}
 
 // PRODUCTION_CODE
 
@@ -262,35 +349,231 @@ int main(void) {
     assert(ring_tex2d_lookup(1, src, sizeof src, false, 256u, 16u, NULL, NULL) == NULL);
     puts("PASS: fill_tex2d_rows & ring_tex2d_lookup validate cleanly on both Cemu (BE) and Real Wii U (native LE)");
 
-    // 5. ubo_ring_flush_dirty: Cemu emits GX2Invalidate, Real Wii U avoids per-draw PM4 GX2Invalidate
+    // 5. ubo_ring_flush_dirty: Cemu emits GX2Invalidate(CPU | modes), Real Wii U emits DCStoreRange
+    //    (0 GX2Invalidate per draw! GPU KCache/VC is invalidated once per half on init/flip/wrap)
     static uint8_t ring_mem[4096];
     s_st.ubo_ring = ring_mem;
     s_st.ubo_ring_half = 0u;
     s_st.ubo_ring_half_cap = 2048u;
     g_gx2_is_real_wiiu = false;
     g_gx2_inval_calls = 0u;
+    g_gx2_last_inval_mode = 0u;
+    g_dc_store_calls = 0u;
+    g_dc_store_last_ptr = NULL;
+    g_dc_store_last_sz = 0u;
     s_st.ubo_ring_dirty_start = 0u;
     s_st.ubo_ring_dirty_end   = 512u;
     s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
     ubo_ring_flush_dirty();
     assert(g_gx2_inval_calls == 1u);
+    assert(g_gx2_last_inval_mode == (GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_UNIFORM_BLOCK));
+    assert(g_dc_store_calls == 0u);
 
     g_gx2_is_real_wiiu = true;
+    g_gx2_last_inval_mode = 0u;
     s_st.ubo_ring_dirty_start = 0u;
     s_st.ubo_ring_dirty_end   = 512u;
     s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
     ubo_ring_flush_dirty();
-    assert(g_gx2_inval_calls == 1u); // No per-draw GX2Invalidate on real HW (uses DCFlushRangeNoSync + sync)
-    puts("PASS: ubo_ring_flush_dirty preserves GX2Invalidate on Cemu and skips per-draw PM4 sync on Real Wii U");
+    assert(g_gx2_inval_calls == 1u); // 0 GX2Invalidate per draw on Real Wii U!
+    assert(g_dc_store_calls == 1u);
+    assert(g_dc_store_last_ptr == ring_mem && g_dc_store_last_sz == 512u);
+    puts("PASS: ubo_ring_flush_dirty emits GX2Invalidate(CPU|modes) on Cemu and DCStoreRange on Real Wii U");
+
+    // 5b. Real Wii U ALWAYS flushes DCStoreRange before draw (immune to Cafe OS gx2.rpl PM4
+    //     auto-flush cache coherency hazards); Cemu 2.6 coalesces until >= 256 KiB (with rollback).
+    s_coalesce_staged_dcstore = true;
+    g_gx2_is_real_wiiu = true;
+    g_dc_store_calls = 0u;
+    g_tex2d_flush_calls = 0u;
+    s_st.cemu_staged_draws = 0u;
+    s_st.ubo_ring_dirty_start = 0u;
+    s_st.ubo_ring_dirty_end   = 1024u;
+    s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
+    gx2_replay_flush_staged_before_draw();
+    assert(g_dc_store_calls == 1u && g_tex2d_flush_calls == 1u);
+    assert(s_st.ubo_ring_dirty_start == 0xFFFFFFFFu);
+    // Rollback flag also flushes per-draw on Real Wii U
+    s_coalesce_staged_dcstore = false;
+    s_st.ubo_ring_dirty_start = 0u;
+    s_st.ubo_ring_dirty_end   = 512u;
+    s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
+    gx2_replay_flush_staged_before_draw();
+    assert(g_dc_store_calls == 2u && g_tex2d_flush_calls == 2u);
+    assert(s_st.ubo_ring_dirty_start == 0xFFFFFFFFu);
+    // Cemu 2.6 R1: coalesces across arbitrarily many draws while dirty_bytes < 256 KiB!
+    s_coalesce_staged_dcstore = true;
+    g_gx2_is_real_wiiu = false;
+    g_gx2_inval_calls = 0u;
+    g_tex2d_flush_calls = 0u;
+    s_st.cemu_staged_draws = 0u;
+    s_st.ubo_ring_dirty_start = 0u;
+    s_st.ubo_ring_dirty_end   = 65536u; // 64 KiB < 256 KiB: must NOT flush!
+    s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
+    for (int d = 0; d < 64; d++) {
+        gx2_replay_flush_staged_before_draw();
+    }
+    assert(g_gx2_inval_calls == 0u && g_tex2d_flush_calls == 0u);
+    // Cemu 2.6 R1: dirty_bytes >= 256 KiB triggers coalesced flush immediately!
+    s_st.ubo_ring_dirty_start = 0u;
+    s_st.ubo_ring_dirty_end   = 262144u;
+    s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
+    gx2_replay_flush_staged_before_draw();
+    assert(g_gx2_inval_calls == 1u && g_tex2d_flush_calls == 1u);
+    // Cemu 2.6 rollback (!s_coalesce_staged_dcstore) restores immediate per-draw flush!
+    s_coalesce_staged_dcstore = false;
+    s_st.ubo_ring_dirty_start = 0u;
+    s_st.ubo_ring_dirty_end   = 256u;
+    s_st.ubo_ring_dirty_modes = GX2_INVALIDATE_MODE_UNIFORM_BLOCK;
+    gx2_replay_flush_staged_before_draw();
+    assert(g_gx2_inval_calls == 2u && g_tex2d_flush_calls == 2u);
+    s_coalesce_staged_dcstore = true;
+    puts("PASS: gx2_replay_flush_staged_before_draw coalesces on Real Wii U & Cemu (256 KiB R1) with rollback");
+
+    // 5c. High-miss ring_tex2d_lookup skips hash on binds 3..17 and re-probes on bind 18
+    g_ubo_hash_calls = 0u;
+    s_stage_tex2d_cache[1][base] = (RingTex2dCacheEntry){
+        .gen = 1u, .src = src, .src_size = sizeof src, .slot = &slot_wiiu,
+        .sub_gen = s_coh_sub_gen - 1u, .mut_gen = 1u, .tex_w = 256u, .max_tex_h = 16u,
+        .is_host_be = false, .is_coh = true, .is_guest = true, .miss_streak = 0u, .quick_hash = 999ull,
+    };
+    for (int i = 0; i < 2; i++) {
+        s_stage_tex2d_cache[1][base].gen = 1u;
+        assert(ring_tex2d_lookup(1, src, sizeof src, false, 256u, 16u, NULL, NULL) == NULL);
+    }
+    assert(g_ubo_hash_calls == 2u && s_stage_tex2d_cache[1][base].miss_streak == 2u);
+    for (int i = 0; i < 15; i++) {
+        s_stage_tex2d_cache[1][base].gen = 1u;
+        assert(ring_tex2d_lookup(1, src, sizeof src, false, 256u, 16u, NULL, NULL) == NULL);
+    }
+    assert(g_ubo_hash_calls == 2u && s_stage_tex2d_cache[1][base].miss_streak == 17u); // 15 skips!
+    s_stage_tex2d_cache[1][base].gen = 1u;
+    assert(ring_tex2d_lookup(1, src, sizeof src, false, 256u, 16u, NULL, NULL) == NULL);
+    assert(g_ubo_hash_calls == 3u && s_stage_tex2d_cache[1][base].miss_streak == 2u); // re-probed!
+    // Verify hit resets miss_streak to 0
+    s_stage_tex2d_cache[1][base].gen = 1u;
+    s_stage_tex2d_cache[1][base].miss_streak = 17u;
+    s_stage_tex2d_cache[1][base].quick_hash = 1ull; // matches stub ubo_quick_hash() == 1ull
+    assert(ring_tex2d_lookup(1, src, sizeof src, false, 256u, 16u, NULL, NULL) == &s_stage_tex2d_cache[1][base]);
+    assert(s_stage_tex2d_cache[1][base].miss_streak == 0u);
+    puts("PASS: high-miss dynamic UBO/tex2d skips hash after 2 misses, re-probes on 16th, resets on hit");
+
+    // 5d. Conservative fullscreen-NDC coverage check for lazy clear elision
+    assert(tri_covers_ndc_square(-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f));
+    assert(tri_covers_ndc_square(-1.0f,  1.0f, 3.0f,  1.0f, -1.0f, -3.0f));
+    assert(!tri_covers_ndc_square(-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f));
+    assert(!tri_covers_ndc_square(-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f)); // only half screen!
+    const float qx_full[4] = { -1.0f,  1.0f, -1.0f,  1.0f };
+    const float qy_full[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
+    assert(strip_quad_covers_ndc_square(qx_full, qy_full));
+    const float qx_part[4] = { -0.8f,  0.8f, -0.8f,  0.8f };
+    assert(!strip_quad_covers_ndc_square(qx_part, qy_full));
+    const float qx_bow[4]  = { -1.0f,  1.0f,  1.0f, -1.0f };
+    const float qy_bow[4]  = { -1.0f, -1.0f,  1.0f,  1.0f };
+    assert(!strip_quad_covers_ndc_square(qx_bow, qy_bow)); // bowtie rejected!
+    puts("PASS: lazy clear elision NDC coverage check accepts fullscreen tri/strip and rejects partial/bowtie");
+
+    // 6. 4-way set-associative coh_snap_get_or_alloc + (base, end) containment dedup
+    coh_snap_cache_invalidate();
+    g_snap_ring_pos = 0u;
+    g_snap_alloc_calls = 0u;
+    static uint8_t big_vbo[4096];
+    for (uint32_t i = 0; i < sizeof big_vbo; i++) big_vbo[i] = (uint8_t)(i * 17u + 5u);
+    uint8_t *p_big = coh_snap_get_or_alloc(0x100000ull, big_vbo, 4096u, 4160u, 64u);
+    assert(p_big != NULL && g_snap_alloc_calls == 1u);
+    // Shifted-base slice inside [0x100000, 0x101000) -> 0 extra ring bytes!
+    uint8_t *p_sub = coh_snap_get_or_alloc(0x100200ull, big_vbo + 0x200u, 512u, 576u, 64u);
+    assert(p_sub == p_big + 0x200u && g_snap_alloc_calls == 1u);
+    // Repeat lookup hits aliased O(1) slot with 0 extra ring bytes!
+    uint8_t *p_sub2 = coh_snap_get_or_alloc(0x100200ull, big_vbo + 0x200u, 512u, 576u, 64u);
+    assert(p_sub2 == p_big + 0x200u && g_snap_alloc_calls == 1u);
+    // Cross-submit mutation inside sub-slice rejects stale snapshot and allocates fresh!
+    s_coh_sub_gen++;
+    big_vbo[0x240u] ^= 0xFFu;
+    uint8_t *p_sub_new = coh_snap_get_or_alloc(0x100200ull, big_vbo + 0x200u, 512u, 576u, 64u);
+    assert(p_sub_new != p_sub && g_snap_alloc_calls == 2u);
+    assert(memcmp(p_sub_new, big_vbo + 0x200u, 512u) == 0);
+    // 4-way associativity: 4 distinct bases hashing to the exact same set stay simultaneously resident!
+    coh_snap_cache_invalidate();
+    g_snap_ring_pos = 0u;
+    g_snap_alloc_calls = 0u;
+    uint64_t same_set_addrs[4];
+    uint32_t found = 0u;
+    uint32_t target_set = coh_snap_set(0x200000ull);
+    for (uint64_t a = 0x200000ull; found < 4u; a += 0x1000ull) {
+        if (coh_snap_set(a) == target_set) same_set_addrs[found++] = a;
+    }
+    uint8_t *way_ptrs[4];
+    for (uint32_t i = 0; i < 4u; i++) {
+        way_ptrs[i] = coh_snap_get_or_alloc(same_set_addrs[i], big_vbo, 256u, 320u, 64u);
+        assert(way_ptrs[i] != NULL);
+    }
+    assert(g_snap_alloc_calls == 4u);
+    for (uint32_t i = 0; i < 4u; i++) {
+        assert(coh_snap_get_or_alloc(same_set_addrs[i], big_vbo, 256u, 320u, 64u) == way_ptrs[i]);
+    }
+    assert(g_snap_alloc_calls == 4u);
+    puts("PASS: 4-way set-associative coh_snap_cache + (base, end) containment dedup verified");
+
+    // 7. 0.5625f (576x324) emergency Island DRS floor strictly gated on >=700 draws & ema > 28.5ms x6
+    memset(&g_gx2, 0, sizeof g_gx2);
+    g_gx2.drs_override_step = -1;
+    g_gx2.drs_enabled       = true;
+    g_gx2.drs_step_idx      = DRS_MAX_STEP;
+    g_gx2.drs_min_scale     = s_drs_steps[DRS_ISLAND_EMERG_STEP];
+    g_gx2.drs_max_scale     = 1.0f;
+    g_gx2.frame_drs_scale   = 1.0f;
+    g_gx2_is_real_wiiu      = true;
+    // Airport (<700 draws) under heavy GPU load MUST stop at index 1 (0.625f), NEVER reach 0.5625f!
+    for (int f = 0; f < 40; f++) {
+        gx2_drs_update_gpu(32.0f, 500u, 20u, 38.0f);
+    }
+    assert(g_gx2.drs_step_idx == DRS_PANIC_STEP && g_gx2.frame_drs_scale == 0.625f);
+    // Heavy outdoor Island (>=700 draws, ema > 28.5ms) reaches step 0 (0.5625f) after 6 consecutive frames!
+    for (int f = 0; f < 5; f++) {
+        gx2_drs_update_gpu(29.0f, 850u, 30u, 38.0f);
+    }
+    assert(g_gx2.drs_step_idx == DRS_PANIC_STEP);
+    gx2_drs_update_gpu(29.0f, 850u, 30u, 38.0f);
+    assert(g_gx2.drs_step_idx == DRS_ISLAND_EMERG_STEP && g_gx2.frame_drs_scale == 0.5625f);
+    // Leaving heavy outdoor into Airport/interior (<700 draws) immediately clamps back up to index 1 (0.625f)!
+    gx2_drs_update_gpu(29.0f, 500u, 20u, 38.0f);
+    assert(g_gx2.drs_step_idx == DRS_PANIC_STEP && g_gx2.frame_drs_scale == 0.625f);
+    puts("PASS: 0.5625f emergency Island DRS floor gated strictly on >=700 draws & ema>28.5ms x6");
 
     return 0;
 }
 '''
 
 assert 'eieio' not in ubo_flush_fn
-assert '"sync"' in ubo_flush_fn
+assert 'DCFlushRange(' not in ubo_flush_fn and 'DCFlushRangeNoSync(' not in ubo_flush_fn
+assert 'DCStoreRange(' in ubo_flush_fn
+assert 'GX2Invalidate(' in ubo_flush_fn
+assert 'DRS_EXEMPT_TEXSIZE_VS_HASH' in REPLAY_SRC
+assert '0x7012085db565a9bcULL' in REPLAY_SRC
 assert '__builtin_prefetch' not in REPLAY_SRC
 assert 'dcbt' not in REPLAY_SRC
+assert 's_nc_ubo_cand' not in REPLAY_SRC
+assert 's_ubo_coh_64k_pages' in REPLAY_SRC
+assert 'resolve_ibo_u16_slow(' in REPLAY_SRC
+assert 'DRAW_SLOW_THROTTLED' in REPLAY_SRC
+assert 'emit_gx2_draw_indexed(' in REPLAY_SRC
+assert 'GX2DrawIndexedEx(' in REPLAY_SRC
+assert 'acnh_perf_get_worldao_skips_u32(' in REPLAY_SRC
+assert 's_sub_perf_st' not in REPLAY_SRC
+assert 'dgen_epoch_settled' in REPLAY_SRC
+assert 'shared_clean_ubo' in REPLAY_SRC
+assert 'ring_lo + (uintptr_t)UBO_RING_SIZE' not in REPLAY_SRC
+assert 'rebind_after_ibo_ring_wrap_cold(' in REPLAY_SRC
+TEX_SRC = (ROOT / 'runtime/nvn/gx2/gx2_textures.c').read_text()
+assert 's_hiz_pinned_enabled                     = false;' in TEX_SRC
+assert 's_hiz_pinned_enabled        = false;' in TEX_SRC
+assert '#define RT_RECYCLE_MAX_BYTES  (3584u << 10)' in TEX_SRC
+KERNEL_SRC = (ROOT / 'runtime/core/kernel.c').read_text()
+assert '#define WORKER_PRESENTATION_WIIU_PRIO 13' in KERNEL_SRC
+LIBC_HLE_SRC = (ROOT / 'runtime/hle/libc_hle.c').read_text()
+assert 'float hot0_fast_tanf(float x)' in LIBC_HLE_SRC
+assert 'float acnh_fast_tanf(float x)' in LIBC_HLE_SRC
 
 prod = '\n'.join([
     attrib_fn,
@@ -301,6 +584,15 @@ prod = '\n'.join([
     fill_rows_fn,
     ring_lookup_fn,
     ubo_flush_fn,
+    flush_before_draw_fn,
+    tri_pt_fn,
+    tri_cov_fn,
+    quad_cov_fn,
+    coh_snap_decls,
+    coh_snap_set_fn,
+    coh_snap_get_fn,
+    drs_decls,
+    drs_update_fn,
 ])
 code = HARNESS.replace('// PRODUCTION_CODE', prod)
 

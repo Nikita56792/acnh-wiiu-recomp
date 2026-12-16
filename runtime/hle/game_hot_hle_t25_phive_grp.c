@@ -1187,6 +1187,41 @@ ACNH_HOT void hle_game_0102e470(Cpu *c) {
         }
     }
 
+    // Wave M5: 0-ULP bit-exact stationary fast-exit before FP subtract / sqrtf(0.0f).
+    // When pos == prev_pos (all finite, so x - x == +0.0f) and ang == prev_ang
+    // (t25_angle_diff_deg(a, a) == -0.0f == 0x80000000u), skip all FP math and avoid
+    // dirtying the cache line when [self+0x2cc..0x2e0] is already canonical.
+    {
+        uint32_t px_u  = m_ld32(m, self + 0x278u);
+        uint32_t py_u  = m_ld32(m, self + 0x27cu);
+        uint32_t pz_u  = m_ld32(m, self + 0x280u);
+        uint32_t ang_c = m_ld32(m, self + 0x2b4u);
+        if (px_u  == m_ld32(m, self + 0x284u) &&
+            py_u  == m_ld32(m, self + 0x288u) &&
+            pz_u  == m_ld32(m, self + 0x28cu) &&
+            ang_c == m_ld32(m, self + 0x2acu) &&
+            (px_u & 0x7f800000u) != 0x7f800000u &&
+            (py_u & 0x7f800000u) != 0x7f800000u &&
+            (pz_u & 0x7f800000u) != 0x7f800000u) {
+            uint32_t def_ang = m_ld32(m, m_ldp32(m, 0x042d1430u));
+            if (m_ld32(m, self + 0x2ccu) == def_ang &&
+                m_ld32(m, self + 0x2d0u) == 0u &&
+                m_ld32(m, self + 0x2d4u) == 0u &&
+                m_ld32(m, self + 0x2d8u) == 0u &&
+                m_ld32(m, self + 0x2dcu) == 0u &&
+                m_ld32(m, self + 0x2e0u) == 0x80000000u) {
+                return;
+            }
+            m_st32(m, self + 0x2ccu, def_ang);
+            m_st32(m, self + 0x2d0u, 0u);
+            m_st32(m, self + 0x2d4u, 0u);
+            m_st32(m, self + 0x2d8u, 0u);
+            m_st32(m, self + 0x2dcu, 0u);
+            m_st32(m, self + 0x2e0u, 0x80000000u);
+            return;
+        }
+    }
+
     float dx = m_ldf32(m, self + 0x278u) - m_ldf32(m, self + 0x284u);
     float dy = m_ldf32(m, self + 0x27cu) - m_ldf32(m, self + 0x288u);
     float dz = m_ldf32(m, self + 0x280u) - m_ldf32(m, self + 0x28cu);

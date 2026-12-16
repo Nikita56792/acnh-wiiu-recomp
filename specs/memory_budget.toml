@@ -1,0 +1,322 @@
+# ACNH Wii U — Executable Memory Budget Specification (Single Source of Truth)
+#
+# Defines all verified Wii U hardware bounds, guest VA arena geometry, root
+# overhead, top-6 sead partition budgets, ResUnitMgr pools, UIHeap/MsgHeap
+# trees, critical sub-heaps, and 14-locale message scaling constants.
+#
+# Every value matches verified production constants in:
+#   - acnh-wiiu/runtime/include/rt.h
+#   - acnh-wiiu/runtime/core/main_wiiu.c
+#   - acnh-wiiu/runtime/core/loader.c
+#   - acnh-wiiu/runtime/services/time_acc_am.c
+#
+# Code generator & verifier:
+#   python3 acnh-wiiu/tools/gen_memory_budget.py
+#   python3 acnh-wiiu/tools/gen_memory_budget.py --verify
+#
+# Generated C11 header:
+#   acnh-wiiu/runtime/include/generated/memory_budget_gen.h
+
+schema_version = 1
+
+# ============================================================================
+# 1. Wii U Hardware Bounds (main_wiiu.c:286-315)
+# ============================================================================
+[hardware]
+mem1_bytes = 33554432                 # 32 MiB MEM1 (32 << 20)
+mem2_total_bytes = 1073741824         # 1024 MiB MEM2 (1024 << 20)
+mem2_free_pre_arena_floor = 882900992 # 842 MiB floor for full 760 MiB arena (real Wii U w/ Aroma ~843-846 MiB; tighter Wii U Menu boots step arena down 4 MiB)
+mem2_non_arena_ideal = 88080384       # 84 MiB ideal native MEM2 reserve (844 - 760 = 84 MiB; leaves ~20 MiB free on 5-star islands!)
+mem2_non_arena_min = 85983232         # 82 MiB minimum native MEM2 reserve (Wave W.4: protects general MEM2 headroom w/ 7,459-entry shader PAK)
+
+# ============================================================================
+# 2. Compact 32-bit Guest Arena Layout (rt.h:20-41, main_wiiu.c:295-302, loader.c:562)
+# ============================================================================
+[arena]
+guest_lo = 0x03200000
+guest_hi_cemu = 0x37800000
+heap_base = 0x06400000
+fixed_prefix_bytes = 52428800         # 50 MiB (HEAP_BASE - GUEST_LO)
+vpool_bytes = 2097152                 # 2 MiB (VPOOL_SIZE)
+retail_guest_size = 796917760         # 760 MiB (50 MiB prefix + 2 MiB vpool + 708 MiB heap)
+retail_heap_max = 742391808           # 708 MiB usable guest heap ceiling on retail Wii U
+cemu_guest_size = 878706688           # 838 MiB (GUEST_HI - GUEST_LO = 50 + 2 + 786 MiB)
+cemu_heap_max = 824180736             # 786 MiB (0x31200000 = HEAP_MAX)
+retail_threshold = 786432000          # 750 MiB (is_retail_mem_mode: g_heap_max < 750 MiB)
+min_arena_heap_bytes = 134217728      # 128 MiB absolute fallback heap floor
+arena_align_bytes = 4194304           # 4 MiB arena allocation step/alignment
+
+[arena.prefix_layout]
+main_base = 0x01000000
+hle_base = 0x04AC0000
+hle_size = 0x00080000                 # 512 KiB
+tls_base = 0x04B40000
+tls_size = 0x00080000                 # 512 KiB
+hle_heap_base = 0x04BC0000
+hle_heap_size = 0x00400000            # 4.0 MiB
+alias_base = 0x04FC0000
+alias_size = 0x00040000               # 256 KiB
+sdk_base = 0x05000000
+stack_base = 0x06300000
+stack_size = 0x00100000               # 1 MiB
+
+# ============================================================================
+# 3. Root Overhead & FldOut*_pbc Tail Cache (loader.c:597-601, 748-787)
+# ============================================================================
+[root_overhead]
+sys_mgr_reserve_retail = 6291456      # 6 MiB sead::SystemManagers reserve (retail)
+sys_mgr_reserve_cemu = 2097152        # 2 MiB sead::SystemManagers reserve (Cemu)
+malloc_arena_retail = 2097152         # 2 MiB compact nninitStartup malloc arena (retail)
+malloc_arena_cemu = 6291456           # 6 MiB compact nninitStartup malloc arena (Cemu)
+pbc_cache_slots = 16                  # PBC_CACHE_SLOTS
+pbc_cache_slot_bytes = 55296          # 54 KiB (PBC_CACHE_SLOT_BYTES)
+pbc_cache_total_bytes = 884736        # 864 KiB = 16 * 54 KiB (page-aligned tail of malloc_arena)
+malloc_usable_floor = 524288          # 512 KiB minimum usable C malloc headroom after pbc_cache
+
+# ============================================================================
+# 4. Top-6 sead Partitions (loader.c:574-645, rt.h:44)
+# ============================================================================
+[partitions]
+patch_offset = 0x029D4DE0             # ACNH_V100_HEAP_BUDGET_OFF (relative to MAIN_BASE)
+expected_retail_total = 734003200     # 700.00 MiB (708 MiB heap_max - 8 MiB root_overhead)
+expected_cemu_total = 815792128       # 778.00 MiB (786 MiB heap_max - 8 MiB root_overhead)
+cothers_ideal_retail = 348127232      # 332.00 MiB ideal retail cOthers (+20M from GPU VPool redirect -> ResUnitMgr=37.00M)
+cothers_floor_retail = 308281344      # 294.00 MiB shortfall absorb floor (retail)
+cothers_floor_cemu = 268435456        # 256.00 MiB shortfall absorb floor (Cemu)
+
+[partitions.vanilla_v100]
+cSys = 0x0C0DF000                     # ~192.9 MiB
+cGfx = 0x0A000000                     # 160.00 MiB
+cRes = 0x042271F8                     # ~66.2 MiB
+cSnd = 0x08100000                     # 129.00 MiB
+cScene = 0x22C00000                   # 556.00 MiB
+cOthers = 0x607B2000                  # ~1543.7 MiB
+
+[partitions.retail]
+cSys = 87556096                       # 83.50 MiB (-11.00M from 11.25M GPU vpool -> 644K free, 1.7x pre-vpool slack)
+cGfx = 36175872                       # 34.50 MiB (-25.50M from 25.50M dyn_tex_pool0 vpool -> 209K free, static after boot)
+cRes = 99614720                       # 95.00 MiB (-2.50M -> cSnd for SoundResource headroom; ResMgr_CompWeak 57.56M usable for 5-star islands!)
+cSnd = 35913728                       # 34.25 MiB (+2.50M -> ForXLinkAsset 30.25M + 4.00M SoundResource headroom: 18.4x free slack for simultaneous UI .bars!)
+cScene = 126615552                    # 120.75 MiB (+7.00M + ~13.73M 0xa1 GPU vpool + 2.2M 4K actor compaction -> fits 627+ items + 21 buildings + 10 villagers!)
+cOthers = 348127232                   # 332.00 MiB (+20.00M -> ResUnitMgr 34.25M + XLink +2.50M + FieldHeap +1.00M)
+
+[partitions.cemu]
+cSys = 122683392                      # 117.00 MiB
+cGfx = 106692608                      # 101.75 MiB (-2.25M -> cSnd; fits non-trimmed agl::lyr::Renderer + VfxDynamicHeap in Cemu 838M mode)
+cRes = 71303168                       # 68.00 MiB
+cSnd = 32768000                       # 31.25 MiB (+2.25M -> ForXLinkAsset 27.25M + 4.00M SoundResource headroom)
+cScene = 127926272                    # 122.00 MiB
+cOthers = 354418688                   # 338.00 MiB
+
+# ============================================================================
+# 5. ResUnitMgr / StaticResUnitMgr / UIIconResMgr Table (loader.c:655-714)
+# ============================================================================
+[resource_pools]
+patch_offset = 0x029D4E10             # ACNH_V100_HEAP_BUDGET_OFF + 48
+vanilla_res_unit_mgr = 0x46000000     # 1120 MiB
+vanilla_static_res_unit_mgr = 0x0B400000 # 180 MiB
+vanilla_ui_icon_res_mgr = 0x00D00000  # 13 MiB
+
+# Retail: ResUnitMgr(L) = res_unit_mgr_base_retail - msg_extra(L)
+# Wave Q10.5: +17.25 MiB from GPU VPool redirect -> 34.25 MiB (plus +25.50M in ResMgr_CompWeak = 94.31M usable dynamic models + XLink 4.50M + FieldHeap 10M!)
+res_unit_mgr_base_retail = 35913728   # 34.25 MiB (35072 KiB; 33.50M ES/IT/NL, 32.75M FR/DE)
+static_res_unit_mgr_retail = 33292288 # 31.75 MiB (32512 KiB)
+ui_icon_res_mgr_retail = 524288       # 0.50 MiB (512 KiB)
+
+# Retail Aroma shortfall trim floors (loader.c:678-698)
+res_unit_mgr_min_retail = 8388608     # 8.00 MiB
+static_res_unit_mgr_min_retail = 20971520 # 20.00 MiB
+ui_icon_res_mgr_min_retail = 524288   # 0.50 MiB
+
+# Cemu
+res_unit_mgr_cemu = 22544384          # 21.50 MiB
+static_res_unit_mgr_cemu = 49283072   # 47.00 MiB
+ui_icon_res_mgr_cemu = 3145728        # 3.00 MiB
+
+# ============================================================================
+# 6. UIHeap & Children -> UIStageHeap (loader.c:2131-2142, 2368-2398, 2447-2469, 2528-2531)
+# ============================================================================
+[ui_heap]
+retail_bytes = 69468160               # 66.25 MiB (67840 KiB)
+cemu_bytes = 72089600                 # 68.75 MiB (70400 KiB)
+ui_stage_min_bytes = 15204352         # 14.50 MiB (14848 KiB) exact UIStageHeap floor
+
+[ui_heap.children.retail]
+AresMemoryMgrLayoutHeap = 2359296     # 2.25 MiB (2304 KiB)
+AresMemoryMgrSwkbHeap = 3145728       # 3.00 MiB (3072 KiB)
+AresMemoryMgrSwkbFormHeap = 524288    # 0.50 MiB (512 KiB)
+AresMemoryMgrFontHeap = 7340032       # 7.00 MiB (7168 KiB)
+UISwkbHeap = 18350080                 # 17.50 MiB (17920 KiB)
+UIStaticHeap = 22544384               # 21.50 MiB (22016 KiB)
+
+[ui_heap.children.cemu]
+AresMemoryMgrLayoutHeap = 3145728     # 3.00 MiB (3072 KiB)
+AresMemoryMgrSwkbHeap = 4194304       # 4.00 MiB (4096 KiB)
+AresMemoryMgrSwkbFormHeap = 786432    # 0.75 MiB (768 KiB)
+AresMemoryMgrFontHeap = 7340032       # 7.00 MiB (7168 KiB)
+UISwkbHeap = 18874368                 # 18.00 MiB (18432 KiB)
+UIStaticHeap = 22544384               # 21.50 MiB (22016 KiB)
+
+[ui_heap.swkb_children]
+LytAllocator_retail = 2097152         # 2048 KiB (cSwkbdInput boot7-safe)
+LytAllocator_cemu = 2097152           # 2048 KiB
+iWnn_retail = 262144                  # 256 KiB (IME locales)
+iWnn_cemu = 262144                    # 256 KiB
+
+# ============================================================================
+# 7. MsgHeap & MsgHeapTextRes (loader.c:2578-2590, 2698-2726)
+# ============================================================================
+[msg_heap]
+# MsgHeap(L) = base + msg_extra(L)
+# Retail zero-sum language invariant: ResUnitMgr(L) + MsgHeap(L) == 49.75 MiB (50944 KiB)
+base_retail_bytes = 16252928          # 15.50 MiB (15872 KiB)
+base_cemu_bytes = 17825792            # 17.00 MiB (17408 KiB)
+text_res_base_bytes = 14024704        # 13696 KiB (+ msg_extra(L))
+msg_voice_retail_bytes = 458752       # 448 KiB
+msg_voice_cemu_bytes = 524288         # 512 KiB
+msg_voice_res_retail_bytes = 458752   # 448 KiB
+msg_voice_res_cemu_bytes = 524288     # 512 KiB (vanilla untrimmed on Cemu)
+headroom_min_bytes = 1310720          # 1280 KiB (1.25 MiB minimum above TextRes + Voice + VoiceRes)
+res_plus_msg_retail_const = 52166656  # 49.75 MiB (50944 KiB = 35072 + 15872 KiB)
+
+# ============================================================================
+# 8. Critical Sub-Heaps (loader.c:2122-2156, 2414-2726, 4587, 4921)
+# ============================================================================
+[subheaps]
+app_static_reserve_retail = 131072    # 128 KiB (loader.c:2124)
+app_static_reserve_cemu = 4194304     # 4.00 MiB (loader.c:2124)
+app_static_fallback_bytes = 322961408 # 308.00 MiB (loader.c:2126)
+
+for_xlink_asset_retail = 31719424     # 30.25 MiB (30976 KiB; inside cSnd=34.25M, leaves 4.00M SoundResource headroom)
+for_xlink_asset_cemu = 28573696       # 27.25 MiB (27904 KiB; inside cSnd=31.25M, leaves 4.00M SoundResource headroom)
+
+game_xlink_system_retail = 7077888    # 6.75 MiB (6912 KiB; +2.50M for 5-star islands)
+game_xlink_system_cemu = 7077888      # 6.75 MiB (6912 KiB)
+xlink_objects_retail = 4718592        # 4.50 MiB (4608 KiB; +2.50M for 5-star islands)
+xlink_objects_cemu = 4718592          # 4.50 MiB (4608 KiB)
+
+res_mgr_static_retail = 26476544      # 25.25 MiB (25856 KiB; loader.c:2154, 2519)
+res_mgr_static_cemu = 26476544        # 25.25 MiB (25856 KiB)
+
+charactor_animation_arena_bytes = 12582912 # 12.00 MiB (0x00C00000 tail arena in ResMgr_CompWeak)
+charactor_animation_archive_bytes = 12464128 # ~11.89 MiB Model/CharactorAnimation.Nin_NX_NVN (116 KiB headroom)
+
+save_heap_retail = 58195968           # 55.50 MiB (56832 KiB; loader.c:2146)
+save_heap_cemu = 58720256             # 56.00 MiB (57344 KiB; loader.c:2148)
+
+field_heap_retail = 10485760          # 10.00 MiB (10240 KiB; loader.c:2670, +1.00M for cGrowUpTalk NonStaticFieldHeap!)
+field_heap_cemu = 11534336            # 11.00 MiB (11264 KiB; loader.c:2670)
+static_field_heap_retail = 9043968    # 8832 KiB (loader.c:2678)
+non_static_field_heap_retail = 1048576 # 1024 KiB (loader.c:2682; fits cGrowUpTalk ItemLayerWorkHeap!)
+
+game_sound_system_retail = 17301504   # 16.50 MiB (16896 KiB; loader.c:2471)
+game_sound_system_cemu = 18350080     # 17.50 MiB (17920 KiB; loader.c:2471)
+for_bgm_static_retail = 786432        # 768 KiB (loader.c:2572)
+for_bgm_static_cemu = 1048576         # 1024 KiB (loader.c:2572)
+
+# ============================================================================
+# 9. Graphics & UnitHeap Caps (loader.c:3279-3290, 3336-3349)
+# ============================================================================
+[gfx]
+disp_max_width = 1024
+disp_max_height = 576
+agl_work_retail_bytes = 262144        # 256 KiB
+agl_work_cemu_bytes = 2097152         # 2.00 MiB
+dyn_tex_pool0_retail_bytes = 26738688 # 25.50 MiB
+dyn_tex_pool0_cemu_bytes = 31457280   # 30.00 MiB
+dyn_tex_pool1_bytes = 6291456         # 6.00 MiB
+
+[unit_heaps]
+main_block_bytes = 393216             # 0x60000 (384 KiB vanilla match; clamped to 1 x 64 KiB in loader.c)
+main_max_blocks = 1
+small_block_bytes = 131072            # 0x20000 (128 KiB vanilla match; clamped to 1 x 32 KiB in loader.c)
+small_max_blocks = 1
+large_block_bytes = 1048576           # 0x100000 (1 MiB vanilla match; clamped to 1 x 128 KiB in loader.c)
+large_max_blocks = 1
+
+# ============================================================================
+# 10. All 14 Supported ACNH v1.0.0 Languages (loader.c:660-666, 2699-2719, time_acc_am.c:87-170)
+# ============================================================================
+[[languages]]
+code = "ja"
+region = "JPja"
+sys_region = 0
+msg_extra_kib = 0
+
+[[languages]]
+code = "en-US"
+region = "USen"
+sys_region = 1
+msg_extra_kib = 0
+
+[[languages]]
+code = "en-GB"
+region = "EUen"
+sys_region = 2
+msg_extra_kib = 0
+
+[[languages]]
+code = "ru"
+region = "EUru"
+sys_region = 2
+msg_extra_kib = 0
+
+[[languages]]
+code = "ko"
+region = "KRko"
+sys_region = 4
+msg_extra_kib = 0
+
+[[languages]]
+code = "zh-Hans"
+region = "CNzh"
+sys_region = 5
+msg_extra_kib = 0
+
+[[languages]]
+code = "zh-Hant"
+region = "TWzh"
+sys_region = 4
+msg_extra_kib = 0
+
+[[languages]]
+code = "es"
+region = "EUes"
+sys_region = 2
+msg_extra_kib = 768
+
+[[languages]]
+code = "es-419"
+region = "USes"
+sys_region = 1
+msg_extra_kib = 768
+
+[[languages]]
+code = "it"
+region = "EUit"
+sys_region = 2
+msg_extra_kib = 768
+
+[[languages]]
+code = "nl"
+region = "EUnl"
+sys_region = 2
+msg_extra_kib = 768
+
+[[languages]]
+code = "fr"
+region = "EUfr"
+sys_region = 2
+msg_extra_kib = 1536
+
+[[languages]]
+code = "fr-CA"
+region = "USfr"
+sys_region = 1
+msg_extra_kib = 1536
+
+[[languages]]
+code = "de"
+region = "EUde"
+sys_region = 2
+msg_extra_kib = 1536

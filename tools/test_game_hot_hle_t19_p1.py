@@ -28,6 +28,7 @@ Unicorn runs the REAL unstubbed ARM64 machine code from ACNH v1.0.0 `main` NSO
 0x01047130). Asserts 0 RAM diffs, 0 ULP float diffs, exact callee-saved register preservation,
 and exact external call logs.
 """
+import os
 import ctypes
 import math
 import random
@@ -54,10 +55,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -88,6 +86,10 @@ ADDR_01069670 = 0x01069670
 ADDR_01586800 = 0x01586800
 ADDR_01BEC1F0 = 0x01bec1f0
 ADDR_01DA93C0 = 0x01da93c0
+ADDR_01FEF6B0 = 0x01fef6b0
+ADDR_01880740 = 0x01880740
+ADDR_01157AB0 = 0x01157ab0
+ADDR_011578A0 = 0x011578a0
 
 # External callees stubbed symmetrically in Unicorn & C standalone harness
 ADDR_CXA_GUARD_ACQ = 0x0320e3e0
@@ -95,9 +97,31 @@ ADDR_CXA_GUARD_REL = 0x0320e3f0
 ADDR_CXA_ATEXIT    = 0x010001c0
 ADDR_DEF_PH_CTOR   = 0x01dc98f0
 ADDR_01172740      = 0x01172740
-ADDR_01FEF6B0      = 0x01fef6b0
-ADDR_01157AB0      = 0x01157ab0
-ADDR_011578A0      = 0x011578a0
+# W2.2 inner callees of 0x01157ab0 & 0x011578a0
+ADDR_01880FF0      = 0x01880ff0
+ADDR_01A9C290      = 0x01a9c290
+ADDR_01AB2FC0      = 0x01ab2fc0
+ADDR_01881760      = 0x01881760
+ADDR_01881E50      = 0x01881e50
+ADDR_01856270      = 0x01856270
+ADDR_0116E6D0      = 0x0116e6d0
+ADDR_01855FA0      = 0x01855fa0
+ADDR_01880680      = 0x01880680
+ADDR_0118ADF0      = 0x0118adf0
+ADDR_01F58890      = 0x01f58890
+ADDR_01A13760      = 0x01a13760
+ADDR_01A14D00      = 0x01a14d00
+ADDR_01F589E0      = 0x01f589e0
+ADDR_01F58D00      = 0x01f58d00
+ADDR_01A9CB60      = 0x01a9cb60
+ADDR_01AAB360      = 0x01aab360
+ADDR_01F58A90      = 0x01f58a90
+ADDR_0116E610      = 0x0116e610
+ADDR_01AA99F0      = 0x01aa99f0
+ADDR_01AAFB60      = 0x01aafb60
+ADDR_0152C5F0      = 0x0152c5f0
+ADDR_01AB3080      = 0x01ab3080
+ADDR_01A13820      = 0x01a13820
 ADDR_02F06900      = 0x02f06900
 ADDR_02F067B0      = 0x02f067b0
 ADDR_015866E0      = 0x015866e0
@@ -132,6 +156,7 @@ STUB_PMF_VIRT         = STUB_BASE + 0x060
 STUB_CUSTOM_V170      = STUB_BASE + 0x070
 STUB_CUSTOM_P60_RTTI  = STUB_BASE + 0x080
 STUB_CUSTOM_P90_RTTI  = STUB_BASE + 0x090
+STUB_CUSTOM_SCENE_V18 = STUB_BASE + 0x0A0
 
 # Real vtables in main NSO
 VTBL_PARAM_HOLDER = 0x040e46e8  # [+0x10] == 0x01dd28f0
@@ -209,6 +234,10 @@ HLE_FN_NAMES = [
     "hle_game_01586800",
     "hle_game_01bec1f0",
     "hle_game_01da93c0",
+    "hle_game_01fef6b0",
+    "hle_game_01880740",
+    "hle_game_01157ab0",
+    "hle_game_011578a0",
 ]
 
 
@@ -279,6 +308,7 @@ class DualRunner:
             STUB_CUSTOM_RTTI, STUB_CUSTOM_PARAM_F0, STUB_CUSTOM_GROUND_30,
             STUB_CUSTOM_DLG_BOUND, STUB_CUSTOM_DLG_INV, STUB_PMF_DIRECT,
             STUB_PMF_VIRT, STUB_CUSTOM_V170, STUB_CUSTOM_P60_RTTI, STUB_CUSTOM_P90_RTTI,
+            STUB_CUSTOM_SCENE_V18,
         ]
         for s in custom_stubs:
             self.uc.mem_write(s, ARM64_RET_INSN)
@@ -294,7 +324,12 @@ class DualRunner:
         # ONLY for tests of callers; direct tests of 0x029a2a80/90 test PLT 0x0320e990/d0!)
         self.ext_stubs = [
             ADDR_CXA_GUARD_ACQ, ADDR_CXA_GUARD_REL, ADDR_CXA_ATEXIT, ADDR_DEF_PH_CTOR,
-            ADDR_01172740, ADDR_01FEF6B0, ADDR_01157AB0, ADDR_011578A0,
+            ADDR_01172740,
+            ADDR_01880FF0, ADDR_01A9C290, ADDR_01AB2FC0, ADDR_01881760, ADDR_01881E50,
+            ADDR_01856270, ADDR_0116E6D0, ADDR_01855FA0, ADDR_01880680, ADDR_0118ADF0,
+            ADDR_01F58890, ADDR_01A13760, ADDR_01A14D00, ADDR_01F589E0, ADDR_01F58D00,
+            ADDR_01A9CB60, ADDR_01AAB360, ADDR_01F58A90, ADDR_0116E610, ADDR_01AA99F0,
+            ADDR_01AAFB60, ADDR_0152C5F0, ADDR_01AB3080, ADDR_01A13820,
             ADDR_02F06900, ADDR_02F067B0, ADDR_015866E0, ADDR_01726150,
             ADDR_017BDE90, ADDR_01BE66D0, ADDR_01BE65D0, ADDR_01CA4290,
             ADDR_01BE9480, ADDR_01CC18C0, ADDR_010295B0, ADDR_01C1E2E0,
@@ -464,19 +499,145 @@ class DualRunner:
             set_s0_bits(h_bits)
             return
 
-        if addr == ADDR_01FEF6B0:
-            log.append(("01fef6b0",))
-            set_x(0, beh.get("01fef6b0_ret", 0))
+        if addr == STUB_CUSTOM_SCENE_V18:
+            log.append(("custom_scene_v18", get_x(0), get_x(1) & 0xFFFFFFFF))
+            if beh.get("scene_v18_clear_scene_ptr"):
+                g_c88 = struct.unpack("<Q", read_mem(struct.unpack("<Q", read_mem(0x042d0c88, 8))[0], 8))[0]
+                write_mem(g_c88 + 0x330, struct.pack("<Q", 0))
+            set_x(0, beh.get("scene_v18_ret", HEAP_BASE + 0x3000))
             return
 
-        if addr == ADDR_01157AB0:
-            log.append(("01157ab0", get_x(0), get_x(1)))
-            set_x(0, beh.get("01157ab0_ret", 7))
+        if addr == ADDR_01880FF0:
+            log.append(("01880ff0",))
+            set_x(0, beh.get("01880ff0_ret", HEAP_BASE + 0x3100))
             return
 
-        if addr == ADDR_011578A0:
-            log.append(("011578a0", get_x(0), get_x(1)))
-            set_x(0, beh.get("011578a0_ret", 7))
+        if addr == ADDR_01A9C290:
+            log.append(("01a9c290", read_mem(get_x(1), 2)))
+            write_mem(get_x(0), read_mem(get_x(1), 2))
+            return
+
+        if addr == ADDR_01AB2FC0:
+            log.append(("01ab2fc0",))
+            set_x(0, beh.get("01ab2fc0_ret", 0x42))
+            return
+
+        if addr == ADDR_01881760:
+            log.append(("01881760",))
+            set_x(0, beh.get("01881760_ret", 2))
+            return
+
+        if addr == ADDR_01881E50:
+            log.append(("01881e50",))
+            set_x(0, beh.get("01881e50_ret", 0))
+            return
+
+        if addr == ADDR_01856270:
+            log.append(("01856270", get_x(0), get_x(1) & 0xFFFFFFFF))
+            set_x(0, beh.get("01856270_ret", 1))
+            return
+
+        if addr == ADDR_0116E6D0:
+            log.append(("0116e6d0", get_x(0), get_x(1) & 0xFFFFFFFF, get_x(2) & 0xFFFFFFFF))
+            set_x(0, beh.get("0116e6d0_ret", HEAP_BASE + 0x3200))
+            return
+
+        if addr == ADDR_01855FA0:
+            log.append(("01855fa0", get_x(0), get_x(1) & 0xFFFFFFFF))
+            set_x(0, beh.get("01855fa0_ret", 0x13))
+            return
+
+        if addr == ADDR_01880680:
+            outp = get_x(0)
+            ox, oy, oz = beh.get("01880680_vec", (1.25, 2.5, -3.75))
+            log.append(("01880680",))
+            write_mem(outp, struct.pack("<fff", ox, oy, oz))
+            return
+
+        if addr == ADDR_0118ADF0:
+            v = read_mem(get_x(1), 12)
+            log.append(("0118adf0", get_x(0), v))
+            set_x(0, beh.get("0118adf0_ret", 0x19))
+            return
+
+        if addr == ADDR_01F58890:
+            log.append(("01f58890",))
+            write_mem(get_x(0), struct.pack("<h", -2))
+            return
+
+        if addr == ADDR_01A13760:
+            log.append(("01a13760",))
+            write_mem(get_x(0), b"\x00" * 0x18)
+            return
+
+        if addr == ADDR_01A14D00:
+            up1 = read_mem(get_x(2) + 8, 8)
+            log.append(("01a14d00", get_x(1) & 0xFFFFFFFF, up1))
+            ox, oz = beh.get("01a14d00_out_up", (3, -2))
+            write_mem(get_x(3) + 8, struct.pack("<ii", ox, oz))
+            set_x(0, beh.get("01a14d00_ret", HEAP_BASE + 0x3300))
+            return
+
+        if addr == ADDR_01F589E0:
+            log.append(("01f589e0", get_x(1)))
+            write_mem(get_x(0), struct.pack("<h", beh.get("01f589e0_id", 5)))
+            return
+
+        if addr == ADDR_01F58D00:
+            log.append(("01f58d00",))
+            set_x(0, beh.get("01f58d00_ret", 1))
+            return
+
+        if addr == ADDR_01A9CB60:
+            arg = get_x(1) & 0xFFFFFFFF
+            log.append(("01a9cb60", arg))
+            ret_map = beh.get("01a9cb60_map", {3: 1, 4: 0})
+            set_x(0, ret_map.get(arg, 0))
+            return
+
+        if addr == ADDR_01AAB360:
+            log.append(("01aab360",))
+            set_x(0, beh.get("01aab360_ret", 1))
+            return
+
+        if addr == ADDR_01F58A90:
+            log.append(("01f58a90",))
+            set_x(0, beh.get("01f58a90_ret", 0x77))
+            return
+
+        if addr == ADDR_0116E610:
+            log.append(("0116e610", get_x(0), get_x(1) & 0xFFFFFFFF))
+            set_x(0, beh.get("0116e610_ret", HEAP_BASE + 0x3400))
+            return
+
+        if addr == ADDR_01AA99F0:
+            log.append(("01aa99f0",))
+            set_x(0, beh.get("01aa99f0_ret", 0))
+            return
+
+        if addr == ADDR_01AAFB60:
+            rect = get_x(1)
+            log.append(("01aafb60",))
+            r0, r1, r2, r3 = beh.get("01aafb60_rect", (4, -1, -2, 5))
+            write_mem(rect + 0x10, struct.pack("<ii", r0, r1))
+            write_mem(rect + 0x20, struct.pack("<ii", r2, r3))
+            return
+
+        if addr == ADDR_0152C5F0:
+            rect = get_x(0)
+            bounds = read_mem(rect + 0x10, 8) + read_mem(rect + 0x20, 8)
+            log.append(("0152c5f0", bounds))
+            ox, oy, oz = beh.get("0152c5f0_vec", (2.0, -1.5, 4.25))
+            write_mem(get_x(1), struct.pack("<fff", ox, oy, oz))
+            return
+
+        if addr == ADDR_01AB3080:
+            log.append(("01ab3080",))
+            set_x(0, beh.get("01ab3080_ret", 0x2A))
+            return
+
+        if addr == ADDR_01A13820:
+            log.append(("01a13820",))
             return
 
         if addr == STUB_CUSTOM_RTTI:
@@ -1009,15 +1170,29 @@ def test_cluster_a_terrain_height(r: DualRunner):
                 label=f"011577a0_null_f10={f10}_out={bool(outp)}",
             )
 
-    # Case 2: base_col != NULL, overlay returns 7 vs 0x19
+    # Setup real scene manager *(0x042d0c88) and SceneFactory *(0x042d08d8) for real 0x01fef6b0!
+    g_c88 = HEAP_BASE + 0x5000
+    scene_obj = HEAP_BASE + 0x5400
+    scene_fac = HEAP_BASE + 0x5800
+    r.w64(r.r64(0x042d0c88), g_c88)
+    r.w64(g_c88 + 0x330, scene_obj)
+    r.w32(g_c88 + 0x338, 1)  # idx=1 -> "Stage" (0x03929550) via real vtable 0x0401c990[+0x18]=0x0100a8a0
+    r.w32(scene_obj + 0x244, 0)  # outdoors by default
+    r.w64(r.r64(0x042d08d8), scene_fac)
+    r.w64(scene_fac, 0x0401c990)  # real ACNH SceneFactory vtable!
+    r.w64(r.r64(0x042d3d90), HEAP_BASE + 0x5900)
+    r.w64(r.r64(0x042d07b8), HEAP_BASE + 0x5980)
+    r.w16(HEAP_BASE + 0x3100, 10)  # floor item id != -2
+
+    # Case 2: base_col != NULL, overlay returns 7 vs 0x19 (real 0x01fef6b0 + 0x01157ab0!)
     r.w64(sub_mgr + 0x78, base_col)
     r.w8(gmgr_va + 0xf60, 0)
     for ov_ret in (7, 0x19):
         for f6b0 in (0, 1):
+            r.w32(scene_obj + 0x244, f6b0)
             r.behavior = {
                 "01172740_default": (f32_bits(14.75), 4),
-                "01fef6b0_ret": f6b0,
-                "01157ab0_ret": ov_ret,
+                "0118adf0_ret": ov_ret,
             }
             r.w32(attr_va, 0xAAAA)
             r.run_and_compare(
@@ -1033,9 +1208,10 @@ def test_cluster_a_terrain_height(r: DualRunner):
     node_off = 0x10
     r.w32(sub_mgr + 0x5c, node_off)
 
-    # Empty list
+    # Empty list (outdoors)
+    r.w32(scene_obj + 0x244, 0)
     r.w64(sub_mgr + 0x50, sentinel)
-    r.behavior = {"01fef6b0_ret": 0}
+    r.behavior = {}
     r.w32(attr_va, 0xBEEF)
     r.run_and_compare(
         ADDR_01157270, "hle_game_01157270",
@@ -1066,21 +1242,22 @@ def test_cluster_a_terrain_height(r: DualRunner):
     ]
     for ci, (h0, h1, h2) in enumerate(height_cases):
         for outp in (0, attr_va):
-            for ov2 in (7, 0x2A):
+            for ov2_hit in (False, True):
+                r.w32(scene_obj + 0x244, 1)
                 r.behavior = {
                     "01172740_map": {(n0, 0): (h0, 2)},
                     "custom_ground_map": {n1: (h1, 5), n2: (h2, 6)},
-                    "01fef6b0_ret": 1,
-                    "01157ab0_ret": 7,
-                    "011578a0_ret": ov2,
+                    "0118adf0_ret": 0x1e if ov2_hit else 7,
+                    "01ab3080_ret": 0x2A,
                 }
                 r.w32(attr_va, 0x1111)
                 r.run_and_compare(
                     ADDR_01157270, "hle_game_01157270",
                     x_in=(sub_mgr, pos_va, outp),
                     check_s0=True, mem_ranges=[(attr_va, 4)],
-                    label=f"01157270_3node_c{ci}_out={bool(outp)}_ov2={ov2}",
+                    label=f"01157270_3node_c{ci}_out={bool(outp)}_ov2={ov2_hit}",
                 )
+    r.w32(scene_obj + 0x244, 0)
 
     # --- Test 0x017bccf0 ---
     # Setup ParamHolder (id=5) with ParamFloat at +0x330 and +0x13e0
@@ -1204,6 +1381,133 @@ def test_cluster_a_terrain_height(r: DualRunner):
         label="017bccf0_cold_ef20_and_custom_param",
     )
     print("  [PASS] Cluster A terrain/height chain (0x011577a0, 0x01157270, 0x017bccf0)")
+
+
+def test_w2_2_indoor_terrain_fastpaths(r: DualRunner):
+    r.clear_heap()
+    r.behavior = {}
+
+    g_c88     = HEAP_BASE + 0x1000
+    scene_obj = HEAP_BASE + 0x1500
+    scene_fac = HEAP_BASE + 0x1900
+    cust_vtbl = HEAP_BASE + 0x1A00
+    str_slot  = HEAP_BASE + 0x3000
+    str_buf   = HEAP_BASE + 0x3040
+    g71a0     = HEAP_BASE + 0x2000
+    pos_va    = HEAP_BASE + 0x2100
+    item_ptr  = HEAP_BASE + 0x3100
+
+    r.w64(r.r64(0x042d08d8), scene_fac)
+    r.w64(r.r64(0x042d3d90), HEAP_BASE + 0x2200)
+    r.w64(r.r64(0x042d07b8), HEAP_BASE + 0x2280)
+    r.w64(cust_vtbl + 0x18, STUB_CUSTOM_SCENE_V18)
+
+    # 1. 0x01fef6b0 & 0x01880740 across all paths:
+    #    - null g_c88, null scene
+    #    - real 0x0100a8a0: idx=0 (Boot != Stage), idx=1 (Stage, +0x244 = 0 and 5)
+    #    - custom vtable: "Stage" (hash match), "Stage" with cleared scene, "Other" (hash miss), "" (empty)
+    r.w64(r.r64(0x042d0c88), 0)
+    r.w64(r.r64(0x042d71a0), g71a0)
+    r.run_and_compare(ADDR_01FEF6B0, "hle_game_01fef6b0", check_x0_32=True, label="01fef6b0_null_gc88")
+    r.run_and_compare(ADDR_01880740, "hle_game_01880740", check_x0_32=True, label="01880740_null_gc88")
+
+    r.w64(r.r64(0x042d0c88), g_c88)
+    r.w64(g_c88 + 0x330, 0)
+    r.run_and_compare(ADDR_01FEF6B0, "hle_game_01fef6b0", check_x0_32=True, label="01fef6b0_null_scene")
+
+    r.w64(g_c88 + 0x330, scene_obj)
+    r.w64(scene_fac, 0x0401c990)
+    for idx, val244 in [(0, 9), (1, 0), (1, 5)]:
+        r.w32(g_c88 + 0x338, idx)
+        r.w32(scene_obj + 0x244, val244)
+        r.run_and_compare(ADDR_01FEF6B0, "hle_game_01fef6b0", check_x0_32=True, label=f"01fef6b0_real_idx={idx}_v={val244}")
+        for g7 in (0, g71a0):
+            r.w64(r.r64(0x042d71a0), g7)
+            r.run_and_compare(ADDR_01880740, "hle_game_01880740", check_x0_32=True, label=f"01880740_idx={idx}_v={val244}_g7={bool(g7)}")
+
+    r.w64(scene_fac, cust_vtbl)
+    r.w32(scene_obj + 0x244, 7)
+    r.w64(str_slot, str_buf)
+    for s_bytes, clr in [(b"Stage\x00", False), (b"Stage\x00", True), (b"Other\x00", False), (b"A\x00", False), (b"AB\x00", False), (b"ABC\x00", False), (b"\x00", False)]:
+        r.w64(g_c88 + 0x330, scene_obj)
+        r.write_both(str_buf, s_bytes)
+        r.behavior = {"scene_v18_ret": str_slot, "scene_v18_clear_scene_ptr": clr}
+        r.run_and_compare(ADDR_01FEF6B0, "hle_game_01fef6b0", check_x0_32=True, label=f"01fef6b0_cust_{s_bytes!r}_clr={clr}")
+
+    # Restore real SceneFactory indoor active (Stage, +0x244 = 1)
+    r.w64(scene_fac, 0x0401c990)
+    r.w64(g_c88 + 0x330, scene_obj)
+    r.w32(g_c88 + 0x338, 1)
+    r.w64(r.r64(0x042d71a0), g71a0)
+    r.wf32(pos_va + 0, 12.5)
+    r.wf32(pos_va + 4, 3.25)
+    r.wf32(pos_va + 8, -7.75)
+
+    # 2. 0x01157ab0: all branches
+    ab0_cases = [
+        ("outdoors",     0, 10, 2, 0, 1, HEAP_BASE + 0x3200, 0x19),
+        ("item_neg2",    1, -2, 2, 0, 1, HEAP_BASE + 0x3200, 0x19),
+        ("room_2_rot0",  1, 10, 2, 0, 1, HEAP_BASE + 0x3200, 0x11),
+        ("room_2_rot1",  1, 10, 2, 1, 1, HEAP_BASE + 0x3200, 0x12),
+        ("room_3_rot1",  1, 10, 3, 1, 1, HEAP_BASE + 0x3200, 0x13),
+        ("room_4_e0",    1, 10, 4, 0, 1, HEAP_BASE + 0x3200, 0x14),
+        ("room_4_e1",    1, 10, 4, 1, 1, HEAP_BASE + 0x3200, 0x15),
+        ("room_other",   1, 10, 9, 0, 1, HEAP_BASE + 0x3200, 0x16),
+        ("chk_fail",     1, 10, 2, 0, 0, HEAP_BASE + 0x3200, 0x17),
+        ("null_x21",     1, 10, 2, 0, 1, 0,                  0x18),
+    ]
+    for desc, ind, item_id, r1760, r1e50, r6270, r6d0, adf0 in ab0_cases:
+        r.w32(scene_obj + 0x244, ind)
+        r.w16(item_ptr, item_id & 0xFFFF)
+        r.behavior = {
+            "01880ff0_ret": item_ptr,
+            "01881760_ret": r1760,
+            "01881e50_ret": r1e50,
+            "01856270_ret": r6270,
+            "0116e6d0_ret": r6d0,
+            "01855fa0_ret": 0x23,
+            "0118adf0_ret": adf0,
+        }
+        r.run_and_compare(
+            ADDR_01157AB0, "hle_game_01157ab0",
+            x_in=(HEAP_BASE + 0x2400, pos_va),
+            check_x0=True,
+            label=f"01157ab0_{desc}",
+        )
+
+    # 3. 0x011578a0: all branches & rotations (0, 1, 2, 3)
+    a80_cases = [
+        ("outdoors",     0,  5, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 0, 0x1e),
+        ("id_neg2",      1, -2, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 0, 0x1e),
+        ("d00_false",    1,  5, 0, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 0, 0x1e),
+        ("not_rug",      1,  5, 1, {3: 0, 4: 0}, 1, HEAP_BASE + 0x3400, 0, 0x1e),
+        ("rug4_no_col",  1,  5, 1, {3: 0, 4: 1}, 0, HEAP_BASE + 0x3400, 0, 0x1e),
+        ("null_x20",     1,  5, 1, {3: 1, 4: 0}, 1, 0,                  0, 0x1e),
+        ("rot0_hit",     1,  5, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 0, 0x1e),
+        ("rot1_hit",     1,  5, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 1, 0x1e),
+        ("rot2_hit",     1,  5, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 2, 0x1e),
+        ("rot3_hit",     1,  5, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 3, 0x1e),
+        ("rot2_miss",    1,  5, 1, {3: 1, 4: 0}, 1, HEAP_BASE + 0x3400, 2, 0x07),
+    ]
+    for desc, ind, fid, d00, cb_map, b360, e610, rot, adf0 in a80_cases:
+        r.w32(scene_obj + 0x244, ind)
+        r.behavior = {
+            "01f589e0_id": fid,
+            "01f58d00_ret": d00,
+            "01a9cb60_map": cb_map,
+            "01aab360_ret": b360,
+            "0116e610_ret": e610,
+            "01aa99f0_ret": rot,
+            "0118adf0_ret": adf0,
+            "01ab3080_ret": 0x2E,
+        }
+        r.run_and_compare(
+            ADDR_011578A0, "hle_game_011578a0",
+            x_in=(HEAP_BASE + 0x2400, pos_va),
+            check_x0=True,
+            label=f"011578a0_{desc}",
+        )
+    print("  [PASS] W2.2 indoor terrain fast-paths (0x01fef6b0, 0x01880740, 0x01157ab0, 0x011578a0)")
 
 
 def test_cluster_d_phase1_components(r: DualRunner):
@@ -1640,6 +1944,174 @@ int main(void) {
         subprocess.run([str(binpath)], check=True)
 
 
+def test_wave_j_b4a_distant_fish_throttle():
+    """Wave J J2-B.4a: Distant/off-screen Fish water-elevation 10 Hz cadence unit tests."""
+    harness_c = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cpu.h"
+#include "guest_mem.h"
+
+extern void hle_game_01586800(Cpu *c);
+
+uint8_t *g_guest_base = NULL;
+uint8_t *g_guest_arena = NULL;
+size_t   g_guest_arena_size = 0;
+
+static uint32_t g_gov_level = 0u;
+static bool     g_dense = false;
+static bool     g_should_throttle = false;
+static uint32_t g_throttle_calls = 0u;
+static uint32_t g_water_calls = 0u;
+static uint32_t g_delegate_calls = 0u;
+static float    g_last_px = 0.0f, g_last_pz = 0.0f;
+
+uint32_t acnh_perf_cpu_gov_level(void) { return g_gov_level; }
+bool     acnh_perf_dense_island_active(void) { return g_dense; }
+bool     acnh_perf_should_throttle_distant_fish(
+    const uint8_t *mem, uint32_t actor_va, float px, float pz) {
+    (void)mem; (void)actor_va;
+    g_throttle_calls++;
+    g_last_px = px;
+    g_last_pz = pz;
+    return g_should_throttle;
+}
+
+void guest_call(Cpu *c, uint64_t addr) {
+    if (addr == 0x015866e0ull) {
+        g_water_calls++;
+        c->x[0] = 0x06414000ull;
+    } else if (addr == 0x00810000ull) {
+        g_delegate_calls++;
+    } else if (addr == 0x01172740ull) {
+        le_stf32(c->v[0].b, 10.0f);
+    }
+}
+
+static void run_case(uint8_t *mem, uint32_t fish, uint32_t st280,
+                     uint32_t gov, bool dense, bool throttle_ret,
+                     uint32_t exp_water, uint32_t exp_throttle_q) {
+    g_gov_level = gov;
+    g_dense = dense;
+    g_should_throttle = throttle_ret;
+    g_throttle_calls = 0u;
+    g_water_calls = 0u;
+    g_delegate_calls = 0u;
+
+    le_st32(mem + fish + 0x280u, st280);
+    le_st32(mem + fish + 0x398u, 0u);
+    le_st32(mem + fish + 0x39cu, 0u);
+    le_st32(mem + fish + 0x3a0u, 0u);
+
+    Cpu cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.mem = mem;
+    cpu.sp  = 0x06318000ull;
+    cpu.x[0] = (uint64_t)fish;
+    hle_game_01586800(&cpu);
+
+    assert(g_water_calls == exp_water);
+    assert(g_throttle_calls == exp_throttle_q);
+    // Rotation sync & StateMachine delegate MUST ALWAYS execute even when water raycast is throttled!
+    assert(le_ld32(mem + fish + 0x398u) == 0x11112222u);
+    assert(le_ld32(mem + fish + 0x39cu) == 0x33334444u);
+    assert(le_ld32(mem + fish + 0x3a0u) == 0x55556666u);
+    assert(g_delegate_calls == 1u);
+}
+
+int main(void) {
+    uint8_t *mem = (uint8_t *)calloc(1, 0x06500000u);
+    assert(mem != NULL);
+    g_guest_base = mem;
+
+    uint32_t fish   = 0x06412000u;
+    uint32_t p48    = 0x06413000u;
+    uint32_t p68    = 0x06413200u;
+    uint32_t fparam = 0x06414000u;
+    uint32_t fp_arr = 0x06414800u;
+    uint32_t fp_ent = 0x06414900u;
+    uint32_t gmgr   = 0x06415000u;
+    uint32_t fld_m  = 0x06415800u;
+    uint32_t fld_s  = 0x06415900u;
+    uint32_t wctrl  = 0x06415c00u;
+    uint32_t wp280  = 0x06415f00u;
+    uint32_t wq     = 0x06416000u;
+
+    le_st64(mem + 0x042d0de8u, 0x06417000u);
+    le_st64(mem + 0x06417000u, gmgr);
+    le_st64(mem + 0x042d0780u, 0x06417008u);
+    le_st64(mem + 0x06417008u, fld_m);
+    le_st64(mem + fld_m + 0x50u, fld_s);
+    le_st64(mem + fld_s + 0x118u, wctrl);
+    le_st64(mem + wctrl + 0x280u, wp280);
+    le_st64(mem + wp280 + 8u, wq);
+    le_st64(mem + wq + 0x428u, 0x04127a10ull);
+    le_stf32(mem + wq + 0x428u + 0x24u, 14.0f);
+
+    le_st64(mem + fish + 0x48u, p48);
+    le_st64(mem + p48 + 0x68u, p68);
+    le_st32(mem + p68 + 0x2b0u, 0x11112222u);
+    le_st32(mem + p68 + 0x2b4u, 0x33334444u);
+    le_st32(mem + p68 + 0x2b8u, 0x55556666u);
+    le_stf32(mem + fish + 0x38cu, 123.5f);
+    le_stf32(mem + fish + 0x394u, -45.25f);
+    le_st32(mem + fish + 0x460u, 1u);
+    le_st32(mem + fish + 0x304u, 0u);
+    // Bound delegate1 -> 0x00810000, unbound delegate2 (populate vtables in calloc arena)
+    le_st64(mem + 0x0401fd20u + 0x00u, 0x01032490ull);
+    le_st64(mem + 0x0401fd20u + 0x10u, 0x0100a7c0ull);
+    le_st64(mem + 0x0401dfb0u + 0x10u, 0x010219e0ull);
+    le_st64(mem + fish + 0x2c0u, 0x0401fd20ull);
+    le_st64(mem + fish + 0x2c8u, fish);
+    le_st64(mem + fish + 0x2d0u, 0x00810000ull);
+    le_st64(mem + fish + 0x2d8u, 0ull);
+    le_st64(mem + fish + 0x2e0u, 0x0401dfb0ull);
+
+    le_st64(mem + fparam + 0x6e0u, fp_arr);
+    le_st64(mem + fp_arr, fp_ent);
+    le_st64(mem + fp_ent, 0x04127a10ull);
+    le_stf32(mem + fp_ent + 0x24u, 2.5f);
+
+    // 1. gov < 2 -> NEVER throttled
+    run_case(mem, fish, 0u, 1u, true,  true,  1u, 0u);
+    // 2. dense == false -> NEVER throttled
+    run_case(mem, fish, 1u, 2u, false, true,  1u, 0u);
+    // 3. active fishing state (st280 == 2,3,4: biting/hooked/scared) -> NEVER throttled
+    run_case(mem, fish, 2u, 3u, true,  true,  1u, 0u);
+    run_case(mem, fish, 3u, 3u, true,  true,  1u, 0u);
+    run_case(mem, fish, 4u, 3u, true,  true,  1u, 0u);
+    // 4. nearby on-screen fish (hook returns false) -> runs full 30 Hz water raycast
+    run_case(mem, fish, 1u, 2u, true,  false, 1u, 1u);
+    assert(g_last_px == 123.5f && g_last_pz == -45.25f);
+    // 5. distant/off-screen idle fish (st280 <= 1, gov >= 2, dense, hook returns true) -> skips water raycast!
+    run_case(mem, fish, 0u, 2u, true,  true,  0u, 1u);
+    run_case(mem, fish, 1u, 3u, true,  true,  0u, 1u);
+
+    printf("  [PASS] Wave J J2-B.4a distant fish 10 Hz cadence (8/8 guard & throttle cases)\n");
+    free(mem);
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="t19_wavej_test_") as td:
+        hpath = Path(td) / "wavej_fish.c"
+        binpath = Path(td) / "wavej_fish"
+        hpath.write_text(harness_c)
+        cmd = [
+            "cc", "-O2", "-ffp-contract=off",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
+            "-DGAME_HOT_HLE_STANDALONE", "-DGAME_HOT_HLE_TEST_WAVE_J_HOOKS=1",
+            f"-I{ROOT / 'runtime' / 'include'}",
+            str(ROOT / "runtime" / "hle" / "game_hot_hle_t19_p1.c"),
+            str(hpath), "-lm", "-o", str(binpath),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(binpath)], check=True)
+
+
 def main():
     print("Building standalone host shared library for runtime/hle/game_hot_hle_t19_p1.c ...")
     tmp, lib = build_c_lib()
@@ -1651,11 +2123,13 @@ def main():
         test_cluster_c_leaves(runner)
         test_cluster_b_rtti_and_params(runner)
         test_cluster_a_terrain_height(runner)
+        test_w2_2_indoor_terrain_fastpaths(runner)
         test_cluster_d_phase1_components(runner)
         test_cs_alias_forwarders(lib)
         test_field_rw_lock_multithreaded()
+        test_wave_j_b4a_distant_fish_throttle()
 
-        print("\nALL 17 TIER-19 PHASE-1 HLE DIFFERENTIAL TESTS + FIELD RW-LOCK STRESS PASSED (0 RAM diffs, 0 ULP)!")
+        print("\nALL 17 TIER-19 PHASE-1 HLE DIFFERENTIAL TESTS + FIELD RW-LOCK + WAVE J J2-B.4a PASSED!")
     finally:
         tmp.cleanup()
 

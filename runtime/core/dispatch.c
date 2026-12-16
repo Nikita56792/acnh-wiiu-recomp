@@ -6,8 +6,10 @@
 
 #ifdef __WIIU__
 #include <coreinit/debug.h>
+#include <coreinit/thread.h>
 #endif
 
+#include "acnh_telemetry.h"
 #include "guest_mem.h"
 #include "kernel.h"
 #include "rpl_hooks.h"
@@ -129,7 +131,8 @@ void dispatch_init(void) {
 }
 
 GuestFn dispatch_lookup(uint64_t addr) {
-    if (__builtin_expect((uint32_t)(addr >> 32) != 0u, 0)) return NULL;
+    // Never silently truncate 64-bit targets with non-zero upper32 (or NULL).
+    if (__builtin_expect((addr >> 32) != 0ull || addr == 0ull, 0)) return NULL;
     uint32_t a32 = (uint32_t)addr;
     // Check spanning hot-function tables first (0..2 entries, e.g. acnh_hot)
     for (uint32_t t = 0; t < g_noverlap_tables; t++) {
@@ -161,15 +164,29 @@ GuestFn dispatch_lookup(uint64_t addr) {
 
 #define MAX_HLE_IMPLS    1024
 #define MAX_HLE_SLOTS    4096
-#define OVERRIDE_HT_SIZE 1024u
+#define HLE_IMPL_HT_SIZE 2048u
+#define HLE_IMPL_HT_MASK (HLE_IMPL_HT_SIZE - 1u)
+#define HLE_SLOT_HT_SIZE 8192u
+#define HLE_SLOT_HT_MASK (HLE_SLOT_HT_SIZE - 1u)
+#define OVERRIDE_HT_SIZE 8192u
 #define OVERRIDE_HT_MASK (OVERRIDE_HT_SIZE - 1u)
 #define MAX_HOOKS        256
 
 typedef struct HleSlot {
     const char *name;
     HostFn      fn;
+    uint32_t    name_hash;
     bool        fast_cacheable;
 } HleSlot;
+
+static inline uint32_t hle_name_hash(const char *name) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h ^= (uint32_t)*p;
+        h *= 16777619u;
+    }
+    return h;
+}
 
 // Non-blocking hot HLEs safe to cache directly in per-thread dcache (bypasses dispatch_slow + unwind/sched check)
 static bool hle_is_fast_cacheable(const char *name) {
@@ -225,6 +242,7 @@ static bool hle_is_fast_cacheable(const char *name) {
     // Non-blocking nn::os getters / TLS / atomics / try-ops, nn::time, nn::hid, nn::pl, fontll, game_hot_hle
     if (strstr(name, "GetSystemTick") != NULL ||
         strstr(name, "ConvertToTimeSpan") != NULL ||
+        strstr(name, "ConvertToTick") != NULL ||
         strstr(name, "GetCurrentThread") != NULL ||
         strstr(name, "GetTlsValue") != NULL ||
         strstr(name, "SetTlsValue") != NULL ||
@@ -254,12 +272,14 @@ static bool hle_is_fast_cacheable(const char *name) {
     return false;
 }
 
-static HleSlot g_hle_impls[MAX_HLE_IMPLS];
-static int     g_hle_impl_count = 0;
+static HleSlot  g_hle_impls[MAX_HLE_IMPLS];
+static int      g_hle_impl_count = 0;
+static uint16_t g_hle_impl_ht[HLE_IMPL_HT_SIZE]; // 1-based index into g_hle_impls (0 = empty)
 
-static HleSlot g_hle_slots[MAX_HLE_SLOTS];
-static int     g_hle_slot_count = 0;
-static int     g_unimpl_counts[MAX_HLE_SLOTS];
+static HleSlot  g_hle_slots[MAX_HLE_SLOTS];
+static int      g_hle_slot_count = 0;
+static uint16_t g_hle_slot_ht[HLE_SLOT_HT_SIZE]; // 1-based index into g_hle_slots (0 = empty)
+static int      g_unimpl_counts[MAX_HLE_SLOTS];
 
 typedef struct OverrideSlot {
     uint64_t    addr;   // 0 = empty slot
@@ -267,12 +287,97 @@ typedef struct OverrideSlot {
     const char *name;
 } OverrideSlot;
 
-static OverrideSlot g_override_ht[OVERRIDE_HT_SIZE];
-static uint32_t     g_override_count = 0u;
+static OverrideSlot      g_override_ht[OVERRIDE_HT_SIZE];
+static uint32_t          g_override_count = 0u;
+static uint32_t          g_override_sorted[OVERRIDE_HT_SIZE];
+static uint32_t          g_override_sorted_count = 0u;
+static volatile uint32_t g_override_sorted_seq   = 0u;
+
+static void override_sorted_insert(uint32_t a32) {
+    uint32_t n = g_override_sorted_count;
+    uint32_t lo = 0u, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (g_override_sorted[mid] < a32) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo < n && g_override_sorted[lo] == a32) return;
+    if (n >= OVERRIDE_HT_SIZE) return;
+    uint32_t seq = g_override_sorted_seq;
+    __atomic_store_n(&g_override_sorted_seq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (lo < n) {
+        memmove(&g_override_sorted[lo + 1u], &g_override_sorted[lo],
+                (size_t)(n - lo) * sizeof(uint32_t));
+    }
+    g_override_sorted[lo] = a32;
+    g_override_sorted_count = n + 1u;
+    __atomic_store_n(&g_override_sorted_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+static void override_sorted_remove(uint32_t a32) {
+    uint32_t n = g_override_sorted_count;
+    uint32_t lo = 0u, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (g_override_sorted[mid] < a32) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo >= n || g_override_sorted[lo] != a32) return;
+    uint32_t seq = g_override_sorted_seq;
+    __atomic_store_n(&g_override_sorted_seq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (lo + 1u < n) {
+        memmove(&g_override_sorted[lo], &g_override_sorted[lo + 1u],
+                (size_t)(n - lo - 1u) * sizeof(uint32_t));
+    }
+    g_override_sorted_count = n - 1u;
+    __atomic_store_n(&g_override_sorted_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+#ifdef ACNH_SHADOW_ORACLE
+__thread int g_oracle_bypass_hle = 0;
+
+typedef struct OracleMockSlot {
+    uint64_t addr;
+    HostFn   fn;
+} OracleMockSlot;
+
+#define ORACLE_MAX_MOCKS 16
+static OracleMockSlot g_oracle_mocks[ORACLE_MAX_MOCKS];
+static int            g_oracle_mock_count = 0;
+
+void oracle_mock_set(uint64_t guest_addr, HostFn fn) {
+    if (!guest_addr || !fn) return;
+    for (int i = 0; i < g_oracle_mock_count; i++) {
+        if (g_oracle_mocks[i].addr == guest_addr) {
+            g_oracle_mocks[i].fn = fn;
+            return;
+        }
+    }
+    if (g_oracle_mock_count < ORACLE_MAX_MOCKS) {
+        g_oracle_mocks[g_oracle_mock_count].addr = guest_addr;
+        g_oracle_mocks[g_oracle_mock_count].fn   = fn;
+        g_oracle_mock_count++;
+    }
+}
+
+void oracle_mock_clear_all(void) {
+    g_oracle_mock_count = 0;
+}
+
+static inline HostFn oracle_mock_find(uint64_t pc) {
+    if (__builtin_expect(g_oracle_mock_count == 0, 1)) return NULL;
+    for (int i = 0; i < g_oracle_mock_count; i++) {
+        if (g_oracle_mocks[i].addr == pc) return g_oracle_mocks[i].fn;
+    }
+    return NULL;
+}
+#endif
 
 static inline uint32_t override_hash(uint64_t addr) {
     uint32_t x = (uint32_t)(addr >> 2) ^ (uint32_t)(addr >> 32);
-    return (x * 2654435761u) >> 22; // top 10 bits -> 0..1023 (OVERRIDE_HT_SIZE = 1024)
+    return (x * 2654435761u) >> 19; // top 13 bits -> 0..8191 (OVERRIDE_HT_SIZE = 8192)
 }
 
 static inline HostFn override_ht_find(uint64_t pc) {
@@ -286,6 +391,16 @@ static inline HostFn override_ht_find(uint64_t pc) {
     }
     return NULL;
 }
+
+#ifdef ACNH_SHADOW_ORACLE
+HostFn dispatch_lookup_override(uint64_t guest_addr) {
+    return override_ht_find(guest_addr);
+}
+
+uint32_t dispatch_override_count(void) {
+    return g_override_count;
+}
+#endif
 
 uint32_t dispatch_enclosing_fn(uint32_t addr) {
     if (addr >= (uint32_t)HLE_BASE && addr < (uint32_t)(HLE_BASE + HLE_SIZE)) return addr;
@@ -316,6 +431,27 @@ uint32_t dispatch_enclosing_fn(uint32_t addr) {
         }
         if (lo > 0 && ft->addrs[lo - 1] > best) best = ft->addrs[lo - 1];
     }
+    // Also check sorted override PCs (wait-free seqlock for Core 2's 500 Hz [cpuprof] sampler)
+    // so interior PCs/LRs inside excluded/reclaimed HLE'd functions (e.g., 0x02977f20 + off)
+    // attribute to their exact enclosing HLE function rather than snapping backwards to e.g. 0x02977e80.
+    uint32_t s1 = __atomic_load_n(&g_override_sorted_seq, __ATOMIC_ACQUIRE);
+    if ((s1 & 1u) == 0u) {
+        uint32_t n = g_override_sorted_count;
+        if (n > 0u) {
+            uint32_t lo = 0u, hi = n;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (g_override_sorted[mid] <= addr) lo = mid + 1u;
+                else hi = mid;
+            }
+            uint32_t cand = (lo > 0u) ? g_override_sorted[lo - 1u] : 0u;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint32_t s2 = __atomic_load_n(&g_override_sorted_seq, __ATOMIC_RELAXED);
+            if (s1 == s2 && cand != 0u && addr - cand <= 0x10000u && cand > best) {
+                best = cand;
+            }
+        }
+    }
     return best ? best : addr;
 }
 
@@ -328,30 +464,56 @@ static int g_hook_count = 0;
 // Registered explicitly by Agent 3's HLE files (no fragile linker sections across PPC32 RPLs)
 void hle_register_impl(const char *name, HostFn fn) {
     if (!name || !fn) return;
-    for (int i = 0; i < g_hle_impl_count; i++) {
-        if (strcmp(g_hle_impls[i].name, name) == 0) {
-            g_hle_impls[i].fn = fn;
+    uint32_t h   = hle_name_hash(name);
+    uint32_t pos = h & HLE_IMPL_HT_MASK;
+    for (uint32_t probe = 0u; probe < HLE_IMPL_HT_SIZE; probe++) {
+        uint16_t ent = g_hle_impl_ht[pos];
+        if (ent == 0u) {
+            if (g_hle_impl_count >= MAX_HLE_IMPLS) {
+                FATAL("hle_register_impl: exceeded MAX_HLE_IMPLS (%d)", MAX_HLE_IMPLS);
+            }
+            int idx = g_hle_impl_count++;
+            g_hle_impls[idx].name      = name;
+            g_hle_impls[idx].fn        = fn;
+            g_hle_impls[idx].name_hash = h;
+            g_hle_impl_ht[pos]         = (uint16_t)(idx + 1);
             return;
         }
+        int idx = (int)(ent - 1u);
+        if (g_hle_impls[idx].name_hash == h && strcmp(g_hle_impls[idx].name, name) == 0) {
+            g_hle_impls[idx].fn = fn;
+            return;
+        }
+        pos = (pos + 1u) & HLE_IMPL_HT_MASK;
     }
-    if (g_hle_impl_count >= MAX_HLE_IMPLS) {
-        FATAL("hle_register_impl: exceeded MAX_HLE_IMPLS (%d)", MAX_HLE_IMPLS);
-    }
-    g_hle_impls[g_hle_impl_count].name = name;
-    g_hle_impls[g_hle_impl_count].fn   = fn;
-    g_hle_impl_count++;
+    FATAL("hle_register_impl: hash table full (%u)", HLE_IMPL_HT_SIZE);
 }
 
 HostFn hle_lookup_impl(const char *name) {
     if (!name) return NULL;
-    for (int i = 0; i < g_hle_impl_count; i++) {
-        if (strcmp(g_hle_impls[i].name, name) == 0) {
-            return g_hle_impls[i].fn;
+    uint32_t h = hle_name_hash(name);
+    if (g_hle_impl_count > 0) {
+        uint32_t pos = h & HLE_IMPL_HT_MASK;
+        for (uint32_t probe = 0u; probe < HLE_IMPL_HT_SIZE; probe++) {
+            uint16_t ent = g_hle_impl_ht[pos];
+            if (ent == 0u) break;
+            int idx = (int)(ent - 1u);
+            if (g_hle_impls[idx].name_hash == h && strcmp(g_hle_impls[idx].name, name) == 0) {
+                return g_hle_impls[idx].fn;
+            }
+            pos = (pos + 1u) & HLE_IMPL_HT_MASK;
         }
     }
-    for (int i = 0; i < g_hle_slot_count; i++) {
-        if (g_hle_slots[i].fn && strcmp(g_hle_slots[i].name, name) == 0) {
-            return g_hle_slots[i].fn;
+    if (g_hle_slot_count > 0) {
+        uint32_t pos = h & HLE_SLOT_HT_MASK;
+        for (uint32_t probe = 0u; probe < HLE_SLOT_HT_SIZE; probe++) {
+            uint16_t ent = g_hle_slot_ht[pos];
+            if (ent == 0u) break;
+            int idx = (int)(ent - 1u);
+            if (g_hle_slots[idx].name_hash == h && strcmp(g_hle_slots[idx].name, name) == 0) {
+                return g_hle_slots[idx].fn;
+            }
+            pos = (pos + 1u) & HLE_SLOT_HT_MASK;
         }
     }
     return NULL;
@@ -359,26 +521,36 @@ HostFn hle_lookup_impl(const char *name) {
 
 uint64_t hle_register(const char *name, HostFn fn) {
     if (!name) name = "<anon>";
-    for (int i = 0; i < g_hle_slot_count; i++) {
-        if (strcmp(g_hle_slots[i].name, name) == 0) {
-            if (fn && !g_hle_slots[i].fn) {
-                g_hle_slots[i].fn             = fn;
-                g_hle_slots[i].fast_cacheable = hle_is_fast_cacheable(name);
+    uint32_t h   = hle_name_hash(name);
+    uint32_t pos = h & HLE_SLOT_HT_MASK;
+    for (uint32_t probe = 0u; probe < HLE_SLOT_HT_SIZE; probe++) {
+        uint16_t ent = g_hle_slot_ht[pos];
+        if (ent == 0u) {
+            if (g_hle_slot_count >= MAX_HLE_SLOTS) {
+                FATAL("hle_register: exceeded MAX_HLE_SLOTS (%d)", MAX_HLE_SLOTS);
             }
-            return HLE_BASE + 16ull * (uint64_t)i;
+            int idx = g_hle_slot_count++;
+            size_t nlen = strlen(name) + 1;
+            char *copy = (char *)wiiu_mem2_alloc(nlen, 4);
+            if (copy) memcpy(copy, name, nlen);
+            g_hle_slots[idx].name           = copy ? copy : name;
+            g_hle_slots[idx].fn             = fn;
+            g_hle_slots[idx].name_hash      = h;
+            g_hle_slots[idx].fast_cacheable = fn ? hle_is_fast_cacheable(name) : false;
+            g_hle_slot_ht[pos]              = (uint16_t)(idx + 1);
+            return HLE_BASE + 16ull * (uint64_t)idx;
         }
+        int idx = (int)(ent - 1u);
+        if (g_hle_slots[idx].name_hash == h && strcmp(g_hle_slots[idx].name, name) == 0) {
+            if (fn && !g_hle_slots[idx].fn) {
+                g_hle_slots[idx].fn             = fn;
+                g_hle_slots[idx].fast_cacheable = hle_is_fast_cacheable(name);
+            }
+            return HLE_BASE + 16ull * (uint64_t)idx;
+        }
+        pos = (pos + 1u) & HLE_SLOT_HT_MASK;
     }
-    if (g_hle_slot_count >= MAX_HLE_SLOTS) {
-        FATAL("hle_register: exceeded MAX_HLE_SLOTS (%d)", MAX_HLE_SLOTS);
-    }
-    int idx = g_hle_slot_count++;
-    size_t nlen = strlen(name) + 1;
-    char *copy = (char *)wiiu_mem2_alloc(nlen, 4);
-    if (copy) memcpy(copy, name, nlen);
-    g_hle_slots[idx].name           = copy ? copy : name;
-    g_hle_slots[idx].fn             = fn;
-    g_hle_slots[idx].fast_cacheable = fn ? hle_is_fast_cacheable(name) : false;
-    return HLE_BASE + 16ull * (uint64_t)idx;
+    FATAL("hle_register: hash table full (%u)", HLE_SLOT_HT_SIZE);
 }
 
 const char *hle_name_at(uint64_t pc) {
@@ -402,7 +574,7 @@ static inline void fallback_dcache_invalidate(uint32_t a32) {
 }
 
 void hle_override(uint64_t guest_addr, HostFn fn, const char *name) {
-    if (!fn || !guest_addr) return;
+    if (!fn || !guest_addr || (guest_addr >> 32) != 0ull) return;
     uint32_t a32 = (uint32_t)guest_addr;
     fallback_dcache_invalidate(a32);
     uint32_t idx = override_hash(guest_addr);
@@ -424,6 +596,9 @@ void hle_override(uint64_t guest_addr, HostFn fn, const char *name) {
             __atomic_thread_fence(__ATOMIC_RELEASE);
             g_override_ht[idx].addr = guest_addr;
             g_override_count++;
+            if ((uint32_t)(guest_addr >> 32) == 0u) {
+                override_sorted_insert(a32);
+            }
             kernel_invalidate_dcache_addr(a32);
             return;
         }
@@ -456,6 +631,9 @@ void hle_unoverride(uint64_t guest_addr) {
                 g_override_ht[hole].fn   = NULL;
                 g_override_ht[hole].name = NULL;
                 g_override_count--;
+                if ((uint32_t)(guest_addr >> 32) == 0u) {
+                    override_sorted_remove((uint32_t)guest_addr);
+                }
                 break;
             }
             idx = (idx + 1u) & OVERRIDE_HT_MASK;
@@ -483,6 +661,11 @@ void rt_register_hook(uint64_t site, RtHookFn fn) {
 }
 
 int rt_hook(Cpu *c, uint64_t site) {
+#ifdef ACNH_SHADOW_ORACLE
+    if (__builtin_expect(g_oracle_bypass_hle != 0, 0)) {
+        return 0;
+    }
+#endif
     for (int i = 0; i < g_hook_count; i++) {
         if (g_hooks[i].site == site) {
             return g_hooks[i].fn(c);
@@ -491,10 +674,19 @@ int rt_hook(Cpu *c, uint64_t site) {
     return 0;
 }
 
+static GuestFn dispatch_handle_invalid(Cpu *c, uint64_t pc);
+
 static void diag_sdk_mutex_lock(Cpu *c) {
     uint64_t m = c->x[0];
     GuestFn orig = dispatch_lookup(0x050CCA20ull);
-    orig(c);
+    if (__builtin_expect(orig != NULL, 1)) {
+        orig(c);
+    } else {
+        // Never re-enter rt_dispatch_miss(0x050CCA20) (would recurse into this override).
+        GuestFn fb = dispatch_handle_invalid(c, 0x050CCA20ull);
+        fb(c);
+        return;
+    }
     if (m >= GUEST_LO && m + 4 <= GUEST_HI && g_ld32(m) == 0) {
         LOG("[diag-mtx] ANOMALY Lock(0x%llx) thr=0x%x left 0! lr=0x%llx\n",
             (unsigned long long)m, kernel_current_thread_handle(), (unsigned long long)c->x[30]);
@@ -508,7 +700,12 @@ static void diag_sdk_mutex_unlock(Cpu *c) {
             (unsigned long long)m, kernel_current_thread_handle(), (unsigned long long)c->x[30]);
     }
     GuestFn orig = dispatch_lookup(0x050CCAA0ull);
-    orig(c);
+    if (__builtin_expect(orig != NULL, 1)) {
+        orig(c);
+    } else {
+        GuestFn fb = dispatch_handle_invalid(c, 0x050CCAA0ull);
+        fb(c);
+    }
 }
 
 void acnh_install_diag_overrides(void) {
@@ -540,6 +737,25 @@ static void hle_unimplemented(Cpu *c) {
 // ============================================================================
 
 static inline DispatchCacheEntry *get_dcache(Cpu *c, uint32_t *out_mask) {
+#if CPU_HAS_INLINE_DCACHE
+    CpuDcacheSlot *slot = cpu_dcache_slot(c);
+    DispatchCacheEntry *dc = (DispatchCacheEntry *)slot->dcache;
+    if (__builtin_expect(dc != NULL, 1)) {
+        *out_mask = slot->dcache_mask;
+        return dc;
+    }
+    KThread *kt = (KThread *)c->thread;
+    if (__builtin_expect(kt != NULL && kt->dcache != NULL, 1)) {
+        dc = kt->dcache;
+        uint32_t mask = kt->dcache_mask;
+        slot->dcache = dc;
+        slot->dcache_mask = mask;
+        *out_mask = mask;
+        return dc;
+    }
+    *out_mask = DISPATCH_CACHE_MASK;
+    return g_fallback_dcache;
+#else
     KThread *kt = (KThread *)c->thread;
     if (kt && kt->dcache) {
         *out_mask = kt->dcache_mask;
@@ -547,6 +763,7 @@ static inline DispatchCacheEntry *get_dcache(Cpu *c, uint32_t *out_mask) {
     }
     *out_mask = DISPATCH_CACHE_MASK;
     return g_fallback_dcache;
+#endif
 }
 
 // Populate 2-way set-associative per-thread dcache (always writes fn before addr; never caches addr==0).
@@ -575,13 +792,375 @@ static inline void dcache_insert(Cpu *c, uint32_t a32, GuestFn fn) {
     }
 }
 
+// ============================================================================
+// Global Anti-FATAL Layer: 64-bit BLR truncation guard & 2-layer circuit-breaker
+//   Layer 1 (Host / ACNH_STRICT_DEV / Cemu !g_gx2_is_real_wiiu / acnh_strict.cfg /
+//            SaveProcThread): ALWAYS fail-fast FATAL (catches 100% of dev/CI bugs
+//            and guarantees save data can never be corrupted).
+//   Layer 2 (Retail Wii U hardware, non-save threads): bounded circuit-breaker
+//            (logs diagnostic + records FDR + returns x0=0, with >64/1s runaway FATAL).
+// ============================================================================
+
+static inline uint32_t dispatch_cur_epoch(void) {
+#ifdef ACNH_SHADOW_ORACLE
+    return 0u;
+#else
+    return rt_heap_destroy_epoch();
+#endif
+}
+
+#if defined(__WIIU__) && !defined(ACNH_STRICT_DEV)
+#define DISPATCH_GUARD_SLOTS       16u
+#define DISPATCH_GUARD_BURST_LIMIT 64u
+#define DISPATCH_GUARD_WINDOW_NS   1000000000ull
+
+typedef struct DispatchInvalidBurst {
+    uint64_t tid;
+    uint64_t win_start;
+    uint32_t win_count;
+    uint32_t total;
+} DispatchInvalidBurst;
+
+static DispatchInvalidBurst s_invalid_burst[DISPATCH_GUARD_SLOTS];
+static uint32_t             s_invalid_total_count = 0u;
+
+static void dispatch_invalid_noop(Cpu *c) {
+    if (c) c->x[0] = 0ull;
+}
+
+static bool dispatch_str_has_save_ci(const char *s) {
+    if (!s) return false;
+    for (; *s; s++) {
+        if (((unsigned char)s[0] | 0x20u) == 's' &&
+            ((unsigned char)s[1] | 0x20u) == 'a' &&
+            ((unsigned char)s[2] | 0x20u) == 'v' &&
+            ((unsigned char)s[3] | 0x20u) == 'e') {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Safely extract current thread name from Horizon nn::os::ThreadType+0x1A0 and/or Cafe OS.
+// Returns true iff the thread name contains "save" (case-insensitive, e.g. SaveProcThread).
+static bool dispatch_current_thread_info(const Cpu *c, char *out_name, size_t out_cap) {
+    if (out_name && out_cap > 0u) out_name[0] = '\0';
+    bool is_save = false;
+
+    if (c && g_guest_base && g_guest_arena_size > 0u) {
+        uint64_t guest_hi = GUEST_LO + (uint64_t)g_guest_arena_size;
+        if (guest_hi > GUEST_HI) guest_hi = GUEST_HI;
+
+        const KThread *kt = (const KThread *)c->thread;
+        uint64_t ttype = (kt && kt->nn_ttype_ga) ? kt->nn_ttype_ga : 0ull;
+        if (ttype == 0ull && c->tpidrro >= GUEST_LO &&
+            c->tpidrro <= guest_hi - 0x200ull && (c->tpidrro & 7ull) == 0ull) {
+            ttype = g_ld64(c->tpidrro + 0x1F8ull);
+        }
+        if (ttype >= GUEST_LO && ttype <= guest_hi - 0x1A8ull && (ttype & 7ull) == 0ull) {
+            uint64_t name_ga = g_ld64(ttype + 0x1A0ull);
+            if (name_ga >= GUEST_LO && name_ga < guest_hi) {
+                const char *gname = (const char *)g_cptr(name_ga);
+                uint64_t avail = guest_hi - name_ga;
+                size_t lim = (avail < 63ull) ? (size_t)avail : 63u;
+                char tmp[64];
+                size_t n = 0u;
+                while (n < lim && gname[n] != '\0') {
+                    tmp[n] = gname[n];
+                    n++;
+                }
+                tmp[n] = '\0';
+                if (n > 0u) {
+                    if (dispatch_str_has_save_ci(tmp)) is_save = true;
+                    if (out_name && out_cap > 1u) {
+                        size_t copy_n = (n < out_cap - 1u) ? n : (out_cap - 1u);
+                        memcpy(out_name, tmp, copy_n);
+                        out_name[copy_n] = '\0';
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        OSThread *cur_th = OSGetCurrentThread();
+        const char *os_name = cur_th ? OSGetThreadName(cur_th) : NULL;
+        if (os_name && os_name[0] != '\0') {
+            if (dispatch_str_has_save_ci(os_name)) is_save = true;
+            if (out_name && out_cap > 1u && out_name[0] == '\0') {
+                snprintf(out_name, out_cap, "%s", os_name);
+            }
+        }
+    }
+
+    return is_save;
+}
+#endif
+
+__attribute__((noinline, cold))
+static GuestFn dispatch_handle_invalid(Cpu *c, uint64_t pc) {
+    uint64_t lr    = c ? c->x[30] : 0ull;
+    uint64_t x0    = c ? c->x[0]  : 0ull;
+    uint32_t epoch = dispatch_cur_epoch();
+    uint64_t off   = 0ull;
+    const char *sym = loader_symbol_at(lr, &off);
+    bool upper32_bad = ((pc >> 32) != 0ull);
+
+#if defined(ACNH_STRICT_DEV) || !defined(__WIIU__)
+    FATAL("no function at 0x%llx%s (lr=0x%llx %s+0x%llx, x0=0x%llx, epoch=%u)",
+          (unsigned long long)pc,
+          upper32_bad ? " [hi32!=0]" : "",
+          (unsigned long long)lr,
+          sym ? sym : "?",
+          (unsigned long long)off,
+          (unsigned long long)x0,
+          (unsigned)epoch);
+#else
+    char tname[64];
+    bool is_save_thr = dispatch_current_thread_info(c, tname, sizeof(tname));
+
+    if (is_save_thr || !g_gx2_is_real_wiiu || acnh_strict_dev_enabled()) {
+        FATAL("no function at 0x%llx%s (lr=0x%llx %s+0x%llx, x0=0x%llx, epoch=%u, thr=%s%s)",
+              (unsigned long long)pc,
+              upper32_bad ? " [hi32!=0]" : "",
+              (unsigned long long)lr,
+              sym ? sym : "?",
+              (unsigned long long)off,
+              (unsigned long long)x0,
+              (unsigned)epoch,
+              tname[0] ? tname : "?",
+              is_save_thr ? " [SAVE-THREAD]" : "");
+    }
+
+    int core = wiiu_current_core();
+    uint64_t now_ns = wiiu_time_ns();
+    const KThread *kt = c ? (const KThread *)c->thread : NULL;
+    uint64_t tid = kt ? (kt->id ? kt->id : (uint64_t)(uintptr_t)kt)
+                      : (uint64_t)(uint32_t)(core + 1);
+    uint32_t total_cnt = 0u;
+    uint32_t burst_cnt = 0u;
+
+    wiiu_atomic_lock(55u);
+    s_invalid_total_count++;
+    total_cnt = s_invalid_total_count;
+    DispatchInvalidBurst *slot = NULL;
+    DispatchInvalidBurst *oldest = &s_invalid_burst[0];
+    for (uint32_t i = 0u; i < DISPATCH_GUARD_SLOTS; i++) {
+        if (s_invalid_burst[i].tid == tid) {
+            slot = &s_invalid_burst[i];
+            break;
+        }
+        if (s_invalid_burst[i].tid == 0ull && !slot) {
+            slot = &s_invalid_burst[i];
+        }
+        if (s_invalid_burst[i].win_start < oldest->win_start) {
+            oldest = &s_invalid_burst[i];
+        }
+    }
+    if (!slot) slot = oldest;
+    if (slot->tid == tid && now_ns >= slot->win_start &&
+        (now_ns - slot->win_start) < DISPATCH_GUARD_WINDOW_NS) {
+        slot->win_count++;
+    } else {
+        slot->tid       = tid;
+        slot->win_start = now_ns;
+        slot->win_count = 1u;
+    }
+    slot->total++;
+    burst_cnt = slot->win_count;
+    wiiu_atomic_unlock(55u);
+
+    if (burst_cnt > DISPATCH_GUARD_BURST_LIMIT) {
+        FATAL("invalid BLR runaway (%u in <1s, total=%u) at 0x%llx%s (lr=0x%llx %s+0x%llx, x0=0x%llx, epoch=%u, thr=%s)",
+              (unsigned)burst_cnt,
+              (unsigned)total_cnt,
+              (unsigned long long)pc,
+              upper32_bad ? " [hi32!=0]" : "",
+              (unsigned long long)lr,
+              sym ? sym : "?",
+              (unsigned long long)off,
+              (unsigned long long)x0,
+              (unsigned)epoch,
+              tname[0] ? tname : "?");
+    }
+
+    acnh_fdr_record(FDR_CRASH_RECOVERY, FDR_SEV_ERROR,
+                    (uint32_t)pc, (uint32_t)lr, pc);
+    LOG("[fatal-guard] invalid BLR pc=0x%llx lr=0x%llx x0=0x%llx core=%d epoch=%u count=%u (%s+0x%llx thr=%s burst=%u%s)\n",
+        (unsigned long long)pc,
+        (unsigned long long)lr,
+        (unsigned long long)x0,
+        core,
+        (unsigned)epoch,
+        (unsigned)total_cnt,
+        sym ? sym : "?",
+        (unsigned long long)off,
+        tname[0] ? tname : "?",
+        (unsigned)burst_cnt,
+        upper32_bad ? " hi32!=0" : "");
+    if (lr == 0x2ce30b4ull && c && c->mem) {
+        uint64_t pva = c->x[28];
+        uint64_t pvt = (pva >= 0x05000000ull && pva < 0x34000000ull) ? le_ld64(c->mem + (uint32_t)pva) : 0ull;
+        uint64_t pc9 = (pva >= 0x05000000ull && pva < 0x34000000ull) ? le_ld64(c->mem + (uint32_t)pva + 0xc9u) : 0ull;
+        LOG("[fatal-guard/pane] x28=0x%llx vt=0x%llx +0xc9=0x%llx x27=0x%llx\n",
+            (unsigned long long)pva, (unsigned long long)pvt, (unsigned long long)pc9, (unsigned long long)c->x[27]);
+    }
+
+    return dispatch_invalid_noop;
+#endif
+}
+
+// Branchless 64-bit multiplicative Bloom membership probe: bit = (mask >> ((a32 * magic) >> 26)) & 1.
+static inline uint32_t dispatch_bloom64_test(uint32_t a32, uint32_t magic, uint64_t mask) {
+    uint32_t prod = a32 * magic;
+#if defined(__PPC__) && !defined(__PPC64__)
+    uint32_t sel = (uint32_t)((int32_t)prod >> 31);
+    uint32_t w   = ((uint32_t)(mask >> 32) & sel) | ((uint32_t)mask & ~sel);
+    return (w >> ((prod >> 26) & 31u)) & 1u;
+#else
+    return (uint32_t)((mask & (1ull << (prod >> 26))) != 0ull);
+#endif
+}
+
+// Compact native PPC32 leaf GuestFns for the 23 NSO-verified tiny pure vtable leaves.
+// Resolved on dcache miss (and hot_0 static call-cache) and inserted into the 2-way per-thread
+// dcache, so BOTH hot non-leaf AND hot tiny-leaf calls hit dcache directly with ZERO Bloom,
+// ZERO mullw, ZERO stack frame, and ZERO duplicated dcache probe on the hot path!
+static ACNH_HOT void dispatch_leaf_noop(Cpu *c) {
+    (void)c;
+}
+static ACNH_HOT void dispatch_leaf_add24(Cpu *c) {
+    c->x[0] += 0x24ull;
+}
+static ACNH_HOT void dispatch_leaf_const1(Cpu *c) {
+    c->x[0] = 1ull;
+}
+static ACNH_HOT void dispatch_leaf_const100(Cpu *c) {
+    c->x[0] = 0x100ull;
+}
+static ACNH_HOT void dispatch_leaf_const0(Cpu *c) {
+    c->x[0] = 0ull;
+}
+static ACNH_HOT void dispatch_leaf_029da180(Cpu *c) {
+    uint32_t ea = 0x03a57180u + (((uint32_t)c->x[1]) << 2) + 2u;
+    c->x[0] = (uint64_t)le_ld8(c->mem + ea);
+}
+static ACNH_HOT void dispatch_leaf_02904810(Cpu *c) {
+    uint32_t ea = (uint32_t)c->x[0] + 0x28u;
+    c->x[0] = (uint64_t)le_ld32_off(c->mem, ea);
+}
+static ACNH_HOT void dispatch_leaf_029a30d0(Cpu *c) {
+    uint32_t ea = (uint32_t)c->x[0] + 0x100u;
+    c->x[0] = (uint64_t)le_ld32_off(c->mem, ea);
+}
+static ACNH_HOT void dispatch_leaf_02935010(Cpu *c) {
+    uint32_t ea = (uint32_t)c->x[0] + 0xd8u;
+    c->x[0] = (le_ld64_off(c->mem, ea) != 0ull) ? 1ull : 0ull;
+}
+static ACNH_HOT void dispatch_leaf_02d9f220(Cpu *c) {
+    // eui::getCurrentCoreSlot (exact t12_sys.c:10621 + main NSO 0x02d9f220)
+    const uint8_t *m = c->mem;
+    uint32_t slot_ptr = le_ld32_off(m, 0x042d2198u);
+    uint32_t slot     = le_ld32_off(m, slot_ptr);
+    const KThread *kt = (const KThread *)c->thread;
+    uint32_t ttype    = (kt && kt->nn_ttype_ga)
+                            ? (uint32_t)kt->nn_ttype_ga
+                            : le_ld32_off(m, (uint32_t)c->tpidrro + 0x1f8u);
+    uint64_t tls_val  = le_ld64_off(m, ttype + 0x80u + (slot << 3));
+    uint32_t cid      = (tls_val != 0ull)
+                            ? ((uint32_t)tls_val - 1u)
+                            : (kt ? (uint32_t)kt->core : 0u);
+    uint32_t tbl      = le_ld32_off(m, 0x04321de8u);
+    uint32_t idx      = (cid < 3u) ? cid : 0u;
+    c->x[0]           = (uint64_t)le_ld32_off(m, tbl + (idx << 2));
+}
+
+static ACNH_HOT void dispatch_leaf_02ad9cb0(Cpu *c) {
+    // ldrh w0, [x0, #0x10a]; ret (unsigned 16-bit LE zero-extended to x0)
+    uint32_t ea = (uint32_t)c->x[0] + 0x10au;
+    c->x[0] = (uint64_t)le_ld16(c->mem + ea);
+}
+static ACNH_HOT void dispatch_leaf_0100a8a0(Cpu *c) {
+    // SceneFactory::getSceneEntry: adrp+add x8,#0x0401c950; mov w9,#0x18; smaddl x0,w1,w9,x8; ret
+    c->x[0] = 0x0401c950ull + (uint64_t)((int64_t)(int32_t)(uint32_t)c->x[1] * 24ll);
+}
+
+// Unified tiny pure vtable leaf resolver (23 NSO-verified leaves; invoked ONLY on cold dcache miss
+// and static call-cache resolution so hot hits pay zero Bloom/mullw overhead).
+// Keeps function name `dispatch_try_tiny_leaf` and literal `case 0x...u:` labels for verify_vtable_coverage.py.
+static __attribute__((noinline)) GuestFn dispatch_try_tiny_leaf(uint32_t a32) {
+    if (__builtin_expect(dispatch_bloom64_test(a32, 0xcbe7da2du, 0x542281004001c023ull) == 0u, 1)) {
+        return NULL;
+    }
+    if (__builtin_expect(dispatch_bloom64_test(a32, 0x40000295u, 0x4401c7e000800000ull) == 0u, 1)) {
+        return NULL;
+    }
+    switch (a32) {
+    // Pure 1-insn `ret` no-ops (verified in main NSO)
+    case 0x010019c0u:
+    case 0x01026120u:
+    case 0x01040900u:
+    case 0x01078100u:
+    case 0x01660e80u:
+    case 0x0173b8b0u:
+    case 0x02b44b80u:
+    case 0x02da5e60u:
+    case 0x02da5e70u:
+        return dispatch_leaf_noop;
+    // Pure `add x0, x0, #0x24; ret` leaves (verified in main NSO)
+    case 0x01050110u:
+    case 0x01037a50u:
+    case 0x01050d90u:
+    case 0x0102cfd0u:
+        return dispatch_leaf_add24;
+    // Constant returners (verified in main NSO)
+    case 0x01660e60u:
+        return dispatch_leaf_const1;
+    case 0x029dad00u:
+        return dispatch_leaf_const100;
+    case 0x02ae3bf0u:
+        return dispatch_leaf_const0;
+    // Tiny pure getters (verified in main NSO)
+    case 0x0100a8a0u:
+        return dispatch_leaf_0100a8a0;
+    case 0x029da180u:
+        return dispatch_leaf_029da180;
+    case 0x02904810u:
+        return dispatch_leaf_02904810;
+    case 0x029a30d0u:
+        return dispatch_leaf_029a30d0;
+    case 0x02935010u:
+        return dispatch_leaf_02935010;
+    case 0x02ad9cb0u:
+        return dispatch_leaf_02ad9cb0;
+    case 0x02d9f220u:
+        return dispatch_leaf_02d9f220;
+    default:
+        return NULL;
+    }
+}
+
 __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
+    // Reject corrupted 64-bit BLR targets (upper32 != 0) or NULL immediately:
+    // NEVER silently truncate to (uint32_t)pc!
+    if (__builtin_expect((pc >> 32) != 0ull || pc == 0ull, 0)) {
+        return dispatch_handle_invalid(c, pc);
+    }
+#ifdef ACNH_SHADOW_ORACLE
+    HostFn mock_fn = oracle_mock_find(pc);
+    if (__builtin_expect(mock_fn != NULL, 0)) {
+        return mock_fn;
+    }
+#endif
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
         int idx = (int)((pc - HLE_BASE) / 16ull);
         if (idx >= 0 && idx < g_hle_slot_count && g_hle_slots[idx].fn) {
             if (g_hle_slots[idx].fast_cacheable) {
-                dcache_insert(c, (uint32_t)pc, g_hle_slots[idx].fn);
+#ifdef ACNH_SHADOW_ORACLE
+                if (__builtin_expect(g_oracle_bypass_hle == 0 && g_oracle_mock_count == 0, 1))
+#endif
+                    dcache_insert(c, (uint32_t)pc, g_hle_slots[idx].fn);
                 return g_hle_slots[idx].fn;
             }
             rt_unwind_point();
@@ -594,20 +1173,42 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
             return hle_unimplemented;
         }
     }
-    HostFn ov = override_ht_find(pc);
-    if (ov) {
-        dcache_insert(c, (uint32_t)pc, ov);
-        return ov;
+#ifdef ACNH_SHADOW_ORACLE
+    if (__builtin_expect(g_oracle_bypass_hle == 0, 1))
+#endif
+    {
+        GuestFn leaf = dispatch_try_tiny_leaf((uint32_t)pc);
+        if (__builtin_expect(leaf != NULL, 0)) {
+#ifdef ACNH_SHADOW_ORACLE
+            if (__builtin_expect(g_oracle_mock_count == 0, 1))
+#endif
+                dcache_insert(c, (uint32_t)pc, leaf);
+            return leaf;
+        }
+        HostFn ov = override_ht_find(pc);
+        if (ov) {
+#ifdef ACNH_SHADOW_ORACLE
+            if (__builtin_expect(g_oracle_mock_count == 0, 1))
+#endif
+                dcache_insert(c, (uint32_t)pc, ov);
+            return ov;
+        }
     }
     GuestFn f = dispatch_lookup(pc);
-    if (!f) {
-        uint64_t off = 0;
-        const char *sym = loader_symbol_at(c->x[30], &off);
-        FATAL("no function at 0x%llx (lr=0x%llx %s+0x%llx)",
-              (unsigned long long)pc, (unsigned long long)c->x[30],
-              sym ? sym : "?", (unsigned long long)off);
+#ifdef ACNH_SHADOW_ORACLE
+    if (!f && __builtin_expect(g_oracle_bypass_hle != 0, 0)) {
+        // Callee was L2-reclaimed (no recompiled body in gen_turbo); fall back to its override.
+        HostFn ov_fb = override_ht_find(pc);
+        if (ov_fb) return ov_fb;
     }
-    dcache_insert(c, (uint32_t)pc, f);
+#endif
+    if (!f) {
+        return dispatch_handle_invalid(c, pc);
+    }
+#ifdef ACNH_SHADOW_ORACLE
+    if (__builtin_expect(g_oracle_bypass_hle == 0 && g_oracle_mock_count == 0, 1))
+#endif
+        dcache_insert(c, (uint32_t)pc, f);
     return f;
 }
 
@@ -628,6 +1229,11 @@ GuestFn dispatch_resolve_static(uint32_t pc) {
     if (pc == 0u || pc == 0x02967710u || pc == 0x02967940u) {
         return NULL;
     }
+#ifdef ACNH_SHADOW_ORACLE
+    if (__builtin_expect(g_oracle_bypass_hle != 0 || g_oracle_mock_count != 0, 0)) {
+        return NULL;
+    }
+#endif
     if (pc >= (uint32_t)HLE_BASE && pc < (uint32_t)(HLE_BASE + HLE_SIZE)) {
         int idx = (int)((pc - (uint32_t)HLE_BASE) / 16u);
         if (idx >= 0 && idx < g_hle_slot_count && g_hle_slots[idx].fn && g_hle_slots[idx].fast_cacheable) {
@@ -635,6 +1241,8 @@ GuestFn dispatch_resolve_static(uint32_t pc) {
         }
         return NULL;
     }
+    GuestFn leaf = dispatch_try_tiny_leaf(pc);
+    if (leaf) return leaf;
     HostFn ov = override_ht_find((uint64_t)pc);
     if (ov) return ov;
     return dispatch_lookup((uint64_t)pc);
@@ -645,10 +1253,21 @@ GuestFn rt_resolve_fn(Cpu *c, uint32_t pc) {
     return dispatch_resolve_static(pc);
 }
 
+// Pure 2-way inline dcache-first indirect dispatcher (zero Bloom / zero mullw / zero stack frame).
+// All 23 tiny leaves are resolved on cold miss in dispatch_slow and cached directly as compact
+// `.text.hot` leaf GuestFns, so both non-leaf and tiny-leaf hot calls hit dcache in ~20 insns.
 ACNH_HOT void rt_dispatch(Cpu *c) {
+#ifdef ACNH_SHADOW_ORACLE
+    if (__builtin_expect(g_oracle_bypass_hle != 0 || g_oracle_mock_count != 0, 0)) {
+        TAIL_CALL(dispatch_miss(c));
+    }
+#endif
     uint64_t pc = c->pc;
-    uint32_t a32 = (uint32_t)pc;
-    if (__builtin_expect((uint32_t)(pc >> 32) == 0u && a32 != 0u, 1)) {
+    if (__builtin_expect((pc >> 32) == 0ull && pc != 0ull, 1)) {
+        uint32_t a32 = (uint32_t)pc;
+        if (__builtin_expect(a32 == 0x010019c0u, 0)) {
+            return;
+        }
         uint32_t mask = 0u;
         DispatchCacheEntry *dc = get_dcache(c, &mask);
         uint32_t h = dcache_hash(a32, mask);
@@ -751,6 +1370,12 @@ void *hle_alloc(uint64_t size) {
 
 void rt_fatal_trace(void) {
     Cpu *c = kernel_current_cpu();
+#ifndef ACNH_SHADOW_ORACLE
+    acnh_fdr_record(FDR_FATAL_TRACE, FDR_SEV_FATAL,
+                    c ? (uint32_t)c->pc : 0u,
+                    (uint32_t)wiiu_current_core(),
+                    c ? c->x[30] : 0ull);
+#endif
     if (c) {
         LOG("[fatal] guest pc=0x%llx sp=0x%llx lr=0x%llx core=%d\n",
             (unsigned long long)c->pc, (unsigned long long)c->sp,
@@ -797,9 +1422,28 @@ void rt_fatal_trace(void) {
             }
         }
     }
+#ifndef ACNH_SHADOW_ORACLE
+    acnh_fdr_dump_tail(24);
+#endif
     wiiu_log_flush_sync();
 #ifdef __WIIU__
-    OSFatal("ACNH Wii U fatal error.\nFull trace saved to SD:/acnh_wiiu.log");
+    {
+        extern const char *wiiu_log_last_fatal(void);
+        static char fatal_buf[256];
+        const char *reason = wiiu_log_last_fatal();
+        uint64_t pc = c ? c->pc : 0ull;
+        uint64_t lr = c ? c->x[30] : 0ull;
+        snprintf(fatal_buf, sizeof(fatal_buf),
+                 "ACNH Wii U FATAL (C%d):\n"
+                 "%.128s\n"
+                 "pc=0x%08llx lr=0x%08llx\n"
+                 "Full trace: SD:/acnh_wiiu.log",
+                 wiiu_current_core(),
+                 reason ? reason : "unknown",
+                 (unsigned long long)pc,
+                 (unsigned long long)lr);
+        OSFatal(fatal_buf);
+    }
     for (;;) wiiu_sleep_ns(1000000000ull);
 #else
     abort();

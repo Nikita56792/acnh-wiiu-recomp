@@ -5,7 +5,7 @@ Audits CafeGLSL-compiled GFD (.gsh) binaries for real Wii U Latte GPU hardware s
 - Valid Gfx2 container & BLK{ block structure (VS header=3, VS code=5, PS header=6, PS code=7)
 - cb_shader_control (0x2823C) vs cb_shader_mask (auto-patched for MRT >= 2)
 - num_spi_vs_out_id <= 10 and matches ceil(n_exports / 4) (auto-patched)
-- num_spi_ps_input_cntl matches spi_ps_in_control_0 & 0x3F (auto-patched; strips trailing 0x480 dummy)
+- num_spi_ps_input_cntl matches spi_ps_in_control_0 & 0x3F (auto-patched; fixes FRONT_FACE_ENA interp slot to 0x780)
 - R600 TEX_SAMPLE* SRC_SEL==7 (SQ_SEL_MASK) -> 0 (SQ_SEL_X) & TEX_SAMPLE_C_L fix (auto-patched)
 - VS EXP PARAM slots vs PS input count interface verification
 - Zero unsafe constant-buffer VFETCH RID:128..159 (hangs real Wii U GPU)
@@ -169,18 +169,43 @@ def sanitize_r600_tex_masks(code: bytes) -> tuple[bytes, int, list[tuple[int, in
         if addr in visited_tex:
             continue
         visited_tex.add(addr)
+        # RC-3: Track (gpr -> set of channels 0..3) written by earlier TEX instructions in THIS CF_TEX clause
+        # so replacing unused `sel == 7` (or unused W `sel == 4`) NEVER introduces a same-clause RAW hazard!
+        written_in_clause: dict[int, set[int]] = {}
         for t in range(cnt):
             off = addr * 8 + t * 16
             if off + 12 > len(buf):
                 break
             tw0, tw1, tw2 = struct.unpack_from("<III", buf, off)
             op = tw0 & 0x1F
-            if 11 <= op <= 31:
+            src_gpr = (tw0 >> 16) & 0x7F
+            src_rel = (tw0 >> 23) & 1
+            dst_gpr = tw1 & 0x7F
+            dst_rel = (tw1 >> 7) & 1
+            cur_tw1 = tw1
+
+            if op == 6 or (11 <= op <= 31):
                 new_tw0 = tw0
                 new_tw2 = tw2
+                # Pick a hazard-free replacement channel for `src_gpr`:
+                # prefer src_sel_x or src_sel_y when < 4 and not written earlier in this CF_TEX clause;
+                # else any channel 0..3 not written earlier; else SQ_SEL_0 (4) if all 4 channels were written.
+                w_chs = written_in_clause.get(src_gpr, set()) if not src_rel else set()
+                sx = (new_tw2 >> 20) & 7
+                sy = (new_tw2 >> 23) & 7
+                safe_sel = None
+                for cand in (sx, sy, 0, 1, 2, 3):
+                    if cand < 4 and cand not in w_chs:
+                        safe_sel = cand
+                        break
+                if safe_sel is None:
+                    safe_sel = 4  # SQ_SEL_0 (constant, zero register dependency)
+
+                # RC-3: NEVER overwrite `sel == 4` (SQ_SEL_0) on shift==26 (Z channel), because
+                # 3D/Cube/2DArray samplers use Z=0.0 (`sel == 4`) as an active coordinate (2D samplers emit `sel == 7`).
                 unused_4_shifts = ()
                 if op == 16:
-                    unused_4_shifts = (26, 29)
+                    unused_4_shifts = (29,)
                 elif op == 31:
                     # Replace TEX_GATHER4 (op=31, only 3 hits in all 4299 shaders) with
                     # bilinear TEX_SAMPLE (op=16) reading channel 0 across active dst lanes.
@@ -193,35 +218,111 @@ def sanitize_r600_tex_masks(code: bytes) -> tuple[bytes, int, list[tuple[int, in
                             new_tw1 = (new_tw1 & ~(7 << dsh)) | (0 << dsh)
                     if new_tw1 != tw1:
                         struct.pack_into("<I", buf, off + 4, new_tw1)
+                        cur_tw1 = new_tw1
                         fixes += 1
-                    unused_4_shifts = (26, 29)
-                elif op == 17:
-                    unused_4_shifts = (26,)
-                elif op == 25 and ((new_tw2 >> 29) & 7) == 4:
-                    new_tw0 = (new_tw0 & ~0x1F) | 24
                     unused_4_shifts = (29,)
-                if ((tw1 >> 30) & 1) == 0 and 26 in unused_4_shifts:
-                    unused_4_shifts = tuple(s for s in unused_4_shifts if s != 26)
+                elif op == 25 and ((new_tw2 >> 29) & 7) == 4:
+                    # Bug A3 fix: TEX_SAMPLE_C_L (op=25) passes Dref in Z (shift 26) and LOD in W (shift 29).
+                    # When LOD == 0.0 (W == 4 / SQ_SEL_0), rewrite to TEX_SAMPLE_C_LZ (op=27), which reads
+                    # Dref from W (shift 29) and ignores Z (shift 26). Move old_z -> W and set Z -> safe_sel;
+                    # do NOT include 29 in unused_4_shifts so W (Dref) is preserved intact!
+                    old_z = (new_tw2 >> 26) & 7
+                    new_tw0 = (new_tw0 & ~0x1F) | 27
+                    new_tw2 = (new_tw2 & ~(7 << 29)) | (old_z << 29)
+                    new_tw2 = (new_tw2 & ~(7 << 26)) | (safe_sel << 26)
+                    unused_4_shifts = ()
+
                 for shift in (20, 23, 26, 29):
                     sel = (new_tw2 >> shift) & 7
                     if sel == 7 or (sel == 4 and shift in unused_4_shifts):
-                        new_tw2 = (new_tw2 & ~(7 << shift)) | (0 << shift)
+                        new_tw2 = (new_tw2 & ~(7 << shift)) | (safe_sel << shift)
                 if new_tw0 != tw0 or new_tw2 != tw2:
                     struct.pack_into("<I", buf, off, new_tw0)
                     struct.pack_into("<I", buf, off + 8, new_tw2)
                     fixes += 1
 
+            # Record destination channels written by this TEX instruction for subsequent instructions in this clause
+            if not dst_rel:
+                wch = {dc for dc, dsh in enumerate((9, 12, 15, 18)) if ((cur_tw1 >> dsh) & 7) != 7}
+                if wch:
+                    written_in_clause.setdefault(dst_gpr, set()).update(wch)
+
     return bytes(buf), fixes, kcache_hits
 
 
-def fix_r600_r123_op3_aliasing(code: bytes, sq_res: int, patch: bool = True) -> tuple[bytes, int, int]:
-    """Fix Cemu 2.6 LatteDecompiler R123 same-group OP3 XYZW + T-slot PV/PS aliasing.
+def scan_r600_tex_raw_hazards(code: bytes) -> list[tuple[int, int, int, int]]:
+    """Audit RC-3: Detect any same-clause CF_TEX RAW hazard where a TEX instruction reads
+    a channel (< 4) of `src_gpr` written by an earlier TEX instruction in the same CF_TEX clause.
+    Returns list of (clause_addr, tex_idx, src_gpr, colliding_chan).
+    """
+    n_qwords = len(code) // 8
+    clause_limit = n_qwords
+    tex_clauses = []
+    i = 0
+    while i < clause_limit:
+        w0, w1 = struct.unpack_from("<II", code, i * 8)
+        if (w1 >> 29) & 1:
+            addr = w0 & 0x3FFFFF
+            if addr > i:
+                clause_limit = min(clause_limit, addr)
+        else:
+            inst = (w1 >> 23) & 0x7F
+            if inst in (0x01, 0x02):
+                addr = w0 & 0xFFFFFF
+                cnt = (((w1 >> 10) & 0x7) | (((w1 >> 19) & 0x1) << 3)) + 1
+                if addr > i:
+                    clause_limit = min(clause_limit, addr)
+                if inst == 0x01:
+                    tex_clauses.append((addr, cnt))
+            if ((w1 >> 21) & 1) and inst in (0x00, 0x27, 0x28, 0x29):
+                break
+        i += 1
 
-    When gshCompile emits an XYZW-slot instruction and a T-slot OP3 instruction in the same
-    VLIW ALU group both writing dummy sink R123.<c>, Cemu aliases PV.<c> and PS to R123i.<c>
-    so the T-slot overwrites PV.<c>. Reassigning the T-slot's DST_GPR from R123 to a free
-    scratch GPR R[scratch] (keeping DST_CHAN unchanged so the instruction strictly remains in
-    the T-slot on both real Wii U Latte HW and Cemu) eliminates the aliasing completely.
+    hazards = []
+    visited = set()
+    for addr, cnt in tex_clauses:
+        if addr in visited:
+            continue
+        visited.add(addr)
+        written: dict[int, set[int]] = {}
+        for t in range(cnt):
+            off = addr * 8 + t * 16
+            if off + 12 > len(code):
+                break
+            tw0, tw1, tw2 = struct.unpack_from("<III", code, off)
+            src_gpr = (tw0 >> 16) & 0x7F
+            src_rel = (tw0 >> 23) & 1
+            dst_gpr = tw1 & 0x7F
+            dst_rel = (tw1 >> 7) & 1
+            if not src_rel and src_gpr in written:
+                wset = written[src_gpr]
+                for sh in (20, 23, 26, 29):
+                    sel = (tw2 >> sh) & 7
+                    if sel < 4 and sel in wset:
+                        hazards.append((addr, t, src_gpr, sel))
+                        break
+            if not dst_rel:
+                wch = {dc for dc, dsh in enumerate((9, 12, 15, 18)) if ((tw1 >> dsh) & 7) != 7}
+                if wch:
+                    written.setdefault(dst_gpr, set()).update(wch)
+    return hazards
+
+
+def fix_r600_r123_op3_aliasing(code: bytes, sq_res: int, patch: bool = True) -> tuple[bytes, int, int]:
+    """Fix Cemu 2.6 LatteDecompiler R123 PV/PS aliasing (both same-group AND cross-group T-slot).
+
+    1. Same-group: when gshCompile emits an XYZW-slot instruction and a T-slot OP3 instruction in
+       the same VLIW ALU group both writing dummy sink R123.<c>, Cemu aliases PV.<c> and PS to
+       R123i.<c> so the T-slot overwrites PV.<c>.
+    2. Cross-group (G -> G+1): when group G's T-slot writes dummy sink R123.<c> and feeds PS into
+       group G+1, Cemu aliases G+1's PS to R123i.<c> WITHOUT emitting %backupReg0i when an earlier
+       slot in G+1 overwrites R123.<c> before a later slot in G+1 reads PS (e.g. NpcSpRco/NpcSpRcm
+       mEye shader p0174 CF[16] G6->G7 -> forced albedo.r = 1.0!).
+
+    Reassigning colliding T-slot DST_GPRs from R123 to parity-alternating free scratch GPRs
+    (scratch0 for even groups, scratch1 for odd groups, keeping DST_CHAN unchanged so the
+    instruction stays strictly in the T-slot on both real Wii U Latte HW and Cemu) eliminates
+    both forms of aliasing completely with zero semantic change on real Latte HW.
     """
     n_qw = len(code) // 8
     clause_limit = n_qw
@@ -245,7 +346,7 @@ def fix_r600_r123_op3_aliasing(code: bytes, sq_res: int, patch: bool = True) -> 
             if ((w1 >> 21) & 1) and inst in (0x00, 0x27, 0x28, 0x29):
                 break
 
-    collisions = []
+    collisions: dict[int, int] = {}  # sq -> group parity (0 or 1)
     visited = set()
     max_gpr = -1
     for addr, cnt in alu_clauses:
@@ -254,6 +355,8 @@ def fix_r600_r123_op3_aliasing(code: bytes, sq_res: int, patch: bool = True) -> 
         visited.add(addr)
         q = addr
         end = min(addr + cnt, n_qw)
+        grp_idx = 0
+        prev_t = None  # (sq, dst_chan, grp_idx) for group G's T-slot writing R123
         while q < end:
             grp = []
             max_lit = -1
@@ -265,12 +368,14 @@ def fix_r600_r123_op3_aliasing(code: bytes, sq_res: int, patch: bool = True) -> 
                 src1_ch = (aw0 >> 23) & 3
                 last = (aw0 >> 31) & 1
                 is_op3 = ((aw1 >> 15) & 7) != 0
+                op2 = 0 if is_op3 else ((aw1 >> 7) & 0x7FF)
                 src2_sel = (aw1 & 0x1FF) if is_op3 else 0
                 src2_ch = ((aw1 >> 10) & 3) if is_op3 else 0
                 write_mask = 1 if is_op3 else ((aw1 >> 4) & 1)
                 dst_gpr = (aw1 >> 21) & 0x7F
                 dst_rel = (aw1 >> 28) & 1
                 dst_chan = (aw1 >> 29) & 3
+                reads_ps = (src0_sel == 255) or (src1_sel == 255) or (is_op3 and src2_sel == 255)
                 if src0_sel == 253:
                     max_lit = max(max_lit, src0_ch)
                 if src1_sel == 253:
@@ -282,35 +387,62 @@ def fix_r600_r123_op3_aliasing(code: bytes, sq_res: int, patch: bool = True) -> 
                         max_gpr = max(max_gpr, sel)
                 if write_mask and dst_gpr < 120:
                     max_gpr = max(max_gpr, dst_gpr)
-                grp.append((q, write_mask, dst_gpr, dst_chan, dst_rel))
+                grp.append((q, write_mask, dst_gpr, dst_chan, dst_rel, is_op3, op2, reads_ps))
                 q += 1
                 if last:
                     break
             if max_lit >= 0:
                 q += (max_lit // 2) + 1
+
+            # Check cross-group (G -> G+1) T-slot R123.<c> -> PS clobber in G+1
+            if prev_t is not None:
+                prev_sq, prev_dc, prev_gidx = prev_t
+                clobbered = False
+                for _sq, wm, dg, dc, dr, _is_op3, _op2, reads_ps in grp:
+                    if reads_ps and clobbered:
+                        collisions[prev_sq] = prev_gidx & 1
+                        break
+                    if wm and dg == 123 and dr == 0 and dc == prev_dc:
+                        clobbered = True
+
+            # Check same-group R123.<c> collisions and identify this group's T-slot R123 write
             seen_chans = set()
-            for sq, wm, dg, dc, dr in grp:
+            used_xyzw_chans = set()
+            cur_t = None
+            n_grp = len(grp)
+            for idx, (sq, wm, dg, dc, dr, is_op3, op2, _reads_ps) in enumerate(grp):
+                is_t_slot = (not is_op3 and 0x61 <= op2 < 0x80) or (dc in used_xyzw_chans) or (n_grp == 5 and idx == 4)
+                if not is_t_slot:
+                    used_xyzw_chans.add(dc)
                 if wm and dg == 123 and dr == 0:
                     if dc in seen_chans:
-                        collisions.append(sq)
+                        collisions[sq] = grp_idx & 1
                     else:
                         seen_chans.add(dc)
+                    if is_t_slot:
+                        cur_t = (sq, dc, grp_idx)
+
+            prev_t = cur_t
+            grp_idx += 1
 
     if not collisions or not patch:
         return code, len(collisions), sq_res
 
+    parities = set(collisions.values())
     cur_gprs = sq_res & 0xFF
-    scratch_gpr = max(cur_gprs, max_gpr + 1)
-    if scratch_gpr >= 120:
+    scratch0 = max(cur_gprs, max_gpr + 1)
+    need = 2 if len(parities) > 1 else 1
+    if scratch0 + need - 1 >= 120:
         return code, len(collisions), sq_res
 
     buf = bytearray(code)
-    for sq in collisions:
+    for sq, par in collisions.items():
+        sg = (scratch0 + par) if need == 2 else scratch0
         aw1 = struct.unpack_from("<I", buf, sq * 8 + 4)[0]
-        aw1 = (aw1 & ~(0x7F << 21)) | ((scratch_gpr & 0x7F) << 21)
+        aw1 = (aw1 & ~(0x7F << 21)) | ((sg & 0x7F) << 21)
         struct.pack_into("<I", buf, sq * 8 + 4, aw1)
 
-    new_gprs = max(cur_gprs, scratch_gpr + 1)
+    new_gprs = max(cur_gprs, scratch0 + need)
     new_sq_res = (sq_res & ~0xFF) | (new_gprs & 0xFF)
     return bytes(buf), len(collisions), new_sq_res
 
@@ -462,7 +594,8 @@ def fix_r600_push_before_alu_split(code: bytes, sq_res: int, patch: bool = True)
     alu_buf = bytearray(code[clause_limit * 8:])
     hit_by_cf = {}
     for cf_i, pred_qw, pred_op2, pred_dc in hits:
-        hit_by_cf[cf_i] = (pred_qw, pred_op2, pred_dc)
+        orig_wqm = cfs[cf_i][3] & (1 << 30)  # RC-7: preserve WQM (bit 30) from CF[hit]
+        hit_by_cf[cf_i] = (pred_qw, pred_op2, pred_dc, orig_wqm)
         rel_off = (pred_qw - clause_limit) * 8
         aw1 = struct.unpack_from("<I", alu_buf, rel_off + 4)[0]
         new_op2 = PRED_SET_TO_SET_MAP[pred_op2]
@@ -484,8 +617,9 @@ def fix_r600_push_before_alu_split(code: bytes, sq_res: int, patch: bool = True)
         new_cf.append([w0, w1, True, None])
         if (i - 1) in hit_by_cf:
             # Insert new CF_ALU_PUSH_BEFORE right after CF[hit+1] and before CF[hit+2] (JUMP)
-            _, _, pred_dc = hit_by_cf[i - 1]
-            new_cf.append([0, (1 << 31) | (0x9 << 26), False, pred_dc])
+            # RC-7: copy WQM (bit 30) from CF[hit] into the inserted CF_ALU_PUSH_BEFORE w1!
+            _, _, pred_dc, orig_wqm = hit_by_cf[i - 1]
+            new_cf.append([0, (1 << 31) | orig_wqm | (0x9 << 26), False, pred_dc])
     for i in range(cf_count, clause_limit):
         old_to_new[i] = len(new_cf)
         w0, w1 = struct.unpack_from("<II", code, i * 8)
@@ -579,6 +713,7 @@ def scan_r600_stage_ops(code: bytes) -> dict:
 
     tex_ld_count = 0
     gather4_count = 0
+    broken_sample_c_dref_count = 0
     visited_tex = set()
     for addr, cnt in tex_clauses:
         if addr in visited_tex:
@@ -588,18 +723,30 @@ def scan_r600_stage_ops(code: bytes) -> dict:
             off = addr * 8 + t * 16
             if off + 12 > len(code):
                 break
-            tw0 = struct.unpack_from("<I", code, off)[0]
+            tw0, _tw1, tw2 = struct.unpack_from("<III", code, off)
             op = tw0 & 0x1F
             if op == 3:
                 tex_ld_count += 1
             elif op == 31:
                 gather4_count += 1
+            elif op in (24, 27):
+                sx = (tw2 >> 20) & 7
+                sy = (tw2 >> 23) & 7
+                sw = (tw2 >> 29) & 7
+                # TEX_SAMPLE_C (24) and TEX_SAMPLE_C_LZ (27) read Dref from W (shift 29).
+                # W==7 (MASKED) is always broken; W==4 (SQ_SEL_0) is broken whenever UV is active
+                # (literal texture(tS, vec3(0,0,0)) legitimately has sx==4, sy==4, sw==4).
+                if sw == 7 or (sw == 4 and (sx < 4 or sy < 4)):
+                    broken_sample_c_dref_count += 1
+            elif op == 25 and ((tw2 >> 29) & 7) == 4:
+                broken_sample_c_dref_count += 1
 
     return {
         "kcache_banks": sorted(kcache_banks),
         "exp_burst_count": exp_burst_count,
         "tex_ld_count": tex_ld_count,
         "gather4_count": gather4_count,
+        "broken_sample_c_dref_count": broken_sample_c_dref_count,
     }
 
 
@@ -687,17 +834,48 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
     ps_gprs = ps_sq_res & 0xFF
     ps_stack = (ps_sq_res >> 8) & 0xFF
 
-    # Trailing dummy 0x480 for gl_FrontFacing (FRONT_FACE_ENA = 0x100)
-    if (ps_ctrl1 & 0x100) and ps_nin > 0 and ps_hdr_s + 20 + (ps_nin - 1) * 4 + 4 <= ps_hdr_e:
-        last_in = struct.unpack_from(">I", buf, ps_hdr_s + 20 + (ps_nin - 1) * 4)[0]
-        if last_in == 0x480 and patch:
-            new_nin = ps_nin - 1
-            new_ctrl0 = (ps_ctrl0 & ~0x3F) | new_nin
-            struct.pack_into(">I", buf, ps_hdr_s + 0x08, new_ctrl0)
-            struct.pack_into(">I", buf, ps_hdr_s + 0x10, new_nin)
-            struct.pack_into(">I", buf, ps_hdr_s + 20 + new_nin * 4, 0)
-            patches.append(f"strip_frontface_0x480:nin {ps_nin}->{new_nin}")
-            ps_ctrl0, ps_nin = new_ctrl0, new_nin
+    # Ensure gl_FrontFacing (FRONT_FACE_ENA = 0x100) slot is populated by SPI on real Latte R700:
+    # NUM_INTERP, num_spi_ps_input_cntl, and ps_gprs must all be > FRONT_FACE_ADDR, and
+    # SPI_PS_INPUT_CNTL[ff_addr] = 0x780 (SEMANTIC=0x80 | DEFAULT_VAL=3=(1,1,1,1) | FLAT_SHADE=1),
+    # which works identically under both R700 interpretations of FRONT_FACE_ALL_BITS=0.
+    if (ps_ctrl1 & 0x100):
+        ff_addr = (ps_ctrl1 >> 12) & 0x1F
+        need_nin = ff_addr + 1
+        in0_nin = ps_ctrl0 & 0x3F
+        if ps_hdr_s + 20 + ff_addr * 4 + 4 <= ps_hdr_e:
+            ff_cntl = struct.unpack_from(">I", buf, ps_hdr_s + 20 + ff_addr * 4)[0]
+            if patch:
+                ff_changed = False
+                if in0_nin < need_nin:
+                    ps_ctrl0 = (ps_ctrl0 & ~0x3F) | need_nin
+                    struct.pack_into(">I", buf, ps_hdr_s + 0x08, ps_ctrl0)
+                    ff_changed = True
+                if ps_nin < need_nin:
+                    ps_nin = need_nin
+                    struct.pack_into(">I", buf, ps_hdr_s + 0x10, ps_nin)
+                    ff_changed = True
+                if ps_gprs < need_nin:
+                    ps_sq_res = (ps_sq_res & ~0xFF) | need_nin
+                    struct.pack_into(">I", buf, ps_hdr_s + 0x00, ps_sq_res)
+                    ps_gprs = need_nin
+                    ff_changed = True
+                if ff_cntl == 0 or ff_cntl == 0x480:
+                    struct.pack_into(">I", buf, ps_hdr_s + 20 + ff_addr * 4, 0x780)
+                    ff_cntl = 0x780
+                    ff_changed = True
+                if ff_changed:
+                    patches.append(f"fix_frontface_interp:ff={ff_addr},nin={need_nin},cntl=0x{ff_cntl:x}")
+            else:
+                if in0_nin < need_nin:
+                    errors.append(f"FRONT_FACE_ENA=1 with NUM_INTERP={in0_nin} < {need_nin} (ff={ff_addr})")
+                if ps_nin < need_nin:
+                    errors.append(f"FRONT_FACE_ENA=1 with num_spi_ps_input_cntl={ps_nin} < {need_nin} (ff={ff_addr})")
+                if ps_gprs < need_nin:
+                    errors.append(f"FRONT_FACE_ENA=1 with ps_gprs={ps_gprs} < {need_nin} (ff={ff_addr})")
+                if ff_cntl == 0 or ff_cntl == 0x480:
+                    errors.append(f"FRONT_FACE_ENA=1 with spi_ps_input_cntl[{ff_addr}]=0x{ff_cntl:x} (expected 0x780)")
+        else:
+            errors.append(f"FRONT_FACE_ENA=1 with out-of-bounds ff_addr={ff_addr}")
 
     # num_spi_ps_input_cntl vs NUM_INTERP
     in0_nin = ps_ctrl0 & 0x3F
@@ -834,6 +1012,11 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
                 buf[vs_prg_s:vs_prg_e] = new_vs
             if ps_tex_fixes or ps_r123_fixes or bytes(ps_code) != bytes(buf[ps_prg_s:ps_prg_e]):
                 buf[ps_prg_s:ps_prg_e] = new_ps
+    else:
+        new_vs = bytes(vs_code)
+        new_ps = bytes(ps_code)
+        if vs_tex_fixes or ps_tex_fixes:
+            errors.append(f"unpatched TEX src_sel/op fixes remaining (vs={vs_tex_fixes}, ps={ps_tex_fixes})")
 
     # 4. Verify VS exports vs VS header & PS inputs
     pos_exps, param_exps = scan_vs_exports(new_vs)
@@ -872,9 +1055,15 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
                 if sem not in vs_sems:
                     warnings.append(f"PS input[{k}] semantic 0x{sem:02x} missing from VS exports {sorted(vs_sems)}")
 
-    # 5. Disassembly & Cemu Vulkan hardware safety checks
+    # 5. Disassembly & Cemu Vulkan / real Latte R700 hardware safety checks
     vs_ops = scan_r600_stage_ops(new_vs)
     ps_ops = scan_r600_stage_ops(new_ps)
+    vs_tex_hazards = scan_r600_tex_raw_hazards(new_vs)
+    ps_tex_hazards = scan_r600_tex_raw_hazards(new_ps)
+    if vs_tex_hazards or ps_tex_hazards:
+        errors.append(
+            f"same-clause CF_TEX RAW hazard remaining (vs={len(vs_tex_hazards)}, ps={len(ps_tex_hazards)})"
+        )
     _, vs_r123_rem, _ = fix_r600_r123_op3_aliasing(new_vs, vs_sq_res, patch=False)
     _, ps_r123_rem, _ = fix_r600_r123_op3_aliasing(new_ps, ps_sq_res, patch=False)
     if vs_r123_rem > 0 or ps_r123_rem > 0:
@@ -889,6 +1078,11 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
             f"VS has 0 KCache UBO banks with TEX_LD (op=3, hits={vs_ops['tex_ld_count']}) "
             f"(Cemu Vulkan 'non-opaque uniforms outside a block' trap)"
         )
+    if vs_ops["broken_sample_c_dref_count"] > 0 or ps_ops["broken_sample_c_dref_count"] > 0:
+        errors.append(
+            f"broken TEX_SAMPLE_C/LZ Dref channel (vs={vs_ops['broken_sample_c_dref_count']}, "
+            f"ps={ps_ops['broken_sample_c_dref_count']})"
+        )
 
     unsafe_vfetch = UNSAFE_VFETCH_RE.findall(disasm) if disasm else []
     if unsafe_vfetch:
@@ -897,8 +1091,16 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
     push_cnt = len(PUSH_RE.findall(disasm)) if disasm else 0
     if else_cnt > 0:
         warnings.append(f"CF ELSE count={else_cnt}")
-    if ps_gprs > 128 or vs_gprs > 128:
-        errors.append(f"GPR overflow vs={vs_gprs} ps={ps_gprs}")
+    # Audit 7d: Enforce exact Latte Tier-0 (vs<=48, ps<=200) OR Tier-1 (vs<=80, ps<=168) GPR partition limits
+    # (and architectural 128 GPR/thread stage cap, failing if vs_gprs > 80 or ps_gprs > 200).
+    fits_tier0 = (vs_gprs <= 48 and ps_gprs <= 200)
+    fits_tier1 = (vs_gprs <= 80 and ps_gprs <= 168)
+    gpr_partition_ok = (vs_gprs <= 80 and ps_gprs <= 200 and ps_gprs <= 128 and (fits_tier0 or fits_tier1))
+    if not gpr_partition_ok:
+        errors.append(
+            f"GPR partition violation vs={vs_gprs} ps={ps_gprs} "
+            f"(requires Tier-0 vs<=48&ps<=200 or Tier-1 vs<=80&ps<=168, ps<=128)"
+        )
 
     report = {
         "ok": len(errors) == 0,
@@ -911,6 +1113,7 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
         "vs_stack": vs_stack,
         "ps_gprs": ps_gprs,
         "ps_stack": ps_stack,
+        "gpr_partition_ok": gpr_partition_ok,
         "num_spi_vs_out_id": vs_nout,
         "num_spi_ps_input_cntl": ps_nin,
         "cb_shader_mask": cb_mask,
@@ -928,10 +1131,14 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
         "ps_exp_burst_count": ps_ops["exp_burst_count"],
         "vs_gather4_count": vs_ops["gather4_count"],
         "ps_gather4_count": ps_ops["gather4_count"],
+        "vs_tex_raw_hazards": len(vs_tex_hazards),
+        "ps_tex_raw_hazards": len(ps_tex_hazards),
         "vs_r123_collisions": vs_r123_rem,
         "ps_r123_collisions": ps_r123_rem,
         "vs_push_before_alu_splits": vs_pb_rem,
         "ps_push_before_alu_splits": ps_pb_rem,
+        "vs_broken_sample_c_dref": vs_ops["broken_sample_c_dref_count"],
+        "ps_broken_sample_c_dref": ps_ops["broken_sample_c_dref_count"],
     }
     return bytes(buf), report
 
@@ -953,6 +1160,9 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
     zero_ubo_tex_ld_vs = 0
     r123_collisions = 0
     push_before_alu_splits = 0
+    tex_raw_hazards = 0
+    broken_sample_c_dref = 0
+    gpr_partition_violations = 0
     patched_pairs = 0
     size_changed = False
     patched_blobs: list[bytes] = []
@@ -982,9 +1192,12 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
         vs_tex_count, fs_tex_count, vs_gmem_bind, fs_rscale_bind, ent_vs_gprs, ent_vs_stack, ent_ps_gprs, ent_ps_stack = (
             struct.unpack_from(">BBBBBBBB", data, off + 44)
         )
+        vs_cbuf_map = data[off + 56 : off + 74]
         fs_cbuf_map = data[off + 74 : off + 92]
         vs_tex_map = data[off + 92 : off + 108]
         fs_tex_map = data[off + 108 : off + 124]
+        vs_rscale_bind_plus1 = data[off + 124]
+        vs_tex_slot_plus1 = data[off + 125 : off + 128]
         meta_errs = []
         if vs_tex_count > 16:
             meta_errs.append(f"vs_tex_count={vs_tex_count} > 16")
@@ -998,6 +1211,16 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
             meta_errs.append(f"vs_gmem_bind=0x{vs_gmem_bind:02x} out of range")
         elif bool(flags & (1 << 4)) != (vs_gmem_bind != 0xFF):
             meta_errs.append(f"vs_gmem_bind=0x{vs_gmem_bind:02x} mismatches FLAG_HAS_GMEM (flags=0x{flags:x})")
+        if vs_rscale_bind_plus1 > 0:
+            vs_rs = vs_rscale_bind_plus1 - 1
+            used_vs_ubos = {x for x in vs_cbuf_map if x != 0xFF and not (x & 0x80)}
+            if vs_rs >= 14:
+                meta_errs.append(f"vs_rscale_bind={vs_rs} out of range (>=14)")
+            elif vs_rs in used_vs_ubos:
+                meta_errs.append(f"vs_rscale_bind={vs_rs} collides with vs_cbuf_map {sorted(used_vs_ubos)}")
+        for ti, sl_p1 in enumerate(vs_tex_slot_plus1):
+            if sl_p1 > 32:
+                meta_errs.append(f"vs_tex_slot_plus1[{ti}]={sl_p1} out of range (>32)")
         if fs_rscale_bind != 0xFF and fs_rscale_bind >= 16:
             meta_errs.append(f"fs_rscale_bind={fs_rscale_bind} out of range")
         else:
@@ -1042,6 +1265,12 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
             r123_collisions += 1
         if rep.get("vs_push_before_alu_splits", 0) > 0 or rep.get("ps_push_before_alu_splits", 0) > 0:
             push_before_alu_splits += 1
+        if rep.get("vs_tex_raw_hazards", 0) > 0 or rep.get("ps_tex_raw_hazards", 0) > 0:
+            tex_raw_hazards += 1
+        if rep.get("vs_broken_sample_c_dref", 0) > 0 or rep.get("ps_broken_sample_c_dref", 0) > 0:
+            broken_sample_c_dref += 1
+        if not rep.get("gpr_partition_ok", True):
+            gpr_partition_violations += 1
 
     if patch_inplace and patched_pairs > 0:
         if size_changed:
@@ -1076,6 +1305,9 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
         and zero_ubo_tex_ld_vs == 0
         and r123_collisions == 0
         and push_before_alu_splits == 0
+        and tex_raw_hazards == 0
+        and broken_sample_c_dref == 0
+        and gpr_partition_violations == 0
     )
     return {
         "ok": ok,
@@ -1090,6 +1322,9 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
         "zero_ubo_tex_ld_vs": zero_ubo_tex_ld_vs,
         "r123_collisions": r123_collisions,
         "push_before_alu_splits": push_before_alu_splits,
+        "tex_raw_hazards": tex_raw_hazards,
+        "broken_sample_c_dref": broken_sample_c_dref,
+        "gpr_partition_violations": gpr_partition_violations,
         "zero_ubo_tex_ld_vs_unique": sorted(zero_ubo_vs_hashes),
         "error_samples": error_samples,
     }

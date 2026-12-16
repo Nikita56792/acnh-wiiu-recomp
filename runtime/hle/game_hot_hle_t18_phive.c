@@ -173,29 +173,34 @@ ACNH_ALWAYS_INLINE float arm_fsqrt_f32(Cpu *c, float x) {
 // Inlined Phive Skeleton Transform & Math Helpers (0-ULP bit-exact)
 // ============================================================================
 
-typedef struct PhiveXf {
-    float qx, qy, qz, qw;
-    float tx, ty, tz;
+typedef struct __attribute__((aligned(16))) PhiveXf {
+    union {
+        struct { float qx, qy, qz, qw; };
+        float q[4];
+    };
+    union {
+        struct { float tx, ty, tz, _pad; };
+        float t[4];
+    };
 } PhiveXf;
 
+typedef uint32_t __attribute__((may_alias)) t18_u32a;
+
 ACNH_ALWAYS_INLINE void xf_load(const uint8_t *m, uint32_t va, PhiveXf *out) {
-    out->qx = m_ldf32(m, va + 0x00u);
-    out->qy = m_ldf32(m, va + 0x04u);
-    out->qz = m_ldf32(m, va + 0x08u);
-    out->qw = m_ldf32(m, va + 0x0cu);
-    out->tx = m_ldf32(m, va + 0x10u);
-    out->ty = m_ldf32(m, va + 0x14u);
-    out->tz = m_ldf32(m, va + 0x18u);
+    const uint8_t *s = m + va;
+    t18_u32a *du = (t18_u32a *)out;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        du[i] = le_ld32(s + (i << 2));
+    }
+    du[7] = 0u;
 }
 
 ACNH_ALWAYS_INLINE void xf_store(uint8_t *m, uint32_t va, const PhiveXf *in) {
-    m_stf32(m, va + 0x00u, in->qx);
-    m_stf32(m, va + 0x04u, in->qy);
-    m_stf32(m, va + 0x08u, in->qz);
-    m_stf32(m, va + 0x0cu, in->qw);
-    m_stf32(m, va + 0x10u, in->tx);
-    m_stf32(m, va + 0x14u, in->ty);
-    m_stf32(m, va + 0x18u, in->tz);
+    uint8_t *d = m + va;
+    const t18_u32a *su = (const t18_u32a *)in;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        le_st32(d + (i << 2), su[i]);
+    }
 }
 
 // Inlined 0x02f46990: PhiveXf identity init from GOT [0x04326b10] & [0x042d06b0].
@@ -209,10 +214,127 @@ ACNH_ALWAYS_INLINE void xf_identity(const uint8_t *m, PhiveXf *out) {
     out->tx = m_ldf32(m, vptr + 0x00u);
     out->ty = m_ldf32(m, vptr + 0x04u);
     out->tz = m_ldf32(m, vptr + 0x08u);
+    out->_pad = 0.0f;
 }
 
-// Inlined 0x02f46b30: Quaternion multiply out = a * b (exact ARM64 op order).
+#ifdef __WIIU__
+// Shared strictly unfused 0-ULP Paired-Singles helper: out_t[0..2] = xf->t + rotate(xf->q, v[0..2])
+// (<= 10 FPRs, GQR0 = 0, ZERO ps_madd*, aligned(16) native-BE buffers)
+static inline void t18_ps_xf_rot_add(float out_t[4], const PhiveXf *xf, const float v[4]) {
+    double q01, q23, v01, v23, u01, u23, t0, t1, t2, t3;
+    __asm__ volatile(
+        "psq_l      %[q01],  0(%[xf]), 0, 0\n\t"
+        "psq_l      %[q23],  8(%[xf]), 0, 0\n\t"
+        "psq_l      %[v01],  0(%[v]),  0, 0\n\t"
+        "psq_l      %[v23],  8(%[v]),  0, 0\n\t"
+        // u01 = (s16, s17)
+        "ps_merge10 %[t0],  %[q01], %[q23]\n\t"
+        "ps_merge00 %[t1],  %[v23], %[v01]\n\t"
+        "ps_mul     %[t0],  %[t0],  %[t1]\n\t"
+        "ps_merge00 %[t2],  %[q23], %[q01]\n\t"
+        "ps_merge10 %[t3],  %[v01], %[v23]\n\t"
+        "ps_mul     %[t2],  %[t2],  %[t3]\n\t"
+        "ps_sub     %[u01], %[t0],  %[t2]\n\t"
+        "ps_muls1   %[t3],  %[v01], %[q23]\n\t"
+        "ps_add     %[u01], %[u01], %[t3]\n\t"
+        // u23 = (t4, t2)
+        "ps_merge10 %[t0],  %[v01], %[v01]\n\t"
+        "ps_muls0   %[t0],  %[t0],  %[q01]\n\t"
+        "ps_neg     %[t1],  %[t0]\n\t"
+        "ps_merge01 %[t0],  %[t0],  %[t1]\n\t"
+        "ps_muls1   %[t2],  %[v01], %[q01]\n\t"
+        "ps_sub     %[u23], %[t0],  %[t2]\n\t"
+        "ps_neg     %[t1],  %[q23]\n\t"
+        "ps_merge10 %[t3],  %[q23], %[t1]\n\t"
+        "ps_muls0   %[t3],  %[t3],  %[v23]\n\t"
+        "ps_add     %[u23], %[u23], %[t3]\n\t"
+        // Load xf->t into v01, v23
+        "psq_l      %[v01], 16(%[xf]), 0, 0\n\t"
+        "psq_l      %[v23], 24(%[xf]), 0, 0\n\t"
+        // out_t[0..1]
+        "ps_merge10 %[t0],  %[q23], %[q23]\n\t"
+        "ps_muls0   %[t0],  %[t0],  %[u01]\n\t"
+        "ps_neg     %[t1],  %[q23]\n\t"
+        "ps_merge01 %[t1],  %[t1],  %[q23]\n\t"
+        "ps_muls1   %[t1],  %[t1],  %[u01]\n\t"
+        "ps_add     %[t0],  %[t0],  %[t1]\n\t"
+        "ps_neg     %[t2],  %[q01]\n\t"
+        "ps_merge10 %[t2],  %[q01], %[t2]\n\t"
+        "ps_muls0   %[t2],  %[t2],  %[u23]\n\t"
+        "ps_add     %[t0],  %[t0],  %[t2]\n\t"
+        "ps_muls1   %[t3],  %[q01], %[u23]\n\t"
+        "ps_sub     %[t0],  %[t0],  %[t3]\n\t"
+        "ps_add     %[t0],  %[v01], %[t0]\n\t"
+        "psq_st     %[t0],   0(%[o]),  0, 0\n\t"
+        // out_t[2]
+        "ps_muls1   %[t0],  %[q01], %[u01]\n\t"
+        "ps_merge10 %[t1],  %[q01], %[q01]\n\t"
+        "ps_muls0   %[t1],  %[t1],  %[u01]\n\t"
+        "ps_sub     %[t0],  %[t0],  %[t1]\n\t"
+        "ps_muls0   %[t2],  %[q23], %[u23]\n\t"
+        "ps_merge11 %[t2],  %[t2],  %[t2]\n\t"
+        "ps_add     %[t0],  %[t2],  %[t0]\n\t"
+        "ps_muls1   %[t3],  %[q23], %[u23]\n\t"
+        "ps_sub     %[t0],  %[t0],  %[t3]\n\t"
+        "ps_add     %[t0],  %[v23], %[t0]\n\t"
+        "psq_st     %[t0],   8(%[o]),  0, 0"
+        : [q01] "=&f"(q01), [q23] "=&f"(q23), [v01] "=&f"(v01), [v23] "=&f"(v23),
+          [u01] "=&f"(u01), [u23] "=&f"(u23),
+          [t0] "=&f"(t0), [t1] "=&f"(t1), [t2] "=&f"(t2), [t3] "=&f"(t3),
+          "=m"(*(float (*)[4])out_t)
+        : [xf] "b"(xf), [v] "b"(v), [o] "b"(out_t),
+          "m"(*xf), "m"(*(const float (*)[4])v));
+}
+#endif
+
+// Inlined 0x02f46b30: Quaternion multiply out = a * b (exact ARM64 op order;
+// strictly unfused Paired-Singles on Wii U for 0-ULP bit-exact parity, <= 10 FPRs, aliasing safe).
 static __attribute__((noinline)) void t18_quat_mul(float out[4], const float a[4], const float b[4]) {
+#ifdef __WIIU__
+    double a01, a23, b01, b23, na01, nb01, t0, t1, t2, oxw;
+    __asm__ volatile(
+        "psq_l      %[a01],  0(%[a]), 0, 0\n\t"
+        "psq_l      %[a23],  8(%[a]), 0, 0\n\t"
+        "psq_l      %[b01],  0(%[b]), 0, 0\n\t"
+        "psq_l      %[b23],  8(%[b]), 0, 0\n\t"
+        "ps_neg     %[na01], %[a01]\n\t"
+        "ps_neg     %[nb01], %[b01]\n\t"
+        // Pair 1: oxw = (ox, ow)
+        "ps_merge01 %[t0],   %[a01],  %[a23]\n\t"
+        "ps_muls1   %[oxw],  %[t0],   %[b23]\n\t"
+        "ps_merge10 %[t1],   %[a23],  %[na01]\n\t"
+        "ps_muls0   %[t1],   %[t1],   %[b01]\n\t"
+        "ps_add     %[oxw],  %[oxw],  %[t1]\n\t"
+        "ps_merge01 %[t2],   %[b23],  %[nb01]\n\t"
+        "ps_muls1   %[t2],   %[t2],   %[a01]\n\t"
+        "ps_add     %[oxw],  %[oxw],  %[t2]\n\t"
+        "ps_merge10 %[t1],   %[b01],  %[b23]\n\t"
+        "ps_muls0   %[t1],   %[t1],   %[a23]\n\t"
+        "ps_sub     %[oxw],  %[oxw],  %[t1]\n\t"
+        // Pair 2: t0 = (oy, oz)
+        "ps_merge10 %[t0],   %[a23],  %[a01]\n\t"
+        "ps_muls1   %[t0],   %[t0],   %[b01]\n\t"
+        "ps_merge01 %[t1],   %[na01], %[a23]\n\t"
+        "ps_muls0   %[t1],   %[t1],   %[b23]\n\t"
+        "ps_add     %[t0],   %[t0],   %[t1]\n\t"
+        "ps_merge10 %[t2],   %[b23],  %[nb01]\n\t"
+        "ps_muls1   %[t2],   %[t2],   %[a01]\n\t"
+        "ps_add     %[t0],   %[t2],   %[t0]\n\t"
+        "ps_merge01 %[t1],   %[b01],  %[b23]\n\t"
+        "ps_muls0   %[t1],   %[t1],   %[a23]\n\t"
+        "ps_add     %[t0],   %[t1],   %[t0]\n\t"
+        // Pack (ox, oy) and (oz, ow)
+        "ps_merge00 %[t1],   %[oxw],  %[t0]\n\t"
+        "ps_merge11 %[t2],   %[t0],   %[oxw]\n\t"
+        "psq_st     %[t1],   0(%[o]), 0, 0\n\t"
+        "psq_st     %[t2],   8(%[o]), 0, 0"
+        : [a01] "=&f"(a01), [a23] "=&f"(a23), [b01] "=&f"(b01), [b23] "=&f"(b23),
+          [na01] "=&f"(na01), [nb01] "=&f"(nb01),
+          [t0] "=&f"(t0), [t1] "=&f"(t1), [t2] "=&f"(t2), [oxw] "=&f"(oxw),
+          "=m"(*(float (*)[4])out)
+        : [a] "b"(a), [b] "b"(b), [o] "b"(out),
+          "m"(*(const float (*)[4])a), "m"(*(const float (*)[4])b));
+#else
     float s6  = a[0], s7 = a[1], s0 = a[2], s1 = a[3];
     float s4  = b[0], s5 = b[1], s2 = b[2], s3 = b[3];
     float s16 = s1 * s3;
@@ -241,10 +363,19 @@ static __attribute__((noinline)) void t18_quat_mul(float out[4], const float a[4
     out[1] = ty;
     out[2] = oz;
     out[3] = ow;
+#endif
 }
 
-// Inlined 0x02f46ec0: Transform * Vec3 (exact ARM64 op order).
+// Inlined 0x02f46ec0: Transform * Vec3 (exact ARM64 op order; strictly unfused PS on Wii U).
 static __attribute__((noinline)) void t18_xf_vec3(float out[3], const PhiveXf *xf, float vx, float vy, float vz) {
+#ifdef __WIIU__
+    float __attribute__((aligned(16))) vbuf[4] = { vx, vy, vz, 0.0f };
+    float __attribute__((aligned(16))) obuf[4];
+    t18_ps_xf_rot_add(obuf, xf, vbuf);
+    out[0] = obuf[0];
+    out[1] = obuf[1];
+    out[2] = obuf[2];
+#else
     float s0 = xf->qx, s1 = xf->qy, s6 = xf->qz, s7 = xf->qw;
     float s4 = vx, s5 = vy, s2 = vz;
 
@@ -262,13 +393,19 @@ static __attribute__((noinline)) void t18_xf_vec3(float out[3], const PhiveXf *x
     out[0] = xf->tx + rx;
     out[1] = xf->ty + ry;
     out[2] = xf->tz + rz;
+#endif
 }
 
-// Inlined 0x02f469c0: Compose transform out = p * c (supports aliasing out == p or out == c).
+// Inlined 0x02f469c0: Compose transform out = p * c (supports aliasing out == p or out == c;
+// strictly unfused Paired-Singles on Wii U for 0-ULP parity).
 static void t18_xf_compose(PhiveXf *out, const PhiveXf *p, const PhiveXf *c) {
     PhiveXf pa = *p;
     PhiveXf cb = *c;
-
+#ifdef __WIIU__
+    t18_ps_xf_rot_add(out->t, &pa, cb.t);
+    out->_pad = 0.0f;
+    t18_quat_mul(out->q, pa.q, cb.q);
+#else
     // Translation: out.pos = p.pos + rotate(p.q, c.pos)
     float s0  = pa.qx, s1 = pa.qy, s5 = pa.qz, s6 = pa.qw;
     float s3  = cb.tx, s4 = cb.ty, s2 = cb.tz;
@@ -297,6 +434,7 @@ static void t18_xf_compose(PhiveXf *out, const PhiveXf *p, const PhiveXf *c) {
     out->tx = pa.tx + rx;
     out->ty = pa.ty + ry;
     out->tz = pa.tz + rz;
+    out->_pad = 0.0f;
 
     // Quaternion: out.q = p.q * c.q
     float qa[4] = { pa.qx, pa.qy, pa.qz, pa.qw };
@@ -307,13 +445,129 @@ static void t18_xf_compose(PhiveXf *out, const PhiveXf *p, const PhiveXf *c) {
     out->qy = qo[1];
     out->qz = qo[2];
     out->qw = qo[3];
+#endif
 }
 
-// Inlined 0x02f46d20: Relative transform out = inv(p) * c.
+// Inlined 0x02f46d20: Relative transform out = inv(p) * c (strictly unfused PS on Wii U, <= 10 FPRs/block).
 static void t18_xf_inv_compose(const uint8_t *m, PhiveXf *out, const PhiveXf *p, const PhiveXf *c) {
     PhiveXf pa = *p;
     PhiveXf cb = *c;
-
+#ifdef __WIIU__
+    float s4  = (((pa.qw * pa.qw) + (pa.qx * pa.qx)) + (pa.qy * pa.qy)) + (pa.qz * pa.qz);
+    float eps = m_ldf32(m, 0x039d6484u);
+    if (s4 > eps) {
+        float inv = 1.0f / s4;
+        double q01, q23;
+        __asm__ volatile(
+            "psq_l    %[q01], 0(%[pa]), 0, 0\n\t"
+            "psq_l    %[q23], 8(%[pa]), 0, 0\n\t"
+            "ps_muls0 %[q01], %[q01], %[inv]\n\t"
+            "ps_muls0 %[q23], %[q23], %[inv]\n\t"
+            "psq_st   %[q01], 0(%[pa]), 0, 0\n\t"
+            "psq_st   %[q23], 8(%[pa]), 0, 0"
+            : [q01] "=&f"(q01), [q23] "=&f"(q23), "+m"(pa)
+            : [pa] "b"(&pa), [inv] "f"(inv));
+    }
+    // Block 1: out.q = conj(pa.q) * cb.q (10 FPRs, strictly unfused)
+    {
+        double p01, p23, c01, c23, nc01, nc23, o01, o23, t0, t1;
+        __asm__ volatile(
+            "psq_l      %[p01],  0(%[pa]), 0, 0\n\t"
+            "psq_l      %[p23],  8(%[pa]), 0, 0\n\t"
+            "psq_l      %[c01],  0(%[cb]), 0, 0\n\t"
+            "psq_l      %[c23],  8(%[cb]), 0, 0\n\t"
+            "ps_neg     %[nc01], %[c01]\n\t"
+            "ps_neg     %[nc23], %[c23]\n\t"
+            "ps_muls1   %[o01],  %[c01],  %[p23]\n\t"
+            "ps_muls1   %[o23],  %[c23],  %[p23]\n\t"
+            "ps_merge10 %[t0],   %[nc23], %[c23]\n\t"
+            "ps_muls0   %[t1],   %[t0],   %[p01]\n\t"
+            "ps_add     %[o01],  %[o01],  %[t1]\n\t"
+            "ps_merge10 %[t1],   %[nc01], %[c01]\n\t"
+            "ps_muls0   %[t1],   %[t1],   %[p01]\n\t"
+            "ps_add     %[o23],  %[o23],  %[t1]\n\t"
+            "ps_muls1   %[t1],   %[c23],  %[p01]\n\t"
+            "ps_sub     %[o01],  %[o01],  %[t1]\n\t"
+            "ps_muls1   %[t1],   %[c01],  %[p01]\n\t"
+            "ps_add     %[o23],  %[o23],  %[t1]\n\t"
+            "ps_merge10 %[t1],   %[c01],  %[nc01]\n\t"
+            "ps_muls0   %[t1],   %[t1],   %[p23]\n\t"
+            "ps_add     %[o01],  %[o01],  %[t1]\n\t"
+            "ps_muls0   %[t1],   %[t0],   %[p23]\n\t"
+            "ps_add     %[o23],  %[o23],  %[t1]\n\t"
+            "psq_st     %[o01],  0(%[o]), 0, 0\n\t"
+            "psq_st     %[o23],  8(%[o]), 0, 0"
+            : [p01] "=&f"(p01), [p23] "=&f"(p23), [c01] "=&f"(c01), [c23] "=&f"(c23),
+              [nc01] "=&f"(nc01), [nc23] "=&f"(nc23),
+              [o01] "=&f"(o01), [o23] "=&f"(o23), [t0] "=&f"(t0), [t1] "=&f"(t1),
+              "=m"(*out)
+            : [pa] "b"(&pa), [cb] "b"(&cb), [o] "b"(out),
+              "m"(pa), "m"(cb));
+    }
+    // Block 2: out.t = rotate(conj(pa.q), cb.t - pa.t) (10 FPRs, strictly unfused)
+    {
+        double p01, p23, d01, d23, u01, u23, w0, w1, w2, w3;
+        __asm__ volatile(
+            "psq_l      %[p01],   0(%[pa]), 0, 0\n\t"
+            "psq_l      %[p23],   8(%[pa]), 0, 0\n\t"
+            "psq_l      %[w0],   16(%[cb]), 0, 0\n\t"
+            "psq_l      %[w1],   16(%[pa]), 0, 0\n\t"
+            "ps_sub     %[d01],  %[w0],  %[w1]\n\t"
+            "psq_l      %[w2],   24(%[cb]), 0, 0\n\t"
+            "psq_l      %[w3],   24(%[pa]), 0, 0\n\t"
+            "ps_sub     %[d23],  %[w2],  %[w3]\n\t"
+            // u01 = (t7, t16)
+            "ps_merge10 %[w0],   %[d01], %[d23]\n\t"
+            "ps_merge00 %[w1],   %[p23], %[p01]\n\t"
+            "ps_mul     %[w0],   %[w0],  %[w1]\n\t"
+            "ps_merge00 %[w2],   %[d23], %[d01]\n\t"
+            "ps_merge10 %[w3],   %[p01], %[p23]\n\t"
+            "ps_mul     %[w2],   %[w2],  %[w3]\n\t"
+            "ps_sub     %[u01],  %[w0],  %[w2]\n\t"
+            "ps_muls1   %[w3],   %[d01], %[p23]\n\t"
+            "ps_add     %[u01],  %[w3],  %[u01]\n\t"
+            // u23 = (t5, t4)
+            "ps_muls1   %[w0],   %[d01], %[p01]\n\t"
+            "ps_neg     %[w1],   %[d01]\n\t"
+            "ps_merge10 %[w1],   %[w1],  %[d01]\n\t"
+            "ps_muls0   %[w1],   %[w1],  %[p01]\n\t"
+            "ps_add     %[u23],  %[w0],  %[w1]\n\t"
+            "ps_merge10 %[w2],   %[p23], %[p23]\n\t"
+            "ps_muls0   %[w2],   %[w2],  %[d23]\n\t"
+            "ps_add     %[u23],  %[u23], %[w2]\n\t"
+            // out.tx, out.ty
+            "ps_muls1   %[w0],   %[u01], %[p23]\n\t"
+            "ps_neg     %[w1],   %[u01]\n\t"
+            "ps_merge10 %[w1],   %[u01], %[w1]\n\t"
+            "ps_muls0   %[w1],   %[w1],  %[p23]\n\t"
+            "ps_add     %[w0],   %[w0],  %[w1]\n\t"
+            "ps_neg     %[w2],   %[p01]\n\t"
+            "ps_merge10 %[w2],   %[w2],  %[p01]\n\t"
+            "ps_muls0   %[w2],   %[w2],  %[u23]\n\t"
+            "ps_add     %[w0],   %[w0],  %[w2]\n\t"
+            "ps_muls1   %[w3],   %[p01], %[u23]\n\t"
+            "ps_add     %[w0],   %[w0],  %[w3]\n\t"
+            "psq_st     %[w0],   16(%[o]), 0, 0\n\t"
+            // out.tz
+            "ps_muls1   %[w0],   %[u01], %[p01]\n\t"
+            "ps_merge10 %[w1],   %[u01], %[u01]\n\t"
+            "ps_muls0   %[w1],   %[w1],  %[p01]\n\t"
+            "ps_sub     %[w0],   %[w0],  %[w1]\n\t"
+            "ps_muls0   %[w2],   %[p23], %[u23]\n\t"
+            "ps_merge11 %[w2],   %[w2],  %[w2]\n\t"
+            "ps_add     %[w0],   %[w2],  %[w0]\n\t"
+            "ps_muls1   %[w3],   %[p23], %[u23]\n\t"
+            "ps_add     %[w0],   %[w0],  %[w3]\n\t"
+            "psq_st     %[w0],   24(%[o]), 0, 0"
+            : [p01] "=&f"(p01), [p23] "=&f"(p23), [d01] "=&f"(d01), [d23] "=&f"(d23),
+              [u01] "=&f"(u01), [u23] "=&f"(u23),
+              [w0] "=&f"(w0), [w1] "=&f"(w1), [w2] "=&f"(w2), [w3] "=&f"(w3),
+              "+m"(*out)
+            : [pa] "b"(&pa), [cb] "b"(&cb), [o] "b"(out),
+              "m"(pa), "m"(cb));
+    }
+    out->_pad = 0.0f;
+#else
     float s2 = pa.qx, s1 = pa.qy, s0 = pa.qz, s3 = pa.qw;
     float s4 = (((s3 * s3) + (s2 * s2)) + (s1 * s1)) + (s0 * s0);
     float eps = m_ldf32(m, 0x039d6484u);
@@ -354,6 +608,8 @@ static void t18_xf_inv_compose(const uint8_t *m, PhiveXf *out, const PhiveXf *p,
     out->tx = (((s3 * t7) + (t16 * s0)) - (t5 * s1)) + (t4 * s2);
     out->ty = (((s3 * t16) - (t7 * s0)) + (t5 * s2)) + (t4 * s1);
     out->tz = ((s3 * t5) + ((t7 * s1) - (t16 * s2))) + (t4 * s0);
+    out->_pad = 0.0f;
+#endif
 }
 
 // Inlined 0x02a3bbb0 (sead::Quatf::makeFromMatrix): 3x4 row-major -> (qx, qy, qz, qw).
@@ -1073,7 +1329,7 @@ ACNH_HOT void hle_game_02f449b0(Cpu *c) {
             }
 
             // 0x02f455dc..0x02f45814: local delta rotation q_delta = q_wb * (dq * (inv(q_wb) * idq))
-            float q_delta[4];
+            float __attribute__((aligned(16))) q_delta[4];
             {
                 // q_wb = world_xf.q * xf68.q (s1=x, s2=y, s3=z, s0=w)
                 float wx = world_xf.qx, wy = world_xf.qy, wz = world_xf.qz, ww = world_xf.qw;
@@ -1133,8 +1389,8 @@ ACNH_HOT void hle_game_02f449b0(Cpu *c) {
             PhiveXf  xf38;
             xf_load(m, lp, &xf38);
             {
-                float qin[4] = { xf38.qx, xf38.qy, xf38.qz, xf38.qw };
-                float qout[4];
+                float __attribute__((aligned(16))) qin[4] = { xf38.qx, xf38.qy, xf38.qz, xf38.qw };
+                float __attribute__((aligned(16))) qout[4];
                 t18_quat_mul(qout, q_delta, qin);
                 xf38.qx = qout[0];
                 xf38.qy = qout[1];
@@ -1390,7 +1646,7 @@ ACNH_HOT void hle_game_02f449b0(Cpu *c) {
 
             // 0x02f460fc..0x02f46204: shortest-arc dq from bone_axis (bax,bay,baz) to (vx,vy,vz)
             float dp1 = (((bay * vy) + (bax * vx)) + (baz * vz)) + 1.0f;
-            float dq[4];
+            float __attribute__((aligned(16))) dq[4];
             if (dp1 > eps_188) {
                 float cz = (bax * vy) - (bay * vx);
                 float cy = (baz * vx) - (bax * vz);
@@ -1425,8 +1681,8 @@ ACNH_HOT void hle_game_02f449b0(Cpu *c) {
                 xf_load(m, node + 0x88u, &xf_loc);
             }
             {
-                float nq[4] = { nqx, nqy, nqz, nqw };
-                float qo[4];
+                float __attribute__((aligned(16))) nq[4] = { nqx, nqy, nqz, nqw };
+                float __attribute__((aligned(16))) qo[4];
                 t18_quat_mul(qo, nq, dq);
                 xf_loc.qx = qo[0];
                 xf_loc.qy = qo[1];
@@ -1640,6 +1896,17 @@ static inline float t18_eval_hermite_02f4bed0(const uint8_t *m, uint32_t res, in
     return res_val;
 }
 
+#ifndef GAME_HOT_HLE_STANDALONE
+// Weak fallback overridden by strong hle_game_02f49e80 in game_hot_hle_t20_cloth2.c
+__attribute__((weak)) void hle_game_02f49e80(Cpu *c) {
+    t18_call(c, 0x02f49e80ull, 0x02f49cbcull);
+}
+// Weak fallback overridden by strong hle_game_02f4a1a0 in game_hot_hle_t38_phive_as.c
+__attribute__((weak)) void hle_game_02f4a1a0(Cpu *c) {
+    t18_call(c, 0x02f4a1a0ull, 0x02f49d9cull);
+}
+#endif
+
 // Inlined 0x02f49c30 (148 insns): evaluate bone-driver curve value (with cache bit check).
 static float t18_eval_driver_02f49c30(Cpu *c, uint32_t self, int32_t curve_idx) {
     const uint8_t *m   = c->mem;
@@ -1659,18 +1926,36 @@ static float t18_eval_driver_02f49c30(Cpu *c, uint32_t self, int32_t curve_idx) 
     uint32_t fva  = (fcap > (uint32_t)drv_idx) ? (fptr + (uint32_t)drv_idx) : fptr;
     uint8_t  fb   = m_ld8(m, fva);
 
+    static const uint64_t k_lr_lut[6] = {
+        0x02f49cbcull, 0x02f49d08ull, 0x02f49d50ull,
+        0x02f49d9cull, 0x02f49de8ull, 0x02f49e34ull
+    };
     if (ch_type <= 2u) {
         if ((fb & 1u) == 0u) {
             c->x[0] = (uint64_t)self;
             c->x[1] = (uint64_t)(uint32_t)drv_idx;
-            t18_call(c, 0x02f49e80ull, 0x02f49cbcu);
+#ifndef GAME_HOT_HLE_STANDALONE
+            (void)k_lr_lut;
+            hle_game_02f49e80(c);
+#else
+            t18_call(c, 0x02f49e80ull, k_lr_lut[ch_type]);
+#endif
             res = m_ldp32(m, self + 0x10u);
         }
     } else {
         if ((fb & 2u) == 0u) {
             c->x[0] = (uint64_t)self;
             c->x[1] = (uint64_t)(uint32_t)drv_idx;
-            t18_call(c, 0x02f4a1a0ull, 0x02f49d9cu);
+#ifndef GAME_HOT_HLE_STANDALONE
+            {
+                uint64_t saved_lr = c->x[30];
+                c->x[30] = k_lr_lut[ch_type];
+                hle_game_02f4a1a0(c);
+                c->x[30] = saved_lr;
+            }
+#else
+            t18_call(c, 0x02f4a1a0ull, k_lr_lut[ch_type]);
+#endif
             res = m_ldp32(m, self + 0x10u);
         }
     }
@@ -1683,6 +1968,12 @@ static float t18_eval_driver_02f49c30(Cpu *c, uint32_t self, int32_t curve_idx) 
                         : cptr;
     float val = m_ldf32(m, cva + (uint32_t)k_off_lut[ch_type]);
     return t18_eval_hermite_02f4bed0(m, res, curve_idx, val);
+}
+
+// Exported 0x02f49c30 (148 insns): evaluate bone-driver curve value (0-ULP bit-exact).
+ACNH_HOT void hle_game_02f49c30(Cpu *c) {
+    float r = t18_eval_driver_02f49c30(c, (uint32_t)c->x[0], (int32_t)(uint32_t)c->x[1]);
+    v_set_u32_zero_hi(c, 0u, f32_to_u32(r));
 }
 
 // Helper for the repeated 2-driver sum + clamp channel pattern in 0x02f49150 (×6 channels).
@@ -1801,7 +2092,7 @@ static int32_t t18_aim_quat_02f59530(Cpu *c, float q_out[4], const float ang[3],
         q_out[0] = 0.0f;
         q_out[1] = 0.0f;
         q_out[2] = 0.0f;
-        q_out[3] = 0.0f;
+        q_out[3] = 1.0f;
         return 0;
     }
 
@@ -2192,6 +2483,7 @@ ACNH_HOT void hle_game_01c8e620(Cpu *c) {
 const GameHotHleEntry g_game_hot_hle_t18_phive_table[] = {
     { 0x02f449b0u, hle_game_02f449b0, "game_02f449b0_phive_chain_spring_solver" },
     { 0x02f49150u, hle_game_02f49150, "game_02f49150_phive_bone_constraint_2" },
+    { 0x02f49c30u, hle_game_02f49c30, "game_02f49c30_phive_eval_driver_curve" },
     { 0x01c8e620u, hle_game_01c8e620, "game_01c8e620_actor_sight_sensor" },
 };
 

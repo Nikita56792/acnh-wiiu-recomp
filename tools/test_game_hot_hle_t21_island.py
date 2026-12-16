@@ -21,6 +21,7 @@ Unicorn executes the REAL unstubbed ARM64 machine code from ACNH v1.0.0 `main` N
 (including every inlined callee!). Asserts 0 RAM diffs, 0 ULP float diffs, exact
 callee-saved register preservation, and exact external call logs.
 """
+import os
 import ctypes
 import math
 import random
@@ -49,10 +50,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000

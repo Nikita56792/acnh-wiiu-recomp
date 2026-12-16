@@ -13,6 +13,7 @@
     10. 0x0102e470: grp Actor movement/velocity/heading step (62 insns, 0.30% self)
     11. 0x017d8270: grp Player/NPC ground-aligned attach matrix solver (260 insns, 0.34% self)
 """
+import os
 import ctypes
 import ctypes.util
 import math
@@ -42,10 +43,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000

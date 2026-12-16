@@ -1,60 +1,88 @@
 # Native macOS ARM64 (Apple Silicon) headless boot runner build for acnh-wiiu
 # Produces:
-#   - build/acnh_host   (Links all 11 recompiled ACNH v1.0.0 parts + portable Wii U runtime + null NVN backend)
+#   - build/obj_host/libacnh_gen_host.a  (Static archive of all recompiled ACNH v1.0.0 gen_turbo objects)
+#   - build/acnh_host                    (Links portable runtime + null NVN backend + libacnh_gen_host.a)
 #
 # Usage:
-#   make -f Makefile.host -j 14
+#   make -f Makefile.host -j$(sysctl -n hw.ncpu)
 #   ./build/acnh_host [--max-frames N] [--timeout SEC] [content_root]
 
 CC           := clang
+AR           := ar
 BUILD_DIR    := build
+GEN_DIR      := $(BUILD_DIR)/gen_turbo
 OBJ_DIR      := $(BUILD_DIR)/obj_host
+HOST_COMPAT_H:= $(OBJ_DIR)/host_compat.h
+GEN_ARCHIVE  := $(OBJ_DIR)/libacnh_gen_host.a
 TARGET       := $(BUILD_DIR)/acnh_host
 
-LZ4_PREFIX   := $(shell brew --prefix lz4 2>/dev/null || echo /opt/homebrew/opt/lz4)
-ZSTD_PREFIX  := $(shell brew --prefix zstd 2>/dev/null || echo /opt/homebrew/opt/zstd)
+# Auto-detect macOS Homebrew / conda / /usr/local prefixes for lz4 and zstd
+LZ4_CANDIDATES  := /opt/homebrew/opt/lz4 /opt/homebrew /usr/local/opt/lz4 /usr/local /opt/miniconda3
+ZSTD_CANDIDATES := /opt/homebrew/opt/zstd /opt/homebrew /usr/local/opt/zstd /usr/local /opt/miniconda3
+
+LZ4_PREFIX   := $(firstword $(foreach d,$(LZ4_CANDIDATES),$(if $(wildcard $(d)/include/lz4.h),$(d))))
+ZSTD_PREFIX  := $(firstword $(foreach d,$(ZSTD_CANDIDATES),$(if $(wildcard $(d)/include/zstd.h),$(d))))
+ifeq ($(LZ4_PREFIX),)
+LZ4_PREFIX   := $(shell brew --prefix lz4 2>/dev/null)
+endif
+ifeq ($(ZSTD_PREFIX),)
+ZSTD_PREFIX  := $(shell brew --prefix zstd 2>/dev/null)
+endif
+
+EXTRA_INCS   := $(if $(LZ4_PREFIX),-I$(LZ4_PREFIX)/include) \
+                $(if $(ZSTD_PREFIX),-I$(ZSTD_PREFIX)/include)
+EXTRA_LIBS   := $(if $(LZ4_PREFIX),-L$(LZ4_PREFIX)/lib -Xlinker -rpath -Xlinker $(LZ4_PREFIX)/lib) \
+                $(if $(ZSTD_PREFIX),-L$(ZSTD_PREFIX)/lib -Xlinker -rpath -Xlinker $(ZSTD_PREFIX)/lib)
 
 INC_FLAGS    := -Iruntime/include -Iruntime/nvn \
-                -I$(LZ4_PREFIX)/include -I$(ZSTD_PREFIX)/include
+                -I$(GEN_DIR)/main/hot_0 \
+                $(EXTRA_INCS)
 
-OPT_FLAGS    ?= -O1
+OPT_FLAGS    ?= -O2 -ffp-contract=off
+SLOW_OPT     := -O0 -ffp-contract=off
 
-RT_CFLAGS    := $(OPT_FLAGS) -MMD -MP \
+RT_CFLAGS    := $(OPT_FLAGS) -MMD -MP -DACNH_HOST_FULL_RUNTIME \
+                -include $(HOST_COMPAT_H) \
                 -Wall -Wextra \
                 -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-variable \
                 $(INC_FLAGS)
 
-GAME_CFLAGS  := $(OPT_FLAGS) \
-                -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
-                -Wno-unused-label -Wno-sign-compare -Wno-parentheses \
-                $(INC_FLAGS)
+GAME_WARN    := -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable \
+                -Wno-unused-label -Wno-sign-compare -Wno-parentheses
 
-LDFLAGS      := -L$(LZ4_PREFIX)/lib -L$(ZSTD_PREFIX)/lib
-LIBS         := -llz4 -lzstd -lz -lm -lpthread
+GAME_CFLAGS  := $(OPT_FLAGS) -include $(HOST_COMPAT_H) $(GAME_WARN) $(INC_FLAGS)
+SLOW_CFLAGS  := $(SLOW_OPT) -include $(HOST_COMPAT_H) $(GAME_WARN) $(INC_FLAGS)
+
+LDFLAGS      := $(EXTRA_LIBS)
+LIBS         := -llz4 -lzstd -lz -lpthread -lm
 
 # Portable runtime sources (excludes Wii U-only main_wiiu.c, rt_rpl_stub.c, and runtime/nvn/gx2/*.c)
 RT_SRCS      := $(filter-out runtime/core/main_wiiu.c runtime/core/rt_rpl_stub.c, \
                     $(sort $(wildcard runtime/core/*.c) \
+                           runtime/core/acnh_telemetry.c \
                            $(wildcard runtime/hle/*.c) \
                            $(wildcard runtime/services/*.c) \
-                           $(wildcard runtime/nvn/*.c)))
+                           $(wildcard runtime/nvn/*.c) \
+                           runtime/nvn/nvn_frame_graph.c))
 
-# Recompiled ACNH v1.0.0 C sources (all 9 main parts + 2 full sdk parts = 11 parts, 184,713 functions)
-MAIN_SRCS    := $(filter-out %_rpl_start.c, $(sort $(wildcard build/gen/main/main_p*/*.c)))
-SDK_SRCS     := $(filter-out %_rpl_start.c, $(sort $(wildcard build/gen/sdk_full/sdk_p*/*.c)))
+# Recompiled ACNH v1.0.0 C sources from build/gen_turbo (main_p0..8 + hot_0 + sdk = 11 parts)
+MAIN_SRCS    := $(filter-out %_rpl_start.c, $(sort $(wildcard $(GEN_DIR)/main/main_p*/*.c)))
+HOT_SRCS     := $(filter-out %_rpl_start.c, $(sort $(wildcard $(GEN_DIR)/main/hot_0/*.c)))
+SDK_SRCS     := $(filter-out %_rpl_start.c, $(sort $(wildcard $(GEN_DIR)/sdk/*.c)))
 
-MAIN_TABLES  := $(filter %_table.c,$(MAIN_SRCS))
-SDK_TABLES   := $(filter %_table.c,$(SDK_SRCS))
-MAIN_CHUNKS  := $(filter-out %_table.c,$(MAIN_SRCS))
-SDK_CHUNKS   := $(filter-out %_table.c,$(SDK_SRCS))
+GEN_SRCS     := $(MAIN_SRCS) $(HOT_SRCS) $(SDK_SRCS)
+GEN_TABLES   := $(filter %_table.c,$(GEN_SRCS))
+GEN_CHUNKS   := $(filter-out %_table.c,$(GEN_SRCS))
+
+# Huge *_slow_*.c files (hot_0_zzz_slow_*.c, sdk_slow_000.c, main_p2_slow_000.c) compiled at -O0 to prevent Clang hang/OOM
+SLOW_CHUNKS  := $(foreach f,$(GEN_CHUNKS),$(if $(findstring _slow_,$(notdir $(f))),$(f)))
+FAST_CHUNKS  := $(filter-out $(SLOW_CHUNKS),$(GEN_CHUNKS))
 
 RT_OBJS      := $(patsubst runtime/%.c,$(OBJ_DIR)/rt/%.o,$(RT_SRCS))
-MAIN_C_OBJS  := $(patsubst build/gen/%.c,$(OBJ_DIR)/gen/%.o,$(MAIN_CHUNKS))
-SDK_C_OBJS   := $(patsubst build/gen/%.c,$(OBJ_DIR)/gen/%.o,$(SDK_CHUNKS))
-MAIN_T_OBJS  := $(patsubst build/gen/%.c,$(OBJ_DIR)/gen/%.o,$(MAIN_TABLES))
-SDK_T_OBJS   := $(patsubst build/gen/%.c,$(OBJ_DIR)/gen/%.o,$(SDK_TABLES))
-
-ALL_OBJS     := $(RT_OBJS) $(MAIN_C_OBJS) $(SDK_C_OBJS) $(MAIN_T_OBJS) $(SDK_T_OBJS)
+GEN_T_OBJS   := $(patsubst $(GEN_DIR)/%.c,$(OBJ_DIR)/gen/%.o,$(GEN_TABLES))
+GEN_SLOW_OBJS:= $(patsubst $(GEN_DIR)/%.c,$(OBJ_DIR)/gen/%.o,$(SLOW_CHUNKS))
+GEN_FAST_OBJS:= $(patsubst $(GEN_DIR)/%.c,$(OBJ_DIR)/gen/%.o,$(FAST_CHUNKS))
+GEN_OBJS     := $(GEN_FAST_OBJS) $(GEN_SLOW_OBJS) $(GEN_T_OBJS)
 
 .PHONY: all clean info
 
@@ -62,32 +90,41 @@ all: $(TARGET)
 
 info:
 	@echo "RT_SRCS:     $(words $(RT_SRCS))"
-	@echo "MAIN_CHUNKS: $(words $(MAIN_CHUNKS))  MAIN_TABLES: $(words $(MAIN_TABLES))"
-	@echo "SDK_CHUNKS:  $(words $(SDK_CHUNKS))   SDK_TABLES:  $(words $(SDK_TABLES))"
+	@echo "FAST_CHUNKS: $(words $(FAST_CHUNKS))  SLOW_CHUNKS: $(words $(SLOW_CHUNKS))  GEN_TABLES: $(words $(GEN_TABLES))"
 	@echo "LZ4_PREFIX:  $(LZ4_PREFIX)"
 	@echo "ZSTD_PREFIX: $(ZSTD_PREFIX)"
 
-$(OBJ_DIR)/rt/%.o: runtime/%.c
+# Mach-O Clang rejects ELF section(".text.hot") in rt.h; neutralize ACNH_HOT via pre-included shim
+$(HOST_COMPAT_H):
+	@mkdir -p $(dir $@)
+	@printf '#pragma once\n#include "rt.h"\n#undef ACNH_HOT\n#define ACNH_HOT\n' > $@
+
+$(OBJ_DIR)/rt/%.o: runtime/%.c | $(HOST_COMPAT_H)
 	@mkdir -p $(dir $@)
 	$(CC) $(RT_CFLAGS) -c $< -o $@
 
 # Table files each define acnh_rpl_get_module(); rename per-table via -D so all 11 parts link statically
-$(MAIN_T_OBJS) $(SDK_T_OBJS): $(OBJ_DIR)/gen/%.o: build/gen/%.c
+$(GEN_T_OBJS): $(OBJ_DIR)/gen/%.o: $(GEN_DIR)/%.c | $(HOST_COMPAT_H)
 	@mkdir -p $(dir $@)
 	$(CC) $(GAME_CFLAGS) -Dacnh_rpl_get_module=acnh_rpl_get_module_$(basename $(notdir $<)) -c $< -o $@
 
-# Giant br_all_labels CFG in sdk_p0_047.c triggers quadratic LLVM -O1 compile time; compile at -O0
-$(OBJ_DIR)/gen/sdk_full/sdk_p0/sdk_p0_047.o: build/gen/sdk_full/sdk_p0/sdk_p0_047.c
+# Compile *_slow_*.c at -O0 to prevent Clang hang/OOM on massive CFGs
+$(GEN_SLOW_OBJS): $(OBJ_DIR)/gen/%.o: $(GEN_DIR)/%.c | $(HOST_COMPAT_H)
 	@mkdir -p $(dir $@)
-	$(CC) -O0 $(filter-out $(OPT_FLAGS),$(GAME_CFLAGS)) -c $< -o $@
+	$(CC) $(SLOW_CFLAGS) -c $< -o $@
 
-$(filter-out $(OBJ_DIR)/gen/sdk_full/sdk_p0/sdk_p0_047.o,$(MAIN_C_OBJS) $(SDK_C_OBJS)): $(OBJ_DIR)/gen/%.o: build/gen/%.c
+$(GEN_FAST_OBJS): $(OBJ_DIR)/gen/%.o: $(GEN_DIR)/%.c | $(HOST_COMPAT_H)
 	@mkdir -p $(dir $@)
 	$(CC) $(GAME_CFLAGS) -c $< -o $@
 
-$(TARGET): $(ALL_OBJS)
+$(GEN_ARCHIVE): $(GEN_OBJS)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(TARGET): $(RT_OBJS) $(GEN_ARCHIVE)
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(LDFLAGS) $(ALL_OBJS) $(LIBS) -o $@
+	$(CC) $(LDFLAGS) $(RT_OBJS) $(GEN_ARCHIVE) $(LIBS) -o $@
 	@echo "Built $@ ($$(stat -f%z $@ 2>/dev/null || stat -c%s $@) bytes)"
 
 clean:

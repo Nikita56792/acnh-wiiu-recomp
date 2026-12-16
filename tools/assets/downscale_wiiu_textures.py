@@ -26,9 +26,7 @@ import zstandard
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
-DEFAULT_ORIG_ROMFS = Path(
-    "../game/decrypted/bd68bf29c8500e9c88ca844e1a6f77e8/1"
-)
+DEFAULT_ORIG_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
 DEFAULT_WIIU_ROMFS = REPO_ROOT / "build/romfs_wiiu"
 DEFAULT_TITLE_ROMFS = REPO_ROOT / "build/title/content/romfs_wiiu"
 
@@ -39,6 +37,60 @@ BC_FORMATS_HI = {0x1A, 0x1B, 0x1C, 0x1D, 0x1E}
 def is_eye_alb_name(name: str) -> bool:
     """Protect character eye albedo (mEye_Alb.*) from mip-0 halving."""
     return "eye_alb" in name.lower()
+
+
+def highres_tex_max_dim(rel_path: str, tex_name: str) -> int | None:
+    """Return an explicit max-dim override (and exempt from mip-0 drop) for hero
+    text-bearing signs, posters, and Airport counter/interior albedo textures.
+    Returns None when the standard global max_dim / mip-0 drop rules should apply."""
+    rel_norm = rel_path.replace("\\", "/")
+    if "/" in rel_norm and not rel_norm.lower().startswith("model/"):
+        return None
+    fname = os.path.basename(rel_norm).lower()
+    tlow = tex_name.lower()
+
+    # Never exempt UI thumbnails/icons (Layout_FtrIcon_*, Layout_NpcPoster_*, Layout_DIYRecipeIcon_*)
+    if fname.startswith("layout_"):
+        return None
+
+    # Opening / Airport Tour Counter SignBoard (all 13 localized archives + base)
+    if fname.startswith("idrobjtourcounterdemosignboard"):
+        if "signboard_alb" in tlow:
+            return 2048
+        if "signboard_emi" in tlow:
+            return 1024
+        return None
+
+    # Opening / Airport Tour Counter poster + counter/walls/roof/floor albedos
+    if fname.startswith("idrtourcounterdemo_tex_"):
+        if "mtoolset_alb" in fname or tlow == "mtoolset_alb":
+            return 1024
+        if (
+            any(k in fname for k in ("mcounter_alb", "mwall_alb", "mroof_alb", "mfloor_alb"))
+            and tlow.endswith("_alb")
+        ):
+            return 512
+        return None
+
+    # Island Airport interior hero albedos (keep <= 1024 so wall + objset stay < 1.5 MiB total)
+    if fname.startswith("idrairport00_tex_"):
+        if ("mwall_alb" in fname or "mobjset_alb" in fname) and tlow.endswith("_alb"):
+            return 1024
+        return None
+
+    # Other hero SignBoard / CountdownBoard / Poster albedos (plus museum signboard emissives)
+    if "signboard" in fname:
+        if tlow.endswith("_alb") or tlow.endswith("_emi"):
+            return 512
+        return None
+
+    if fname.startswith("evtobjcountdownboard") and "board01_alb" in tlow:
+        return 1024
+
+    if "poster" in fname and tlow.endswith("_alb"):
+        return 512
+
+    return None
 
 
 def align_up(val: int, align: int) -> int:
@@ -114,7 +166,7 @@ def yaz0_compress_store(data: bytes) -> bytes:
     return bytes(out)
 
 
-def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
+def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict, rel_path: str = "") -> tuple[bytes, bool]:
     """Drop mip 0 from eligible linear (tile_mode==1) BNTX textures with zero re-compression."""
     if len(bntx) < 0x50 or bntx[:8] != b"BNTX\x00\x00\x00\x00":
         return bntx, False
@@ -159,6 +211,9 @@ def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]
         mip_offs = [struct.unpack_from("<Q", bntx, ptrs_off + m * 8)[0] for m in range(mip_cnt)]
         hi = (fmt >> 8) & 0xFFFF
 
+        hr_max_dim = highres_tex_max_dim(rel_path, tname)
+        is_highres_exempt = hr_max_dim is not None and max(w, h) <= hr_max_dim
+
         can_drop = False
         if (
             tile_mode == 1
@@ -168,6 +223,7 @@ def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]
             and max(w, h) >= min_dim
             and mip_cnt >= 2
             and not is_eye_alb_name(tname)
+            and not is_highres_exempt
         ):
             nw = max(1, w // 2)
             nh = max(1, h // 2)
@@ -316,7 +372,7 @@ def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]
     return out, True
 
 
-def process_fres(fres: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
+def process_fres(fres: bytes, min_dim: int, stats: dict, rel_path: str = "") -> tuple[bytes, bool]:
     if len(fres) < 0x100 or fres[:8] != b"FRES    ":
         return fres, False
 
@@ -343,7 +399,7 @@ def process_fres(fres: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
         return fres, False
 
     orig_bntx = fres[bntx_off : bntx_off + bntx_sz]
-    new_bntx, changed = drop_mip0_bntx(orig_bntx, min_dim, stats)
+    new_bntx, changed = drop_mip0_bntx(orig_bntx, min_dim, stats, rel_path=rel_path)
     if not changed:
         return fres, False
 
@@ -383,7 +439,7 @@ def process_fres(fres: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
     return fres, False
 
 
-def process_sarc(sarc: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
+def process_sarc(sarc: bytes, min_dim: int, stats: dict, rel_path: str = "") -> tuple[bytes, bool]:
     if len(sarc) < 0x20 or sarc[:4] != b"SARC":
         return sarc, False
     hdr_len, bom, fsize, data_off, ver = struct.unpack_from("<HHIIH", sarc, 4)
@@ -404,7 +460,7 @@ def process_sarc(sarc: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
             name_end = sarc.index(0, sfnt_off + 8 + noff)
             name = sarc[sfnt_off + 8 + noff : name_end].decode("utf-8", errors="replace")
         child = sarc[data_off + start : data_off + end]
-        new_child, ch = process_payload(child, min_dim, stats)
+        new_child, ch = process_payload(child, min_dim, stats, rel_path=rel_path)
         if ch:
             any_changed = True
         entries.append((nhash, attr, name, new_child))
@@ -435,7 +491,7 @@ def process_sarc(sarc: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
     return bytes(prefix) + bytes(data_buf), True
 
 
-def process_embedded_bntx_inplace(blob: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
+def process_embedded_bntx_inplace(blob: bytes, min_dim: int, stats: dict, rel_path: str = "") -> tuple[bytes, bool]:
     if len(blob) < 0x50 or b"BNTX\x00\x00\x00\x00" not in blob:
         return blob, False
     out = bytearray(blob)
@@ -450,7 +506,7 @@ def process_embedded_bntx_inplace(blob: bytes, min_dim: int, stats: dict) -> tup
             pos = bi + 8
             continue
         orig_bntx = bytes(out[bi : bi + orig_sz])
-        new_bntx, changed = drop_mip0_bntx(orig_bntx, min_dim, stats)
+        new_bntx, changed = drop_mip0_bntx(orig_bntx, min_dim, stats, rel_path=rel_path)
         if changed and len(new_bntx) <= orig_sz:
             out[bi : bi + len(new_bntx)] = new_bntx
             if len(new_bntx) < orig_sz:
@@ -460,23 +516,23 @@ def process_embedded_bntx_inplace(blob: bytes, min_dim: int, stats: dict) -> tup
     return bytes(out), any_changed
 
 
-def process_payload(buf: bytes, min_dim: int, stats: dict) -> tuple[bytes, bool]:
+def process_payload(buf: bytes, min_dim: int, stats: dict, rel_path: str = "") -> tuple[bytes, bool]:
     if len(buf) < 16:
         return buf, False
     magic4 = buf[:4]
     if magic4 == b"SARC":
-        return process_sarc(buf, min_dim, stats)
+        return process_sarc(buf, min_dim, stats, rel_path=rel_path)
     if buf[:8] == b"FRES    ":
-        return process_fres(buf, min_dim, stats)
+        return process_fres(buf, min_dim, stats, rel_path=rel_path)
     if buf[:8] == b"BNTX\x00\x00\x00\x00":
-        return drop_mip0_bntx(buf, min_dim, stats)
+        return drop_mip0_bntx(buf, min_dim, stats, rel_path=rel_path)
     if magic4 in (b"VFXB", b"FFNT") or b"BNTX\x00\x00\x00\x00" in buf:
-        return process_embedded_bntx_inplace(buf, min_dim, stats)
+        return process_embedded_bntx_inplace(buf, min_dim, stats, rel_path=rel_path)
     return buf, False
 
 
 def _worker_drop_chunk(
-    items: list[tuple[str, str]],
+    items: list[tuple[str, str, str]],
     min_dim: int,
     dry_run: bool,
 ) -> dict:
@@ -494,7 +550,7 @@ def _worker_drop_chunk(
         "disk_out": 0,
         "errors": [],
     }
-    for wiiu_s, title_s in items:
+    for wiiu_s, title_s, rel_posix in items:
         p = Path(wiiu_s)
         stats["files_scanned"] += 1
         try:
@@ -504,7 +560,7 @@ def _worker_drop_chunk(
             stats["uncomp_in"] += len(dec)
             stats["disk_in"] += len(raw)
 
-            new_dec, changed = process_payload(dec, min_dim, stats)
+            new_dec, changed = process_payload(dec, min_dim, stats, rel_path=rel_posix)
             if not changed:
                 stats["uncomp_out"] += len(dec)
                 stats["disk_out"] += len(raw)
@@ -701,13 +757,13 @@ def main() -> None:
             print(f"[mip0] marker {marker} already exists (pass --force to run again); skipping mip-0 drop.")
         else:
             t0 = time.monotonic()
-            work_items: list[tuple[str, str]] = []
+            work_items: list[tuple[str, str, str]] = []
             if args.files:
                 for rel in args.files:
                     p = wiiu_romfs / rel
                     if p.is_file():
                         tp = str(title_romfs / rel) if title_romfs else ""
-                        work_items.append((str(p), tp))
+                        work_items.append((str(p), tp, Path(rel).as_posix()))
             else:
                 for d in args.dirs:
                     root = wiiu_romfs / d
@@ -718,7 +774,7 @@ def main() -> None:
                             continue
                         rel = p.relative_to(wiiu_romfs)
                         tp = str(title_romfs / rel) if title_romfs else ""
-                        work_items.append((str(p), tp))
+                        work_items.append((str(p), tp, rel.as_posix()))
 
             print(
                 f"[mip0] Scanning {len(work_items)} files in {args.files or args.dirs} "

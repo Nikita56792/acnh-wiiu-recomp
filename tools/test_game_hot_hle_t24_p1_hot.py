@@ -15,6 +15,7 @@
    12.  0x0148f1a0: FieldObj::calcPhase1Fade (0.11 ms/f top-16 [p1prof])
    13.  0x011a5770: PlantMgr::calcPhase1 (0.13 ms/f top-16 [p1prof])
 """
+import os
 import ctypes
 import math
 import random
@@ -43,10 +44,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -1482,33 +1480,37 @@ def main():
         n = lib.test_t24_count()
         pcs = [lib.test_t24_pc(i) for i in range(n)]
         print(f"Loaded t24_p1_hot table ({n} functions): {[hex(p) for p in pcs]}")
-        assert n == 13, f"Expected 13 functions, got {n}"
+        assert n == 12, f"Expected 12 functions, got {n}"
 
         h = Harness(main_nso, lib)
         rng = random.Random(0x20261201)
 
+        # Note: 0x02990780 (sead::BufferedSafeString::assureTerm) was deduplicated out of
+        # game_hot_hle_t24_p1_hot.c (provided by game_hot_hle_t3.c / t27_cold_leaves.c).
         tests = [
-            ("0x0115f290 FieldCol::playerGroundSolve", test_0115f290),
-            ("0x029daa30 sead::GfxBuffer::copyStridedRows", test_029daa30),
-            ("0x02990780 sead::BufferedSafeString::assureTerm", test_02990780),
-            ("0x01fe8ab0 BitFlag::testGlobal", test_01fe8ab0),
-            ("0x0152b260 FieldPos::ctorDefault", test_0152b260),
-            ("0x01c1e2e0 NpcAct::calcPhase1", test_01c1e2e0),
-            ("0x017bdaa0 ActorBase::calcFieldTouch", test_017bdaa0),
-            ("0x01c79240 Npc::calcSoundSensor", test_01c79240),
-            ("0x01be9480 Npc::calcTalkState", test_01be9480),
-            ("0x0101c360 Math::sinIdx", test_0101c360),
-            ("0x0149a6e0 FieldObj::calcWindSway", test_0149a6e0),
-            ("0x0148f1a0 FieldObj::calcPhase1Fade", test_0148f1a0),
-            ("0x011a5770 PlantMgr::calcPhase1", test_011a5770),
+            (0x0115f290, "0x0115f290 FieldCol::playerGroundSolve", test_0115f290),
+            (0x029daa30, "0x029daa30 sead::GfxBuffer::copyStridedRows", test_029daa30),
+            (0x01fe8ab0, "0x01fe8ab0 BitFlag::testGlobal", test_01fe8ab0),
+            (0x0152b260, "0x0152b260 FieldPos::ctorDefault", test_0152b260),
+            (0x01c1e2e0, "0x01c1e2e0 NpcAct::calcPhase1", test_01c1e2e0),
+            (0x017bdaa0, "0x017bdaa0 ActorBase::calcFieldTouch", test_017bdaa0),
+            (0x01c79240, "0x01c79240 Npc::calcSoundSensor", test_01c79240),
+            (0x01be9480, "0x01be9480 Npc::calcTalkState", test_01be9480),
+            (0x0101c360, "0x0101c360 Math::sinIdx", test_0101c360),
+            (0x0149a6e0, "0x0149a6e0 FieldObj::calcWindSway", test_0149a6e0),
+            (0x0148f1a0, "0x0148f1a0 FieldObj::calcPhase1Fade", test_0148f1a0),
+            (0x011a5770, "0x011a5770 PlantMgr::calcPhase1", test_011a5770),
         ]
+        assert set(pcs) == set(pc for pc, _, _ in tests), (
+            f"Table/test mismatch: {[hex(p) for p in pcs]} vs {[hex(pc) for pc, _, _ in tests]}"
+        )
 
-        for name, fn in tests:
+        for _pc, name, fn in tests:
             before = h.passed
             fn(h, rng)
             print(f"  [PASS] {name}: {h.passed - before} cases (0-ULP bit-exact)")
 
-        print(f"\nALL {h.passed} UNICORN ARM64 DIFFERENTIAL TEST CASES PASSED (13/13 FUNCTIONS, 0-ULP)!")
+        print(f"\nALL {h.passed} UNICORN ARM64 DIFFERENTIAL TEST CASES PASSED ({len(tests)}/{len(tests)} FUNCTIONS, 0-ULP)!")
 
 
 if __name__ == "__main__":

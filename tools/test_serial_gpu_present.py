@@ -35,6 +35,8 @@ static void wiiu_mutex_lock(void *p) {(void)p;assert(!locks);locks++;}
 static void wiiu_mutex_unlock(void *p) {(void)p;assert(locks==1);locks--;}
 static void wiiu_cond_wait(void *a,void *b) {(void)a;(void)b;assert(0);}
 static void gx2_atomic_add_u32(uint32_t *p,int n) {*p+=(uint32_t)n;}
+static uint32_t desc_ring_write_tail(void) {return 0u;}
+static void gx2_drain_desc_ops_to(uint32_t target) {(void)target;}
 static void fifo_publish_tail_locked(void) {assert(locks);g_gx2.fifo_tail++;}
 static void gx2_present(NvnTexture *t,const int *c) {(void)t;(void)c;assert(!locks);presents++;issued++;}
 static void GX2Flush(void) {assert(!locks);flushes++;submitted=issued;}

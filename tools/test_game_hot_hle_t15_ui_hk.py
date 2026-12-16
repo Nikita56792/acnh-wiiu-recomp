@@ -16,6 +16,7 @@
        10. 0x02b91690: aal::System::calcAudioFrame (div3 across 64-bit range, frame delta wraparound)
        11. 0x02bd5320: aal sound priority comparator (inlined 0x02b89ee0 + virtual + NaN/tie-break)
 """
+import os
 import ctypes
 import math
 import random
@@ -41,10 +42,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -720,12 +718,32 @@ def test_02929e10(h: DiffHarness, rng: random.Random) -> int:
         di[0x18D] = rng.randint(0, 3)
         struct.pack_into("<Q", c8, 0x38, cb_va)
 
-        # Texture object at blob+8
-        struct.pack_into("<Q", blob, 8, tex_va if (trial % 3 != 0) else 0)
+        # Texture object at blob+8: exercise all 3 fast-inlined TextureInfo::GetSize targets
+        # (real ARM64 code in Unicorn!) plus unknown-vtable fallback.
+        tex_res_va = HEAP_BASE + 0x035200
+        tex_res = bytearray(0x40)
+        tw_val = rng.choice([16, 64, 128, 256, 512, 1024])
+        th_val = rng.choice([16, 32, 128, 256, 512])
+        struct.pack_into("<Q", blob, 8, tex_va if (trial % 5 != 0) else 0)
         struct.pack_into("<Q", tex, 0, tvtbl_va)
-        struct.pack_into("<Q", tvtbl, 0x20, vfn_size_va)
-        size_pair[0] = rng.choice([16, 64, 128, 256, 512, 1024])
-        size_pair[1] = rng.choice([16, 32, 128, 256, 512])
+        tex_mode = trial % 4
+        if tex_mode == 0:
+            struct.pack_into("<Q", tvtbl, 0x20, vfn_size_va)
+            size_pair[0] = tw_val
+            size_pair[1] = th_val
+        elif tex_mode == 1:
+            # Real 0x0247c8e0: PlacementTextureInfo / RenderTargetTextureInfo::GetSize
+            struct.pack_into("<Q", tvtbl, 0x20, 0x0247C8E0)
+            struct.pack_into("<HH", tex, 0x10, tw_val, th_val)
+        elif tex_mode == 2:
+            # Real 0x024a09f0: ResourceTextureInfo::GetSize
+            struct.pack_into("<Q", tvtbl, 0x20, 0x024A09F0)
+            struct.pack_into("<Q", tex, 0x10, tex_res_va)
+            struct.pack_into("<II", tex_res, 0x24, tw_val, th_val)
+            h.write_both(tex_res_va, bytes(tex_res))
+        else:
+            # Real 0x0293e1e0: DummyRenderTargetTextureInfo::GetSize (returns 0, 0 -> +inf)
+            struct.pack_into("<Q", tvtbl, 0x20, 0x0293E1E0)
 
         # Shader params at sp_off
         sp_off = shader_param_off(b10)
@@ -767,6 +785,73 @@ def test_02929e10(h: DiffHarness, rng: random.Random) -> int:
             ],
             check_log=True,
             label=f"02929e10#{trial}",
+        )
+        cases += 1
+
+    # Wave F Eng 5: verify fast-inlined TextureInfo::GetSize targets (0x0247c8e0, 0x024a09f0, 0x0293e1e0)
+    # against UNSTUBBED real ARM64 execution in Unicorn!
+    res_va = HEAP_BASE + 0x035400
+    for kind_idx, (vfn_real, tw_v, th_v) in enumerate([
+        (0x0247C8E0, 256, 128),
+        (0x0247C8E0, 64, 512),
+        (0x0247C8E0, 1024, 1024),
+        (0x024A09F0, 128, 64),
+        (0x024A09F0, 512, 256),
+        (0x024A09F0, 32, 32),
+        (0x0293E1E0, 0, 0),
+        (0x0293E1E0, 0, 0),
+    ]):
+        mat = bytearray(0x80)
+        di = bytearray(0x200)
+        c8 = bytearray(0x80)
+        cb = bytearray([0x55] * 0x300)
+        blob = bytearray(0x400)
+        tex = bytearray(0x40)
+        tvtbl = bytearray(0x40)
+        res = bytearray(0x40)
+
+        struct.pack_into("<I", mat, 0x10, 1)
+        struct.pack_into("<I", mat, 0x14, 1)
+        struct.pack_into("<Q", mat, 0x18, blob_va)
+        struct.pack_into("<Q", mat, 0x20, 0x06401234)
+        struct.pack_into("<I", mat, 0x30, 0x00)
+        struct.pack_into("<I", mat, 0x34, 0x240)
+        mat[0x48] = 0x11
+        mat[0x49] = 0x00
+        struct.pack_into("<H", mat, 0x4A, 2)
+
+        for k in range(16):
+            struct.pack_into("<f", di, 0x10 + k * 4, float(k + 1) * 0.25)
+        struct.pack_into("<Q", di, 0xB8, 0x06409999)
+        struct.pack_into("<Q", di, 0xC8, c8_va)
+        di[0x18D] = 1
+        struct.pack_into("<Q", c8, 0x38, cb_va)
+
+        struct.pack_into("<Q", blob, 8, tex_va)
+        struct.pack_into("<Q", tex, 0, tvtbl_va)
+        struct.pack_into("<Q", tvtbl, 0x20, vfn_real)
+        if vfn_real == 0x0247C8E0:
+            struct.pack_into("<HH", tex, 0x10, tw_v, th_v)
+        elif vfn_real == 0x024A09F0:
+            struct.pack_into("<Q", tex, 0x10, res_va)
+            struct.pack_into("<II", res, 0x24, tw_v | 0x12340000, th_v | 0x56780000)
+
+        h.write_both(mat_va, bytes(mat))
+        h.write_both(di_va, bytes(di))
+        h.write_both(c8_va, bytes(c8))
+        h.write_both(cb_va, bytes(cb))
+        h.write_both(blob_va, bytes(blob))
+        h.write_both(tex_va, bytes(tex))
+        h.write_both(tvtbl_va, bytes(tvtbl))
+        h.write_both(res_va, bytes(res))
+
+        h.run_both(
+            0x02929E10,
+            [mat_va, di_va, 200, 0, 0, 0x5555, 0x6666, 0x7777],
+            stack_args=struct.pack("<H6x", 0),
+            check_regions=[(mat_va, 0x50), (di_va + 0x180, 0x18), (cb_va, 0x300)],
+            check_log=True,
+            label=f"02929e10#texinline_{kind_idx}_{hex(vfn_real)}",
         )
         cases += 1
     return cases
@@ -1233,6 +1318,216 @@ def test_02bd5320(h: DiffHarness, rng: random.Random) -> int:
     return cases
 
 
+def test_0292c060(h: DiffHarness, rng: random.Random) -> int:
+    """0x0292c060: nn::ui2d::Material::SetupCustomShaderColors (107i pure leaf)"""
+    mat_va  = HEAP_BASE + 0x0B0000
+    cb_va   = HEAP_BASE + 0x0B1000
+    ext_va  = HEAP_BASE + 0x0B2000
+    blob_va = HEAP_BASE + 0x0B3000
+    h.set_stubs({})
+
+    cases = 0
+    for trial in range(80):
+        mat = bytearray(0x80)
+        cb = bytearray([0xAA] * 0x100)
+        ext = bytearray(0x40)
+        blob = bytearray(0x300)
+
+        flg49 = (trial & 3) << 3  # exercises 0, 8, 16, 24!
+        if (flg49 & 0x18) != 0:
+            struct.pack_into("<Q", mat, 0x08, ext_va)
+            for k in range(8):
+                struct.pack_into("<f", ext, k * 4, rand_f32(rng, 2.0))
+        else:
+            for k in range(8):
+                mat[0x08 + k] = rng.randint(0, 255)
+
+        b10 = (rng.randint(0, 3)) | (rng.randint(0, 3) << 2) | (rng.randint(0, 3) << 4) \
+            | (rng.randint(0, 7) << 6) | (rng.randint(0, 3) << 10) | ((trial & 1) << 12) \
+            | (rng.randint(0, 3) << 13) | (((trial >> 2) & 1) << 16)
+        struct.pack_into("<I", mat, 0x10, b10)
+        struct.pack_into("<Q", mat, 0x18, blob_va)
+        mat[0x49] = flg49
+        for i in range(len(blob)):
+            blob[i] = rng.randint(0, 255)
+
+        h.write_both(mat_va, bytes(mat))
+        h.write_both(cb_va, bytes(cb))
+        h.write_both(ext_va, bytes(ext))
+        h.write_both(blob_va, bytes(blob))
+        h.run_both(0x0292C060, [mat_va, cb_va],
+                   check_regions=[(cb_va, 0x90)],
+                   label=f"0292c060#{trial}")
+        cases += 1
+    return cases
+
+
+def test_0292c210(h: DiffHarness, rng: random.Random) -> int:
+    """0x0292c210: nn::ui2d::Material::SetupCustomShaderMatrices (108i pure NEON leaf)"""
+    mat_va = HEAP_BASE + 0x0B4000
+    cb_va  = HEAP_BASE + 0x0B5000
+    di_va  = HEAP_BASE + 0x0B6000
+    h.set_stubs({})
+
+    cases = 0
+    for trial in range(80):
+        cb = bytearray([0x55] * 0x140)
+        di = bytearray(0x100)
+        if trial < 5:
+            # Singular (det == 0) matrices!
+            vals = [0.0] * 12
+        else:
+            vals = [rand_f32(rng, 10.0) for _ in range(12)]
+        struct.pack_into("<12f", di, 0x50, *vals)
+        pvals = [rand_f32(rng, 10.0) for _ in range(12)]
+        struct.pack_into("<12f", di, 0x80, *pvals)
+
+        h.write_both(cb_va, bytes(cb))
+        h.write_both(di_va, bytes(di))
+        h.run_both(0x0292C210, [mat_va, cb_va, di_va],
+                   check_regions=[(cb_va + 0x80, 0xA0)],
+                   label=f"0292c210#{trial}")
+        cases += 1
+    return cases
+
+
+def test_0292c3c0(h: DiffHarness, rng: random.Random) -> int:
+    """0x0292c3c0: nn::ui2d::Material::SetupCustomShaderUserParams (399i)"""
+    mat_va = HEAP_BASE + 0x0B7000
+    cb_va  = HEAP_BASE + 0x0B8000
+    eud_va = HEAP_BASE + 0x0B9000
+
+    all_keys = [
+        b"__CUS_Vec2_0", b"__CUS_Vec2_1", b"__CUS_Vec2_2", b"__CUS_Vec2_3",
+        b"__CUS_Vec3_0", b"__CUS_Vec3_1", b"__CUS_Vec3_2", b"__CUS_Vec3_3",
+        b"__CUS_Rgba_0", b"__CUS_Rgba_1", b"__CUS_Rgba_2", b"__CUS_Rgba_3",
+        b"__CUS_Float_0", b"__CUS_Float_1", b"__CUS_Float_2", b"__CUS_Float_3",
+        b"OtherKey",
+    ]
+
+    def read_cstr(mr, va):
+        if va == 0:
+            return b""
+        buf = mr(va, 64)
+        idx = buf.find(b"\x00")
+        return buf[:idx] if idx >= 0 else buf
+
+    def stub_strcmp(be, mr, mw, gx, sx, ss0, log):
+        a = read_cstr(mr, gx(0))
+        b = read_cstr(mr, gx(1))
+        log.append(("strcmp", gx(0), gx(1)))
+        sx(0, 0 if a == b else (1 if a > b else 0xFFFFFFFF))
+
+    h.set_stubs({0x0320F030: stub_strcmp})
+
+    cases = 0
+    # Null / zero count edge cases
+    for p, cnt in [(0, 3), (eud_va, 0)]:
+        h.write_both(cb_va, bytes(0x200))
+        h.run_both(0x0292C3C0, [mat_va, cb_va, p, cnt],
+                   check_regions=[(cb_va, 0x200)], check_log=True, label=f"0292c3c0#edge({p},{cnt})")
+        cases += 1
+
+    # Full test covering all 16 __CUS_* keys + non-matching + zero-name-offset
+    for trial in range(18):
+        cb = bytearray(0x200)
+        eud = bytearray(0x800)
+        chosen = all_keys if trial == 0 else [all_keys[trial % len(all_keys)], all_keys[(trial * 5 + 3) % len(all_keys)]]
+        cnt = len(chosen)
+        data_cur = cnt * 12 + 16
+        for i, key in enumerate(chosen):
+            ent_off = i * 12
+            name_off = data_cur
+            eud[name_off:name_off + len(key) + 1] = key + b"\x00"
+            data_cur = (data_cur + len(key) + 4) & ~3
+            val_off = data_cur
+            for j in range(4):
+                struct.pack_into("<i", eud, val_off + j * 4, rng.randint(-500, 500))
+            data_cur += 16
+            struct.pack_into("<III", eud, ent_off, name_off - ent_off, val_off - ent_off, 0)
+
+        h.write_both(cb_va, bytes(cb))
+        h.write_both(eud_va, bytes(eud))
+        h.run_both(0x0292C3C0, [mat_va, cb_va, eud_va, cnt],
+                   check_regions=[(cb_va + 0x120, 0xD0)], check_log=True, label=f"0292c3c0#{trial}")
+        cases += 1
+    return cases
+
+
+def test_0292bf40(h: DiffHarness, rng: random.Random) -> int:
+    """0x0292bf40: nn::ui2d::Material::SetupCustomShaderConstantBuffer (69i)"""
+    mat_va  = HEAP_BASE + 0x0BC000
+    di_va   = HEAP_BASE + 0x0BC400
+    c8_va   = HEAP_BASE + 0x0BC800
+    cb_va   = HEAP_BASE + 0x0BD000
+    eud_va  = HEAP_BASE + 0x0BE000
+    sz_va   = HEAP_BASE + 0x0BE400
+    arr_va  = HEAP_BASE + 0x0BE600
+    tex_va  = HEAP_BASE + 0x0BE800
+    vt_va   = HEAP_BASE + 0x0BEA00
+    v20_va  = STUB_BASE + 0x380
+
+    def stub_memset(be, mr, mw, gx, sx, ss0, log):
+        dst, val, n = gx(0), gx(1) & 0xFF, gx(2)
+        log.append(("memset", dst, val, n))
+        mw(dst, bytes([val]) * n)
+        sx(0, dst)
+
+    def stub_sub(tag, nargs):
+        def _fn(be, mr, mw, gx, sx, ss0, log):
+            log.append((tag,) + tuple(gx(k) for k in range(nargs)))
+        return _fn
+
+    def stub_v20(be, mr, mw, gx, sx, ss0, log):
+        sret = gx(8)
+        log.append(("tex_v20", gx(0)))
+        mw(sret, struct.pack("<HH", 256, 128))
+
+    h.set_stubs({
+        0x0320E440: stub_memset,
+        0x0292C060: stub_sub("c060", 2),
+        0x0292C210: stub_sub("c210", 3),
+        0x0292C3C0: stub_sub("c3c0", 4),
+        v20_va:     stub_v20,
+    })
+
+    cases = 0
+    for trial in range(20):
+        mat = bytearray(0x80)
+        di = bytearray(0x100)
+        c8 = bytearray(0x60)
+        cb = bytearray([0xEE] * 0x280)
+        arr = bytearray(0x60)
+        tex = bytearray(0x20)
+        vt = bytearray(0x40)
+
+        ntex = trial % 4
+        struct.pack_into("<I", mat, 0x14, ntex)
+        struct.pack_into("<Q", mat, 0x18, arr_va)
+        struct.pack_into("<I", mat, 0x34, 0x20)
+        struct.pack_into("<Q", di, 0xC8, c8_va)
+        struct.pack_into("<Q", c8, 0x38, cb_va)
+        struct.pack_into("<Q", tex, 0x00, vt_va)
+        struct.pack_into("<Q", vt, 0x20, v20_va)
+        for i in range(ntex):
+            struct.pack_into("<Q", arr, i * 16 + 8, tex_va if (i != 1 or trial % 2 == 0) else 0)
+        sz_b = struct.pack("<ff", rand_f32(rng, 400.0), rand_f32(rng, 400.0))
+
+        h.write_both(mat_va, bytes(mat))
+        h.write_both(di_va, bytes(di))
+        h.write_both(c8_va, bytes(c8))
+        h.write_both(cb_va, bytes(cb))
+        h.write_both(arr_va, bytes(arr))
+        h.write_both(tex_va, bytes(tex))
+        h.write_both(vt_va, bytes(vt))
+        h.write_both(sz_va, sz_b)
+
+        h.run_both(0x0292BF40, [mat_va, di_va, eud_va, trial % 5, sz_va],
+                   check_regions=[(cb_va, 0x260)], check_log=True, label=f"0292bf40#{trial}")
+        cases += 1
+    return cases
+
+
 def main() -> int:
     nso_path = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     if not nso_path.exists():
@@ -1247,7 +1542,7 @@ def main() -> int:
         count = lib.test_t15_count()
         addrs = [lib.test_t15_pc(i) for i in range(count)]
         print(f"Compiled host C HLE library: {count} entries -> {[hex(a) for a in addrs]}")
-        assert count == 11, f"Expected 11 entries, got {count}"
+        assert count == 15, f"Expected 15 entries, got {count}"
 
         h = DiffHarness(lib, nso_img, nso_sz)
         rng = random.Random(20261129)
@@ -1257,6 +1552,10 @@ def main() -> int:
             ("0x0292a500 ui2d::Material::CalculateColors",     test_0292a500),
             ("0x0292a1c0 ui2d::Material::CalculateTexCoords",  test_0292a1c0),
             ("0x02929e10 ui2d::Material::SetupConstantBuffer", test_02929e10),
+            ("0x0292bf40 ui2d::Material::SetupCustomShaderCB", test_0292bf40),
+            ("0x0292c060 ui2d::Material::SetupCustomColors",   test_0292c060),
+            ("0x0292c210 ui2d::Material::SetupCustomMatrices", test_0292c210),
+            ("0x0292c3c0 ui2d::Material::SetupCustomParams",   test_0292c3c0),
             ("0x0311cc80 Havok cloth inv-transpose loop",      test_0311cc80),
             ("0x02f57ac0 phive skeleton bone-transform",       test_02f57ac0),
             ("0x02b87da0 aal param combine",                   test_02b87da0),
@@ -1272,7 +1571,7 @@ def main() -> int:
             total += n
             print(f"  [PASS] {name:50s} : {n:4d}/{n:4d} 0-ULP bit-exact")
 
-        print(f"\nALL {len(tests)}/11 FUNCTIONS PASSED: {total}/{total} Unicorn AArch64 differential cases 100% 0-ULP bit-exact!")
+        print(f"\nALL {len(tests)}/15 FUNCTIONS PASSED: {total}/{total} Unicorn AArch64 differential cases 100% 0-ULP bit-exact!")
     return 0
 
 

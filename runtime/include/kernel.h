@@ -3,6 +3,7 @@
 #pragma once
 #include <setjmp.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "rt.h"
@@ -32,13 +33,13 @@ typedef struct KObject {
 typedef KObject KEvent;
 
 // Per-thread indirect-call 2-way set-associative cache (owned by dispatch.c / KThread).
-// 1024 sets x 2 ways = 2048 entries = 16 KiB (main) / 512 sets x 2 ways = 8 KiB (workers).
+// 1024 sets x 2 ways = 2048 entries = 16 KiB (main) / 256 sets x 2 ways = 512 entries = 4 KiB (workers).
 // Both ways of a set ({dc[h], dc[h + 1]}) occupy 16 contiguous bytes in the exact same 32-byte L1D line,
 // halving L1D footprint vs 32 KiB direct-mapped while eliminating 2-way conflict thrashing.
 #define DISPATCH_CACHE_WAYS        2u
 #define DISPATCH_CACHE_SIZE        2048u
 #define DISPATCH_CACHE_MASK        (DISPATCH_CACHE_SIZE - 1u)
-#define DISPATCH_CACHE_WORKER_SIZE 1024u
+#define DISPATCH_CACHE_WORKER_SIZE 512u
 #define DISPATCH_CACHE_WORKER_MASK (DISPATCH_CACHE_WORKER_SIZE - 1u)
 
 // Returns the EVEN base index `h` of the 2-way set {dc[h], dc[h + 1]} (h & 1 == 0 always).
@@ -127,8 +128,19 @@ uint64_t    kernel_current_thread_id(void);
 void        kernel_dump_threads(const char *prefix);
 uint64_t    kernel_heap_size(void);
 void        kernel_stop_threads(void);
+void        kernel_signal_stop_threads(void);
+void        kernel_stop_threads_bounded(uint64_t timeout_ns);
 void        kernel_yield_to_urgent(uint64_t max_ns);
 void        rt_unwind_point(void);
 bool        kernel_main_finished(void);
 void        kernel_invalidate_dcache_addr(uint32_t addr32);
 void        setjmp_thread_exit(uint64_t tid);
+void        kernel_notify_stage_loading(void);
+bool        kernel_has_stage_load_hint(void);
+void        kernel_notify_ui_loading(void);
+void        kernel_note_ui_io_activity(void);
+void        kernel_pin_appjob_worker(KThread *t, uint32_t sw_mask, int wiiu_prio);
+// Exported under kernel_espresso_memset_zero() so rt_rpl_stub.c (which includes kernel.h
+// and defines its own static espresso_memset_zero(uint8_t *, size_t)) compiles cleanly.
+// Cacheable MEM2 ONLY — NEVER call on uncached memory!
+void        kernel_espresso_memset_zero(void *dst, size_t len);

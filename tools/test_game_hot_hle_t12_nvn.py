@@ -11,6 +11,7 @@ runtime/include/cpu.h and guest_mem.h) and runs Unicorn UC_ARCH_ARM64 directly o
   5. 0x0166d670: Field prop/model draw-list submission loop (hoisted 0x029dad00 align + custom vtable fallback, 0x029d9dc0, 0x01661000, CallCommands vs 0x02953320)
   6. 0x029a6380: sead::GraphicsContext::apply (all 36 blr NVN state & cmdbuf calls, exact stack state objects & float bits)
 """
+import os
 import ctypes
 import random
 import struct
@@ -35,10 +36,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -1200,6 +1198,676 @@ def test_029a6380_graphics_context_apply(r: DualRunner) -> int:
     return passed
 
 
+DIRECT_HARNESS_C = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "rt.h"
+#include "nvn.h"
+#include "game_hot_hle_t12_nvn.h"
+
+uint8_t *g_guest_base = NULL;
+uint8_t *g_guest_arena = NULL;
+size_t   g_guest_arena_size = 0;
+
+typedef struct DirectEvent {
+    uint32_t kind;   // 1=BindBlend, 2=BindColor, 3=SetBlendColor, 4=BindCMask, 5=BindDS,
+                     // 6=SetStValMask, 7=SetStMask, 8=SetStRef, 9=BindPoly, 10=SetPolyOff,
+                     // 11=SetDepthClamp, 12=BindTex, 13=BindUBO, 14=CallCmd, 15=SetRT,
+                     // 16=SetREn, 17=Barrier, 18=DrawInst, 19=rt_dispatch
+    uint32_t a0;
+    uint32_t a1;
+    uint64_t a2;
+    uint64_t a3;
+    uint8_t  snap[16];
+} DirectEvent;
+
+static DirectEvent s_ev[512];
+static uint32_t    s_ev_cnt = 0u;
+static uint32_t    s_state_builder_calls = 0u;
+static uint32_t    s_pure_helper_calls = 0u;
+static uint32_t    s_rt_dispatch_calls = 0u;
+static uint64_t    s_next_va = 0x00900000ull;
+static uint32_t    s_enable_fake_cbx = 0u;
+static uint32_t    s_al_smp_calls = 0u;
+static uint32_t    s_al_smp_last_n = 0u;
+static uint8_t     s_fake_cbx_buf[64];
+
+NvnCmdBufEx *nvn_resolve_cbx(const uint8_t *mem, uint32_t cmdbuf_va) {
+    (void)mem; (void)cmdbuf_va;
+    return s_enable_fake_cbx ? (NvnCmdBufEx *)(void *)s_fake_cbx_buf : NULL;
+}
+
+int t22_try_active_list_smp(
+    Cpu *c, uint32_t self_va, uint32_t draw_ctx_va,
+    const uint32_t *nodes, uint32_t n_active, uint32_t pass_idx,
+    void (*exec_slice_fn)(Cpu *c, uint32_t self_va, uint32_t draw_ctx_va,
+                          const uint32_t *nodes, uint32_t lo, uint32_t hi,
+                          uint32_t pass_idx)) {
+    (void)c; (void)self_va; (void)draw_ctx_va; (void)nodes; (void)pass_idx; (void)exec_slice_fn;
+    s_al_smp_calls++;
+    s_al_smp_last_n = n_active;
+    return 1;
+}
+
+typedef struct RegProc {
+    uint64_t va;
+    HostFn   fn;
+    const char *name;
+} RegProc;
+static RegProc  s_procs[64];
+static uint32_t s_proc_cnt = 0u;
+
+static void push_ev(uint32_t kind, uint32_t a0, uint32_t a1, uint64_t a2, uint64_t a3,
+                    const void *snap, size_t snap_n) {
+    if (s_ev_cnt >= 512u) return;
+    DirectEvent *e = &s_ev[s_ev_cnt++];
+    memset(e, 0, sizeof(*e));
+    e->kind = kind; e->a0 = a0; e->a1 = a1; e->a2 = a2; e->a3 = a3;
+    if (snap && snap_n > 0u) {
+        if (snap_n > 16u) snap_n = 16u;
+        memcpy(e->snap, snap, snap_n);
+    }
+}
+
+uint64_t hle_register(const char *name, HostFn fn) {
+    for (uint32_t i = 0u; i < s_proc_cnt; i++) {
+        if (strcmp(s_procs[i].name, name) == 0) return s_procs[i].va;
+    }
+    uint64_t va = s_next_va;
+    s_next_va += 0x10ull;
+    if (s_proc_cnt < 64u) {
+        s_procs[s_proc_cnt].va = va;
+        s_procs[s_proc_cnt].fn = fn;
+        s_procs[s_proc_cnt].name = name;
+        s_proc_cnt++;
+    }
+    return va;
+}
+
+void hle_override(uint64_t pc, HostFn fn, const char *name) {
+    (void)pc; (void)fn; (void)name;
+}
+
+uint64_t ldx32(Cpu *c, uint64_t a) {
+    uint32_t v = le_ld32(c->mem + (uint32_t)a);
+    c->excl_addr = a;
+    c->excl_val = v;
+    return v;
+}
+
+uint32_t stx32(Cpu *c, uint64_t a, uint64_t v) {
+    if (c->excl_addr != a) return 1u;
+    c->excl_addr = ~0ull;
+    le_st32(c->mem + (uint32_t)a, (uint32_t)v);
+    return 0u;
+}
+
+// Exact objects.c state-builder & pure-helper semantics for fallback differential check
+void hle_nvnBlendStateSetDefaults(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    p[0]=0; p[1]=2; p[2]=1; p[3]=2; p[4]=1; p[5]=1; p[6]=1; p[7]=0;
+}
+void hle_nvnBlendStateSetBlendTarget(Cpu *c) {
+    s_state_builder_calls++;
+    c->mem[(uint32_t)c->x[0] + 0u] = (uint8_t)c->x[1];
+}
+void hle_nvnBlendStateSetBlendFunc(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    p[1]=(uint8_t)c->x[1]; p[2]=(uint8_t)c->x[2]; p[3]=(uint8_t)c->x[3]; p[4]=(uint8_t)c->x[4];
+}
+void hle_nvnBlendStateSetBlendEquation(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    p[5]=(uint8_t)c->x[1]; p[6]=(uint8_t)c->x[2];
+}
+void hle_nvnColorStateSetDefaults(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    p[0]=0; p[1]=3; p[2]=8; p[3]=0;
+}
+void hle_nvnColorStateSetBlendEnable(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    uint8_t bit = (uint8_t)(1u << (c->x[1] & 7u));
+    p[0] = c->x[2] ? (uint8_t)(p[0] | bit) : (uint8_t)(p[0] & ~bit);
+}
+void hle_nvnColorStateSetLogicOp(Cpu *c) {
+    s_state_builder_calls++;
+    c->mem[(uint32_t)c->x[0] + 1u] = (uint8_t)c->x[1];
+}
+void hle_nvnChannelMaskStateSetChannelMask(Cpu *c) {
+    s_state_builder_calls++;
+    int t = (int)c->x[1] & 7;
+    uint32_t m = (c->x[2]?1u:0u)|(c->x[3]?2u:0u)|(c->x[4]?4u:0u)|(c->x[5]?8u:0u);
+    uint32_t v = le_ld32(c->mem + (uint32_t)c->x[0]);
+    le_st32(c->mem + (uint32_t)c->x[0], (v & ~(0xfu << (t * 4))) | (m << (t * 4)));
+}
+void hle_nvnDepthStencilStateSetDepthTestEnable(Cpu *c)   { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+0u] = (uint8_t)c->x[1]; }
+void hle_nvnDepthStencilStateSetDepthWriteEnable(Cpu *c)  { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+1u] = (uint8_t)c->x[1]; }
+void hle_nvnDepthStencilStateSetDepthFunc(Cpu *c)         { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+2u] = (uint8_t)c->x[1]; }
+void hle_nvnDepthStencilStateSetStencilTestEnable(Cpu *c) { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+3u] = (uint8_t)c->x[1]; }
+void hle_nvnDepthStencilStateSetStencilFunc(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    uint8_t d4 = p[4];
+    int f = (int)c->x[1];
+    if (f & 1) d4 = (uint8_t)((d4 & 0xf0u) | ((uint8_t)c->x[2] & 0x0fu));
+    if (f & 2) d4 = (uint8_t)((d4 & 0x0fu) | (((uint8_t)c->x[2] & 0x0fu) << 4));
+    p[4] = d4;
+}
+void hle_nvnDepthStencilStateSetStencilOp(Cpu *c) {
+    s_state_builder_calls++;
+    uint8_t *p = c->mem + (uint32_t)c->x[0];
+    int f = (int)c->x[1];
+    uint32_t ops = (uint32_t)((c->x[2]&0xfu)|((c->x[3]&0xfu)<<4)|((c->x[4]&0xfu)<<8));
+    uint32_t pk = (uint32_t)p[5] | ((uint32_t)p[6]<<8) | ((uint32_t)p[7]<<16);
+    if (f & 1) pk = (pk & ~0xfffu) | ops;
+    if (f & 2) pk = (pk & 0xfffu) | (ops << 12);
+    p[5]=(uint8_t)(pk&0xffu); p[6]=(uint8_t)((pk>>8)&0xffu); p[7]=(uint8_t)((pk>>16)&0xffu);
+}
+void hle_nvnPolygonStateSetCullFace(Cpu *c)             { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+0u] = (uint8_t)c->x[1]; }
+void hle_nvnPolygonStateSetFrontFace(Cpu *c)            { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+1u] = (uint8_t)c->x[1]; }
+void hle_nvnPolygonStateSetPolygonMode(Cpu *c)          { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+2u] = (uint8_t)c->x[1]; }
+void hle_nvnPolygonStateSetPolygonOffsetEnables(Cpu *c) { s_state_builder_calls++; c->mem[(uint32_t)c->x[0]+3u] = (uint8_t)c->x[1]; }
+
+void hle_nvnDeviceGetTextureHandle(Cpu *c) {
+    s_pure_helper_calls++;
+    c->x[0] = (c->x[1] & 0xfffffull) | ((c->x[2] & 0xfffull) << 20);
+}
+void hle_nvnBufferGetAddress(Cpu *c) {
+    s_pure_helper_calls++;
+    c->x[0] = le_ld64(c->mem + (uint32_t)c->x[0]);
+}
+void hle_nvnTextureViewSetFormat(Cpu *c) {
+    s_pure_helper_calls++;
+    uint32_t a = (uint32_t)c->x[0];
+    le_st32(c->mem + a, le_ld32(c->mem + a) | 4u);
+    le_st32(c->mem + a + 0xcu, (uint32_t)c->x[1]);
+}
+
+// Command buffer recording loggers (capturing exact guest state bytes!)
+void hle_nvnCommandBufferBindBlendState(Cpu *c) {
+    push_ev(1u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, c->mem + (uint32_t)c->x[1], 8u);
+}
+void hle_nvnCommandBufferBindColorState(Cpu *c) {
+    push_ev(2u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, c->mem + (uint32_t)c->x[1], 4u);
+}
+void hle_nvnCommandBufferSetBlendColor(Cpu *c) {
+    push_ev(3u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, c->mem + (uint32_t)c->x[1], 16u);
+}
+void hle_nvnCommandBufferBindChannelMaskState(Cpu *c) {
+    push_ev(4u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, c->mem + (uint32_t)c->x[1], 4u);
+}
+void hle_nvnCommandBufferBindDepthStencilState(Cpu *c) {
+    push_ev(5u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, c->mem + (uint32_t)c->x[1], 8u);
+}
+void hle_nvnCommandBufferSetStencilValueMask(Cpu *c) {
+    push_ev(6u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], 0, NULL, 0u);
+}
+void hle_nvnCommandBufferSetStencilMask(Cpu *c) {
+    push_ev(7u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], 0, NULL, 0u);
+}
+void hle_nvnCommandBufferSetStencilRef(Cpu *c) {
+    push_ev(8u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], 0, NULL, 0u);
+}
+void hle_nvnCommandBufferBindPolygonState(Cpu *c) {
+    push_ev(9u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, c->mem + (uint32_t)c->x[1], 4u);
+}
+void hle_nvnCommandBufferSetPolygonOffsetClamp(Cpu *c) {
+    uint32_t f[3];
+    memcpy(&f[0], &c->v[0], 4u); memcpy(&f[1], &c->v[1], 4u); memcpy(&f[2], &c->v[2], 4u);
+    push_ev(10u, (uint32_t)c->x[0], 0u, 0, 0, f, 12u);
+}
+void hle_nvnCommandBufferSetDepthClamp(Cpu *c) {
+    push_ev(11u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, NULL, 0u);
+}
+void hle_nvnCommandBufferBindTexture(Cpu *c) {
+    push_ev(12u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], c->x[3], NULL, 0u);
+}
+void hle_nvnCommandBufferBindUniformBuffer(Cpu *c) {
+    push_ev(13u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], (c->x[3] << 32) | (c->x[4] & 0xffffffffull), NULL, 0u);
+}
+void hle_nvnCommandBufferCallCommands(Cpu *c) {
+    uint64_t hval = le_ld64(c->mem + (uint32_t)c->x[2]);
+    push_ev(14u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], hval, NULL, 0u);
+}
+void hle_nvnCommandBufferSetRenderTargets(Cpu *c) {
+    uint64_t c0 = (c->x[1] > 0u) ? le_ld64(c->mem + (uint32_t)c->x[2]) : 0ull;
+    uint64_t v0 = (c->x[1] > 0u) ? le_ld64(c->mem + (uint32_t)c->x[3]) : 0ull;
+    push_ev(15u, (uint32_t)c->x[0], (uint32_t)c->x[1], c0, c->x[4],
+            (v0 != 0ull) ? (c->mem + (uint32_t)v0) : NULL, (v0 != 0ull) ? 16u : 0u);
+}
+void hle_nvnCommandBufferSetRenderEnable(Cpu *c) {
+    push_ev(16u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, NULL, 0u);
+}
+void hle_nvnCommandBufferBarrier(Cpu *c) {
+    push_ev(17u, (uint32_t)c->x[0], (uint32_t)c->x[1], 0, 0, NULL, 0u);
+}
+void hle_nvnCommandBufferDrawElementsInstanced(Cpu *c) {
+    push_ev(18u, (uint32_t)c->x[0], (uint32_t)c->x[1], c->x[2], c->x[3], NULL, 0u);
+}
+
+// Hooked VA convention: original VA + 0x100000 -> forwards to exact underlying fn + bumps s_rt_dispatch_calls!
+void rt_dispatch(Cpu *c) {
+    s_rt_dispatch_calls++;
+    uint64_t pc = c->pc;
+    uint64_t orig = (pc >= 0x00a00000ull && pc < 0x00b00000ull) ? (pc - 0x00100000ull) : pc;
+    for (uint32_t i = 0u; i < s_proc_cnt; i++) {
+        if (s_procs[i].va == orig) {
+            s_procs[i].fn(c);
+            return;
+        }
+    }
+    push_ev(19u, (uint32_t)pc, (uint32_t)c->x[0], c->x[1], c->x[2], NULL, 0u);
+}
+
+void test_dir_init(void) {
+    s_proc_cnt = 0u;
+    s_next_va = 0x00900000ull;
+    game_hot_hle_t12_nvn_register();
+}
+
+uint64_t test_dir_get_proc_va(const char *name) {
+    for (uint32_t i = 0u; i < s_proc_cnt; i++) {
+        if (strcmp(s_procs[i].name, name) == 0) return s_procs[i].va;
+    }
+    return 0ull;
+}
+
+void test_dir_reset_log(void) {
+    s_ev_cnt = 0u;
+    s_state_builder_calls = 0u;
+    s_pure_helper_calls = 0u;
+    s_rt_dispatch_calls = 0u;
+    s_al_smp_calls = 0u;
+    s_al_smp_last_n = 0u;
+}
+
+void test_dir_set_fake_cbx(uint32_t en) { s_enable_fake_cbx = en; }
+uint32_t test_dir_al_smp_calls(void) { return s_al_smp_calls; }
+uint32_t test_dir_al_smp_last_n(void) { return s_al_smp_last_n; }
+
+uint32_t test_dir_ev_count(void) { return s_ev_cnt; }
+uint32_t test_dir_builder_calls(void) { return s_state_builder_calls; }
+uint32_t test_dir_pure_calls(void) { return s_pure_helper_calls; }
+uint32_t test_dir_dispatch_calls(void) { return s_rt_dispatch_calls; }
+const DirectEvent *test_dir_events(void) { return s_ev; }
+
+int test_dir_invoke(uint32_t pc, Cpu *c) {
+    uint32_t n = 0u;
+    const GameHotHleEntry *e = game_hot_hle_t12_nvn_entries(&n);
+    for (uint32_t i = 0u; i < n; i++) {
+        if (e[i].guest_pc == pc) {
+            g_guest_base = c->mem;
+            e[i].fn(c);
+            return 1;
+        }
+    }
+    return 0;
+}
+"""
+
+
+class DirectEvent(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_uint32),
+        ("a0", ctypes.c_uint32),
+        ("a1", ctypes.c_uint32),
+        ("a2", ctypes.c_uint64),
+        ("a3", ctypes.c_uint64),
+        ("snap", ctypes.c_uint8 * 16),
+    ]
+
+
+def test_direct_c_runtime_fast_paths(tmpdir: Path, main_img: bytes) -> int:
+    """Compile game_hot_hle_t12_nvn.c WITHOUT GAME_HOT_HLE_STANDALONE and verify all
+    inlined state builders, inlined pure NVN helpers, hoisted UBO/tex loops, and hook fallbacks."""
+    harness_c = tmpdir / "direct_harness.c"
+    harness_c.write_text(DIRECT_HARNESS_C)
+    wrap_c = tmpdir / "direct_wrap.c"
+    wrap_c.write_text(
+        '#include "rt.h"\n'
+        '#ifdef __APPLE__\n'
+        '#undef ACNH_HOT\n'
+        '#define ACNH_HOT\n'
+        '#endif\n'
+        f'#include "{ROOT / "runtime" / "hle" / "game_hot_hle_t12_nvn.c"}"\n'
+    )
+    so_path = tmpdir / "libt12nvn_direct.so"
+    cmd = [
+        "cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-sign-compare",
+        f"-I{ROOT / 'runtime' / 'include'}",
+        f"-I{ROOT / 'runtime' / 'nvn'}",
+        str(wrap_c),
+        str(harness_c),
+        "-o", str(so_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Non-standalone direct-C compile failed:\n{res.stdout}\n{res.stderr}")
+
+    lib = ctypes.CDLL(str(so_path))
+    lib.test_dir_init.argtypes = []
+    lib.test_dir_get_proc_va.argtypes = [ctypes.c_char_p]
+    lib.test_dir_get_proc_va.restype = ctypes.c_uint64
+    lib.test_dir_reset_log.argtypes = []
+    lib.test_dir_ev_count.restype = ctypes.c_uint32
+    lib.test_dir_builder_calls.restype = ctypes.c_uint32
+    lib.test_dir_pure_calls.restype = ctypes.c_uint32
+    lib.test_dir_dispatch_calls.restype = ctypes.c_uint32
+    lib.test_dir_events.restype = ctypes.POINTER(DirectEvent)
+    lib.test_dir_invoke.argtypes = [ctypes.c_uint32, ctypes.POINTER(Cpu)]
+    lib.test_dir_invoke.restype = ctypes.c_int
+    lib.test_dir_set_fake_cbx.argtypes = [ctypes.c_uint32]
+    lib.test_dir_al_smp_calls.restype = ctypes.c_uint32
+    lib.test_dir_al_smp_last_n.restype = ctypes.c_uint32
+
+    lib.test_dir_init()
+    arena = (ctypes.c_uint8 * ARENA_SIZE)()
+    base = ctypes.addressof(arena)
+    ctypes.memmove(base + MAIN_BASE, main_img, len(main_img))
+
+    def w8(va, v):  ctypes.c_uint8.from_address(base + va).value = v & 0xFF
+    def w16(va, v): ctypes.memmove(base + va, struct.pack("<H", v & 0xFFFF), 2)
+    def w32(va, v): ctypes.memmove(base + va, struct.pack("<I", v & 0xFFFFFFFF), 4)
+    def w64(va, v): ctypes.memmove(base + va, struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF), 8)
+    def r32(va):    return struct.unpack("<I", ctypes.string_at(base + va, 4))[0]
+
+    # Populate all NVN BSS slots with registered direct VAs (including BufferGetAddress & DrawElementsInstanced)
+    extra_slots = dict(NVN_SLOTS)
+    extra_slots["nvnBufferGetAddress"] = struct.unpack_from("<Q", main_img, 0x042e7890 - MAIN_BASE)[0]
+    extra_slots["nvnCommandBufferDrawElementsInstanced"] = struct.unpack_from("<Q", main_img, 0x04317b50 - MAIN_BASE)[0]
+    proc_vas = {}
+    for name, bss_va in extra_slots.items():
+        va = lib.test_dir_get_proc_va(name.encode())
+        assert va != 0, f"Missing registered NVN proc: {name}"
+        proc_vas[name] = va
+        w64(bss_va, va)
+
+    def run_fn(pc, args):
+        lib.test_dir_reset_log()
+        cpu = Cpu()
+        cpu.mem = base
+        cpu.sp = STACK_BASE + STACK_SIZE - 0x400
+        cpu.x[30] = RET_LR
+        for i, a in enumerate(args):
+            cpu.x[i] = a
+        assert lib.test_dir_invoke(pc, ctypes.byref(cpu)) == 1
+        assert cpu.sp == STACK_BASE + STACK_SIZE - 0x400
+        assert cpu.x[30] == RET_LR
+        n = lib.test_dir_ev_count()
+        evs = lib.test_dir_events()
+        out = [
+            (evs[i].kind, evs[i].a0, evs[i].a1, evs[i].a2, evs[i].a3, bytes(evs[i].snap))
+            for i in range(n)
+        ]
+        return out, lib.test_dir_builder_calls(), lib.test_dir_pure_calls(), lib.test_dir_dispatch_calls()
+
+    passed = 0
+    rng = random.Random(0xD1EC7001)
+
+    # A. 0x029a6380: Inlined 17 state builders vs hooked fallback (exact byte parity!)
+    ctx_va = HEAP_BASE + 0x1000
+    dctx_va = HEAP_BASE + 0x2000
+    cmdbuf_va = HEAP_BASE + 0x2400
+    w64(dctx_va + 0xc0, cmdbuf_va)
+    state_builders = [
+        "nvnBlendStateSetDefaults", "nvnColorStateSetDefaults",
+        "nvnChannelMaskStateSetChannelMask",
+        "nvnDepthStencilStateSetDepthTestEnable",
+        "nvnPolygonStateSetCullFace",
+    ]
+    for ci in range(12):
+        bm = [0, 0xFF, 0x55, 0x01][ci] if ci < 4 else rng.randint(0, 0x1FF)
+        w8(ctx_va + 0x00, rng.randint(0, 1))
+        w8(ctx_va + 0x01, rng.randint(0, 1))
+        w8(ctx_va + 0x03, ci & 1)
+        w32(ctx_va + 0x04, bm)
+        for j in range(4):
+            w32(ctx_va + 0x08 + j * 4, rng.getrandbits(32))
+        w32(ctx_va + 0x1c, rng.getrandbits(32))
+        w32(ctx_va + 0x20, rng.randint(0, 255))
+        w32(ctx_va + 0x24, rng.randint(0, 255))
+        for t in range(8):
+            for off in range(6):
+                w8(ctx_va + t * 6 + 0x28 + off, rng.randint(0, 20))
+        for off in (0x58, 0x5c, 0x60):
+            w32(ctx_va + off, rng.getrandbits(32))
+        w8(ctx_va + 0x64, rng.randint(1, 8))
+        w8(ctx_va + 0x65, rng.randint(0, 2))
+        w8(ctx_va + 0x67, rng.randint(0, 7))
+        w8(ctx_va + 0x68, rng.randint(0, 7))
+        w8(ctx_va + 0x69, rng.randint(0, 7))
+        w8(ctx_va + 0x6a, rng.randint(1, 8))
+        w8(ctx_va + 0x6b, rng.randint(0, 2))
+        w8(ctx_va + 0x6d, rng.randint(0, 3))
+        w8(ctx_va + 0x6e, rng.randint(0, 1))
+
+        # 1) Unhooked fast path -> 0 state-builder calls, 0 rt_dispatch calls!
+        ev_fast, b_fast, _, d_fast = run_fn(0x029a6380, (ctx_va, dctx_va))
+        assert b_fast == 0 and d_fast == 0, f"Expected 0 builder/dispatch calls, got {b_fast}/{d_fast}"
+
+        # 2) Hook one builder per group -> forces exact fallback calls via rt_dispatch!
+        for sb in state_builders:
+            w64(extra_slots[sb], proc_vas[sb] + 0x100000)
+        ev_slow, b_slow, _, d_slow = run_fn(0x029a6380, (ctx_va, dctx_va))
+        for sb in state_builders:
+            w64(extra_slots[sb], proc_vas[sb])
+        assert b_slow >= 16 and d_slow >= 5, f"Hooked fallback did not execute: b={b_slow}, d={d_slow}"
+        assert ev_fast == ev_slow, f"0x029a6380 direct-C vs hooked mismatch on case {ci}!\nFAST={ev_fast}\nSLOW={ev_slow}"
+        passed += 1
+
+    # B. 0x029ca700: Inlined nvnDeviceGetTextureHandle + direct BindTexture + hook fallback
+    drv_va = HEAP_BASE + 0x5800
+    slots_va = HEAP_BASE + 0x6000
+    w64(BSS_AGL_DRIVER, drv_va)
+    w16(drv_va + 0x3da, 0)
+    w32(drv_va + 0x368, 8)
+    w64(drv_va + 0x370, slots_va)
+    w32(drv_va + 0x5c8, 0)
+    tex_slot_va = HEAP_BASE + 0x3000
+    smp_slot_va = HEAP_BASE + 0x3010
+    loc_va = HEAP_BASE + 0x3200
+    w32(tex_slot_va, 0x12345)   # tex_id
+    w16(smp_slot_va, 0x2ab)     # smp_id
+    w8(loc_va + 0, 1)           # VS=1
+    w8(loc_va + 1, 2)           # FS=2
+    w8(loc_va + 2, 0xFF)        # GS=-1
+    w8(loc_va + 3, 4)           # CS=4
+    ev_fast, _, p_fast, d_fast = run_fn(0x029ca700, (drv_va, dctx_va, loc_va, tex_slot_va, smp_slot_va))
+    assert p_fast == 0 and d_fast == 0
+    expected_handle = (0x12345 & 0xFFFFF) | ((0x2ab & 0xFFF) << 20)
+    assert len(ev_fast) == 3 and [(e[0], e[2], e[3], e[4]) for e in ev_fast] == [
+        (12, 0, 1, expected_handle),
+        (12, 1, 2, expected_handle),
+        (12, 5, 4, expected_handle),
+    ]
+    # Hook nvnDeviceGetTextureHandle -> must fall back via rt_dispatch (with dev_mgr populated)
+    dev_mgr_va = HEAP_BASE + 0x3400
+    w64(BSS_DEV_MGR, dev_mgr_va)
+    w64(dev_mgr_va + 0x30, 0x0640AAAA)
+    w64(extra_slots["nvnDeviceGetTextureHandle"], proc_vas["nvnDeviceGetTextureHandle"] + 0x100000)
+    ev_slow, _, p_slow, d_slow = run_fn(0x029ca700, (drv_va, dctx_va, loc_va, tex_slot_va, smp_slot_va))
+    w64(extra_slots["nvnDeviceGetTextureHandle"], proc_vas["nvnDeviceGetTextureHandle"])
+    assert p_slow == 1 and d_slow == 1 and ev_fast == ev_slow
+    passed += 1
+
+    # C. 0x01661000: Hoisted t12_bind_ubo4_direct + hook fallback
+    ubo_va = HEAP_BASE + 0x4000
+    gpu_ptr_va = HEAP_BASE + 0x4200
+    uloc_va = HEAP_BASE + 0x4400
+    w64(ubo_va + 0x00, STD_UBO_VTABLE)
+    w64(gpu_ptr_va, 0x123400000)
+    w8(uloc_va + 0, 0)          # VS=0
+    w8(uloc_va + 1, 3)          # FS=3
+    w8(uloc_va + 2, 0xFF)       # GS=-1
+    w8(uloc_va + 3, 5)          # CS=5
+    ev_fast, _, p_fast, d_fast = run_fn(0x01661000, (ubo_va, dctx_va, gpu_ptr_va, uloc_va, 0x40, 0x100))
+    assert p_fast == 0 and d_fast == 0 and len(ev_fast) == 3
+    assert [(e[0], e[1], e[2], e[3], e[4]) for e in ev_fast] == [
+        (13, cmdbuf_va, 0, 0, ((0x123400040 & 0xFFFFFFFF) << 32) | 0x100),
+        (13, cmdbuf_va, 1, 3, ((0x123400040 & 0xFFFFFFFF) << 32) | 0x100),
+        (13, cmdbuf_va, 5, 5, ((0x123400040 & 0xFFFFFFFF) << 32) | 0x100),
+    ]
+    # Hook nvnCommandBufferBindUniformBuffer -> fallback via rt_dispatch produces identical events
+    w64(extra_slots["nvnCommandBufferBindUniformBuffer"], proc_vas["nvnCommandBufferBindUniformBuffer"] + 0x100000)
+    ev_slow, _, _, d_slow = run_fn(0x01661000, (ubo_va, dctx_va, gpu_ptr_va, uloc_va, 0x40, 0x100))
+    w64(extra_slots["nvnCommandBufferBindUniformBuffer"], proc_vas["nvnCommandBufferBindUniformBuffer"])
+    assert d_slow == 3 and ev_fast == ev_slow
+    passed += 1
+
+    # D. 0x029d03f0: Inlined nvnTextureViewSetFormat + direct SetRenderTargets + hook fallback
+    rb_va = HEAP_BASE + 0x5000
+    ct_va = HEAP_BASE + 0x5200
+    w64(slots_va + 2 * 32 + 0x18, 0x06407777)
+    w64(rb_va + 0x20, ct_va)
+    for k in range(1, 8):
+        w64(rb_va + 0x20 + k * 8, 0)
+    w64(rb_va + 0x60, 0)          # no depth target
+    w32(ct_va + 0x58, 2)          # slot_id = 2
+    w16(ct_va + 0xa0, 0x1d)       # triggers nvnTextureViewSetFormat(tv, 0x38) when flags16 & 1
+    w32(ct_va + 0xa8 + 0x00, 0x10)
+    w32(ct_va + 0xa8 + 0x0c, 0x00)
+    w32(ct_va + 0xd0, 0)          # clean dirty flag
+    ev_fast, _, p_fast, d_fast = run_fn(0x029d03f0, (rb_va, dctx_va, 1))
+    assert p_fast == 0 and d_fast == 0
+    assert len(ev_fast) == 1 and ev_fast[0][0] == 15 and ev_fast[0][2] == 1 and ev_fast[0][3] == 0x06407777
+    snap_v0, _, _, snap_fmt = struct.unpack("<4I", ev_fast[0][5])
+    assert snap_v0 == 0x14 and snap_fmt == 0x38
+    # Hook nvnTextureViewSetFormat -> fallback produces identical view snapshot & SetRenderTargets
+    w64(extra_slots["nvnTextureViewSetFormat"], proc_vas["nvnTextureViewSetFormat"] + 0x100000)
+    ev_slow, _, p_slow, d_slow = run_fn(0x029d03f0, (rb_va, dctx_va, 1))
+    w64(extra_slots["nvnTextureViewSetFormat"], proc_vas["nvnTextureViewSetFormat"])
+    assert p_slow == 1 and d_slow == 1 and ev_fast == ev_slow
+    passed += 1
+
+    # E. 0x0166d670: Hoisted UBO + CallCommands direct loop + hook fallback + 0x02953320 inlined nvnBufferGetAddress
+    self_va  = HEAP_BASE + 0x7000
+    arg_va   = HEAP_BASE + 0x7800
+    arg0_va  = HEAP_BASE + 0x7900
+    arg1_va  = HEAP_BASE + 0x7a00
+    p10_va   = HEAP_BASE + 0x7b00
+    ul_base  = HEAP_BASE + 0x7c00
+    list_va  = HEAP_BASE + 0x8000
+    node_va  = HEAP_BASE + 0x8100
+    mmgr_va  = HEAP_BASE + 0x8400
+    marr_va  = HEAP_BASE + 0x8a00
+    last_va  = HEAP_BASE + 0x8c00
+    smgr_va  = HEAP_BASE + 0x9000
+    dl_va    = HEAP_BASE + 0xa000
+    w64(arg_va + 0x00, arg0_va)
+    w64(arg_va + 0x08, arg1_va)
+    w64(arg_va + 0x10, p10_va)
+    w32(arg_va + 0x18, 0)         # shape_idx = 0
+    w64(arg0_va + 0x18, dctx_va)
+    w8(arg0_va + 0x21, 4)         # pass_idx = 4
+    w8(arg0_va + 0x36, 0x20)      # bit 5 -> use CallCommands fast path!
+    w16(arg1_va + 0x16, 0)        # mat_idx = 0
+    w64(arg1_va + 0x20, smgr_va)
+    w64(smgr_va + 0xe10, dl_va)
+    w64(dl_va + 0x250, 0xCAFEBABE11223344)
+    w8(dl_va + 0x258, 1)          # display list valid!
+    w64(p10_va + 0x08, ul_base)
+    w8(ul_base + 0xa0 + 0, 2)     # VS=2
+    w8(ul_base + 0xa0 + 1, 0xFF)
+    w8(ul_base + 0xa0 + 2, 0xFF)
+    w8(ul_base + 0xa0 + 3, 0xFF)
+    w32(mmgr_va + 0x498, 1)
+    w64(mmgr_va + 0x4a0, marr_va)
+    w8(marr_va + 4, 0)
+    w64(marr_va + 8 + 4 * 16 + 8, 0)  # no tex locs
+    w64(self_va + 0x4e8, STD_UBO_VTABLE)
+    w32(self_va + 0x518, 0x80)    # ubo_size = 0x80
+    w8(self_va + 0x521, 1)
+    w16(self_va + 0x522, 2)
+    w64(self_va + 0x558, 0x200000000)
+    w64(list_va + 0x08, node_va + 0x10)
+    w32(list_va + 0x14, 0x10)
+    w32(node_va + 0x00, 3)        # node_idx = 3 -> x28 = 2*1 + 3 = 5 -> offset = 5*0x100 = 0x500
+    w64(node_va + 0x10 + 8, list_va)  # next = list sentinel
+    ev_fast, _, p_fast, d_fast = run_fn(0x0166d670, (self_va, arg_va, list_va, mmgr_va, last_va))
+    assert p_fast == 0 and d_fast == 0 and len(ev_fast) == 2
+    assert ev_fast[0][0] == 13 and ev_fast[0][1] == cmdbuf_va and ev_fast[0][2] == 0 and ev_fast[0][3] == 2
+    assert (ev_fast[0][4] >> 32) == 0x500 and (ev_fast[0][4] & 0xFFFFFFFF) == 0x80
+    assert ev_fast[1][0] == 14 and ev_fast[1][1] == cmdbuf_va and ev_fast[1][2] == 1 and ev_fast[1][4] == 0xCAFEBABE11223344
+    # Hook nvnCommandBufferCallCommands -> fallback produces identical events
+    w64(extra_slots["nvnCommandBufferCallCommands"], proc_vas["nvnCommandBufferCallCommands"] + 0x100000)
+    ev_slow, _, _, d_slow = run_fn(0x0166d670, (self_va, arg_va, list_va, mmgr_va, last_va))
+    w64(extra_slots["nvnCommandBufferCallCommands"], proc_vas["nvnCommandBufferCallCommands"])
+    assert d_slow == 1 and ev_fast == ev_slow
+    passed += 1
+
+    # F. 0x0166d670 slow-draw path (0x02953320): inlined nvnBufferGetAddress + DrawElementsInstanced + hook fallback
+    s8_va    = HEAP_BASE + 0xb000
+    mesh_va  = HEAP_BASE + 0xb200
+    sub_arr  = HEAP_BASE + 0xb300
+    ibuf_obj = HEAP_BASE + 0xb400
+    ibuf_nvn = HEAP_BASE + 0xb500
+    w8(arg0_va + 0x36, 0x00)      # disable CallCommands -> enters t12_call_02953320!
+    w64(smgr_va + 0x08, s8_va)
+    w64(s8_va + 0x18, mesh_va)
+    w64(mesh_va + 0x00, sub_arr)
+    w32(sub_arr + 0x00, 0x40)        # first_off = 0x40
+    w32(sub_arr + 0x04, 36)          # last_cnt = 36
+    w64(mesh_va + 0x10, ibuf_obj)
+    w64(ibuf_obj + 0x08, ibuf_nvn)
+    w64(ibuf_nvn + 0x00, 0x300000000) # GPU base
+    w32(mesh_va + 0x24, 4)           # prim_raw
+    w32(mesh_va + 0x28, 1)           # idx_fmt (shift = 1)
+    w32(mesh_va + 0x30, 0)           # base_vtx
+    w16(mesh_va + 0x34, 1)           # cnt_sm = 1
+    ev_fast, _, p_fast, d_fast = run_fn(0x0166d670, (self_va, arg_va, list_va, mmgr_va, last_va))
+    assert p_fast == 0 and d_fast == 0 and len(ev_fast) == 2 and ev_fast[1][0] == 18
+    assert ev_fast[1][1] == cmdbuf_va and ev_fast[1][4] == 36
+    # Hook nvnBufferGetAddress -> fallback produces identical DrawElementsInstanced
+    w64(extra_slots["nvnBufferGetAddress"], proc_vas["nvnBufferGetAddress"] + 0x100000)
+    ev_slow, _, p_slow, d_slow = run_fn(0x0166d670, (self_va, arg_va, list_va, mmgr_va, last_va))
+    w64(extra_slots["nvnBufferGetAddress"], proc_vas["nvnBufferGetAddress"])
+    assert p_slow == 1 and d_slow == 1 and ev_fast == ev_slow
+    passed += 1
+
+    # G. Wave Q17: 0x0166d670 ActiveList SMP gated strictly on tex_locs_ptr != 0 && n_active >= 64
+    #    (UBO-batched tex_locs_ptr == 0 stays inline even at 80 nodes; tex_locs_ptr != 0 triggers at >= 64!)
+    w8(arg0_va + 0x36, 0x20)      # CallCommands fast path enabled
+    al_nodes_base = HEAP_BASE + 0x20000
+    al_smp_va     = HEAP_BASE + 0x28000
+    al_tlocs_va   = HEAP_BASE + 0x28400
+    w32(al_smp_va + 0xd4, 0)      # clean sampler (dirty == 0)
+    w32(marr_va + 8 + 4 * 16 + 0, 0)  # n_locs = 0 (no extra 0x029d9dc0 call on inline path)
+    for tlocs, n_nodes, want_smp in ((0, 80, 0), (al_tlocs_va, 63, 0), (al_tlocs_va, 64, 1)):
+        w64(marr_va + 8 + 4 * 16 + 8, tlocs)
+        w64(last_va, 0)
+        for ni in range(n_nodes):
+            n_va = al_nodes_base + ni * 0x40
+            w32(n_va + 0x00, ni)
+            w8(n_va + 0x18, 0xFF)
+            w8(n_va + 0x2c, 1)
+            w64(n_va + 0x30, al_smp_va)
+            nxt = (al_nodes_base + (ni + 1) * 0x40 + 0x10) if (ni + 1 < n_nodes) else list_va
+            if ni == 0:
+                w64(list_va + 0x08, n_va + 0x10)
+            w64(n_va + 0x10 + 8, nxt)
+        lib.test_dir_set_fake_cbx(1)
+        run_fn(0x0166d670, (self_va, arg_va, list_va, mmgr_va, last_va))
+        lib.test_dir_set_fake_cbx(0)
+        got_calls = lib.test_dir_al_smp_calls()
+        got_n = lib.test_dir_al_smp_last_n()
+        assert got_calls == want_smp, (
+            f"Wave Q17 ActiveList gate failed for tlocs={hex(tlocs)} n={n_nodes}: "
+            f"calls={got_calls} want={want_smp}"
+        )
+        if want_smp:
+            assert got_n == n_nodes, f"Wave Q17 expected n_active={n_nodes}, got {got_n}"
+    w64(marr_va + 8 + 4 * 16 + 8, 0)
+    passed += 1
+
+    return passed
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="t12_nvn_test_") as td:
         lib = compile_hle_lib(Path(td))
@@ -1227,8 +1895,11 @@ def main():
         c5 = test_029a6380_graphics_context_apply(runner)
         print(f"  [PASS] 0x029a6380 (sead::GraphicsContext::apply):     {c5} cases")
 
-        total = c1 + c2 + c3 + c4 + c5
-        print(f"ALL {total} UNICORN DIFFERENTIAL CASES PASSED (100% BIT-EXACT)!")
+        c6 = test_direct_c_runtime_fast_paths(Path(td), main_img)
+        print(f"  [PASS] Direct-C runtime fast paths + hook fallbacks:  {c6} cases")
+
+        total = c1 + c2 + c3 + c4 + c5 + c6
+        print(f"ALL {total} UNICORN + DIRECT-C RUNTIME CASES PASSED (100% BIT-EXACT)!")
 
 
 if __name__ == "__main__":

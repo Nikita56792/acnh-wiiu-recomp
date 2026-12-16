@@ -21,6 +21,8 @@
 #pragma GCC optimize ("fp-contract=off")
 #endif
 
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -80,9 +82,142 @@ static __attribute__((noinline)) void t16_call(Cpu *c, uint64_t target, uint64_t
 ACNH_ALWAYS_INLINE void t16_call_calc_string_rect(Cpu *c) {
     hle_0290ad70(c);
 }
+
+// Weak fallbacks overridden by strong definitions in game_hot_hle_t38_phive_as.c
+__attribute__((weak)) void hle_game_02668d20(Cpu *c) {
+    t16_call(c, 0x02668d20ull, 0x02664cacull);
+}
+__attribute__((weak)) void hle_game_02660ff0(Cpu *c) {
+    t16_call(c, 0x02660ff0ull, 0x01044000ull);
+}
+__attribute__((weak)) bool acnh_perf_villager_bg_15hz_skip(const uint8_t *mem, uint64_t actor_va,
+                                                           uint32_t mc_flags, bool allow_moving) {
+    (void)mem;
+    (void)actor_va;
+    (void)mc_flags;
+    (void)allow_moving;
+    return false;
+}
+__attribute__((weak)) bool acnh_perf_villager_as_conserved_dt(const uint8_t *mem, uint64_t owner_va,
+                                                              uint32_t mc_flags, float dt,
+                                                              float *out_dt) {
+    (void)mem;
+    (void)owner_va;
+    (void)mc_flags;
+    if (out_dt != NULL) {
+        *out_dt = dt;
+    }
+    return false;
+}
+__attribute__((weak)) uint32_t acnh_perf_get_frame_count32(void) {
+    return 0u;
+}
+ACNH_ALWAYS_INLINE int t16_va_ok(uint64_t va, uint64_t len) {
+#if defined(GUEST_LO) && defined(GUEST_HI)
+    return (va >= GUEST_LO && len <= GUEST_HI && va <= GUEST_HI - len &&
+            (g_guest_arena_size == 0u || (va - GUEST_LO) + len <= (uint64_t)g_guest_arena_size));
+#else
+    return (va >= 0x03200000ull && len <= 0x37800000ull && va <= 0x37800000ull - len);
+#endif
+}
+
+// Wave Q4 (R5): Pure read-only live 3D camera frustum check against agl::lyr::Renderer::layer[0]->+0x78
+// with WorldCurve Z-unshift (0x042d0780 -> +0x78), matching t11.c:225-263. Returns 1 ONLY when
+// provably behind camera or strictly outside a wide lateral frustum margin (fail-safe 0!).
+static int t16_actor_is_off_cam(const uint8_t *m, uint32_t xf32) {
+    if (!t16_va_ok(0x042e8158ull, 8ull)) return 0;
+    uint64_t got_va = m_ld64(m, 0x042e8158u);
+    if (!t16_va_ok(got_va, 8ull)) return 0;
+    uint64_t renderer = m_ld64(m, (uint32_t)got_va);
+    if (!t16_va_ok(renderer, 0x30ull)) return 0;
+    if (m_ld32(m, (uint32_t)renderer + 0x20u) == 0u) return 0;
+    uint64_t layer_arr = m_ld64(m, (uint32_t)renderer + 0x28u);
+    if (!t16_va_ok(layer_arr, 8ull)) return 0;
+    uint64_t layer0 = m_ld64(m, (uint32_t)layer_arr);
+    if (!t16_va_ok(layer0, 0x80ull)) return 0;
+    uint64_t cam = m_ld64(m, (uint32_t)layer0 + 0x78u);
+    if (!t16_va_ok(cam, 0x50ull)) return 0;
+
+    uint32_t c32 = (uint32_t)cam;
+    float px = m_ldf32(m, c32 + 0x38u);
+    float py = m_ldf32(m, c32 + 0x3cu);
+    float pz = m_ldf32(m, c32 + 0x40u);
+    float tx = m_ldf32(m, c32 + 0x44u);
+    float ty = m_ldf32(m, c32 + 0x48u);
+    float tz = m_ldf32(m, c32 + 0x4cu);
+
+    if (t16_va_ok(0x042d0780ull, 8ull)) {
+        uint64_t ms = m_ld64(m, 0x042d0780u);
+        if (t16_va_ok(ms, 8ull)) {
+            uint64_t mgr = m_ld64(m, (uint32_t)ms);
+            if (t16_va_ok(mgr, 0x80ull)) {
+                uint64_t wc = m_ld64(m, (uint32_t)mgr + 0x78u);
+                if (t16_va_ok(wc, 0x40ull) && m_ldf32(m, (uint32_t)wc + 0x3cu) != 0.0f) {
+                    float z_off = m_ldf32(m, (uint32_t)wc + 0x38u);
+                    if (isfinite(z_off)) {
+                        pz -= z_off;
+                        tz -= z_off;
+                    }
+                }
+            }
+        }
+    }
+
+    float ax = m_ldf32(m, xf32 + 0x278u);
+    float ay = m_ldf32(m, xf32 + 0x27cu);
+    float az = m_ldf32(m, xf32 + 0x280u);
+    if (!isfinite(px) || !isfinite(py) || !isfinite(pz) ||
+        !isfinite(tx) || !isfinite(ty) || !isfinite(tz) ||
+        !isfinite(ax) || !isfinite(ay) || !isfinite(az)) {
+        return 0;
+    }
+
+    float fdx = tx - px;
+    float fdy = ty - py;
+    float fdz = tz - pz;
+    float fl2 = (fdx * fdx) + (fdy * fdy) + (fdz * fdz);
+    if (!isfinite(fl2) || fl2 <= 1e-4f) return 0;
+    float inv_fl = 1.0f / sqrtf(fl2);
+    float fx = fdx * inv_fl;
+    float fy = fdy * inv_fl;
+    float fz = fdz * inv_fl;
+
+    float rx2 = (fx * fx) + (fz * fz);
+    if (!isfinite(rx2) || rx2 <= 1e-4f) return 0;
+    float inv_r = 1.0f / sqrtf(rx2);
+    float rx = (-fz) * inv_r;
+    float rz = fx * inv_r;
+
+    float dpx = ax - px;
+    float dpy = ay - py;
+    float dpz = az - pz;
+    float nz  = (dpx * fx) + (dpy * fy) + (dpz * fz);
+    float lat = fabsf((dpx * rx) + (dpz * rz));
+    if (!isfinite(nz) || !isfinite(lat)) return 0;
+    return (nz < -4.0f || lat > (0.90f * nz + 18.0f)) ? 1 : 0;
+}
+
+ACNH_ALWAYS_INLINE void t16_call_02668d20(Cpu *c) {
+    uint64_t saved_lr = c->x[30];
+    c->x[30] = 0x02664cacull;
+    hle_game_02668d20(c);
+    c->x[30] = saved_lr;
+}
+ACNH_ALWAYS_INLINE void t16_call_02660ff0(Cpu *c) {
+    uint64_t saved_lr = c->x[30];
+    c->x[30] = 0x01044000ull;
+    hle_game_02660ff0(c);
+    c->x[30] = saved_lr;
+}
 #else
 ACNH_ALWAYS_INLINE void t16_call_calc_string_rect(Cpu *c) {
     t16_call(c, 0x0290ad70ull, 0x02b59fccull);
+}
+ACNH_ALWAYS_INLINE void t16_call_02668d20(Cpu *c) {
+    t16_call(c, 0x02668d20ull, 0x02664cacull);
+}
+ACNH_ALWAYS_INLINE void t16_call_02660ff0(Cpu *c) {
+    t16_call(c, 0x02660ff0ull, 0x01044000ull);
 }
 #endif
 
@@ -342,6 +477,44 @@ ACNH_HOT void hle_game_01043e50(Cpu *c) {
         return;
     }
 
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Wave O (Cut 5): Stationary odd-frame Mode A background Villagers skip P0 ASModelCtrl::calc
+    // (0x01043e50 -> 0x02660ff0 -> 0x02f27c00) ONLY when dt is cleanly banked via
+    // acnh_perf_villager_as_conserved_dt() so the even frame steps ASController by exact 2*dt!
+    if (fn18 == 0x010019c0ull &&
+        m_ld8(m, model + 0x2b8u) == 0u &&
+        m_ld8(m, self + 0x898u) == 0u &&
+        t16_va_ok((uint64_t)self, 0x940u) &&
+        t16_va_ok((uint64_t)actor, 0x250u) &&
+        m_ldp32(m, actor) == 0x040d58a0u &&
+        !(m_ld8(m, self + 0x936u) != 0u && ((m_ld32(m, actor + 0x248u) >> 7) & 1u) != 0u)) {
+        uint64_t xf64 = m_ld64(m, actor + 0x68u);
+        if (t16_va_ok(xf64, 0x2ccu) &&
+            m_ldf32(m, (uint32_t)xf64 + 0x290u) == 0.0f &&
+            m_ld8(m, (uint32_t)xf64 + 0x2c8u) == 0u) {
+            uint32_t mc_flags = m_ld32(m, self + 0x8f8u);
+            // Wave Q4 (R5): Allow strictly off-screen ((mc_flags & 0x600u) == 0u && off_cam)
+            // stationary NPCs to enter acnh_perf_villager_as_conserved_dt() / odd-frame skip even when ev=1!
+            int off_screen = ((mc_flags & 0x600u) == 0u && t16_actor_is_off_cam(m, (uint32_t)xf64)) ? 1 : 0;
+            if (off_screen || acnh_perf_villager_bg_15hz_skip(m, (uint64_t)actor, mc_flags, false)) {
+                uint64_t dt_ptr = t16_va_ok(0x043136f8ull, 8ull) ? m_ld64(m, 0x043136f8u) : 0ull;
+                float    dt     = (dt_ptr != 0ull && t16_va_ok(dt_ptr, 4ull))
+                                      ? m_ldf32(m, (uint32_t)dt_ptr)
+                                      : (1.0f / 30.0f);
+                if (isfinite(dt) && ((dt > 0.0f && dt <= 0.1f) || (dt >= 0.99f && dt <= 1.01f))) {
+                    float dummy_dt = dt;
+                    if (acnh_perf_villager_as_conserved_dt(m, (uint64_t)actor, mc_flags, dt, &dummy_dt)) {
+                        return;
+                    }
+                    // On RUN frames, acnh_perf_villager_as_conserved_dt caches the flushed dt in
+                    // VillagerAsEntry.last_flushed_dt/frame so hle_game_02f27c00 (t41) consumes the
+                    // exact conserved 2x/3x/5x dt on the same frame without dropping a single tick!
+                }
+            }
+        }
+    }
+#endif
+
     // Full path: exact 0xe0-byte guest stack frame matching 0x01043e58
     uint64_t saved_sp = c->sp;
     uint32_t sp_va    = (uint32_t)(saved_sp - 0xe0ull);
@@ -415,11 +588,11 @@ ACNH_HOT void hle_game_01043e50(Cpu *c) {
             m_st8(m, model + 0x2b8u, 0u);
             c->x[0] = model64 + 0xb8ull;
             c->x[1] = 0ull;
-            t16_call(c, 0x02668d20ull, 0x02664cacull);
+            t16_call_02668d20(c);
         }
         c->x[0] = model64;
         c->x[1] = (uint64_t)sp_va;
-        t16_call(c, 0x02660ff0ull, 0x01044000ull);
+        t16_call_02660ff0(c);
     }
 
     // 0x01044000: clear [this + 0x898] = 0 and restore guest stack pointer

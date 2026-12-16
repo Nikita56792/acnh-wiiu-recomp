@@ -20,9 +20,13 @@ code = r'''
 #define LOG(...) ((void)0)
 typedef struct {int kind;union {struct {int count;uint64_t seq,handles[32];} batch;} u;} Gx2FifoJob;
 static Gx2FifoJob s_fifo[GX2_FIFO_CAP];
-static struct {bool initialized,rpc_shutdown;void *owner_thread,*rpc_mtx;uint32_t fifo_tail,batch_submit_hi_pre,batch_submit_lo,batch_submit_hi_post;} g_gx2={.initialized=true,.owner_thread=(void*)1};
+static struct {bool initialized,rpc_shutdown;void *owner_thread,*rpc_mtx,*rpc_done_cv;uint32_t fifo_tail,batch_submit_hi_pre,batch_submit_lo,batch_submit_hi_post;} g_gx2={.initialized=true,.owner_thread=(void*)1};
+static volatile uint32_t g_gx2_replaying;
+static uint64_t s_batch_submit_seq;
+static uint64_t s_batch_pub_seq;
+static bool s_batch_pub_inited;
 static bool s_gfx_submit_serial,s_gfx_submit_config_read,is_owner,file_present;
-static unsigned opens,locks,publishes,waits,replays,pins,pinned_count;
+static unsigned opens,locks,publishes,waits,replays,pins,pinned_count,desc_drains;
 static char config_char='0';
 static uint64_t submitted,done,last_pinned,expected_handle;
 static FILE *mock_fopen(const char *p,const char *m) {
@@ -35,14 +39,19 @@ static FILE *mock_fopen(const char *p,const char *m) {
 static void *OSGetCurrentThread(void) {return is_owner?(void*)1:(void*)2;}
 static void wiiu_mutex_lock(void *m) {(void)m;assert(!locks);locks++;}
 static void wiiu_mutex_unlock(void *m) {(void)m;assert(locks==1);locks--;}
+static void wiiu_cond_wait(void *cv,void *m) {(void)cv;(void)m;assert(0);}
+static void wiiu_cond_broadcast(void *cv) {(void)cv;}
+static uint32_t desc_ring_write_tail(void) {return 0u;}
+static void gx2_drain_desc_ops_to(uint32_t target) {(void)target;desc_drains++;}
 static void fifo_wait_space_locked(void) {assert(locks);}
 static uint64_t seq64_load(const volatile uint32_t *a,const volatile uint32_t *b,const volatile uint32_t *c) {(void)a;(void)b;(void)c;return submitted;}
 static void seq64_store(volatile uint32_t *a,volatile uint32_t *b,volatile uint32_t *c,uint64_t v) {(void)a;(void)b;(void)c;assert(locks);submitted=v;}
 static uint64_t backend_batch_submit_seq(void) {return submitted;}
 static void nvn_cmdbuf_on_submit(const uint64_t *h,int n,uint64_t seq) {
-    assert(n>0 && h[0]==expected_handle);pins++;pinned_count+=(unsigned)n;last_pinned=seq;
+    assert(!locks && n>0 && h[0]==expected_handle);pins++;pinned_count+=(unsigned)n;last_pinned=seq;
 }
-static void fifo_publish_tail_locked(void) {
+static void fifo_publish_tail_with_desc_locked(uint32_t desc_tail) {
+    (void)desc_tail;
     assert(locks && last_pinned==submitted);
     Gx2FifoJob *j=&s_fifo[g_gx2.fifo_tail&(GX2_FIFO_CAP-1)];
     assert(j->kind==GX2_JOB_BATCH && j->u.batch.seq==submitted && j->u.batch.handles[0]==expected_handle);

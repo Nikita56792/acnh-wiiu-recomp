@@ -20,7 +20,19 @@
 #ifndef GAME_HOT_HLE_STANDALONE
 #include "acnh_perf_hooks.h"
 #include "rt.h"
+// Wave O Eng 5: direct weak fallbacks for t40_render_jq.c VFX HLEs (0 undef weak relocs)
+__attribute__((weak)) void hle_game_028dfc50(Cpu *c) {
+    c->pc = 0x028dfc50ull;
+    rt_dispatch(c);
+}
+__attribute__((weak)) void hle_game_028d75e0(Cpu *c) {
+    c->pc = 0x028d75e0ull;
+    rt_dispatch(c);
+}
 #else
+#ifndef ACNH_HOT
+#define ACNH_HOT
+#endif
 void guest_call(Cpu *c, uint64_t addr);
 #endif
 
@@ -30,14 +42,14 @@ void guest_call(Cpu *c, uint64_t addr);
 
 static inline uint8_t  m_ld8(const uint8_t *m, uint32_t a)  { return le_ld8(m + a); }
 static inline uint16_t m_ld16(const uint8_t *m, uint32_t a) { return le_ld16(m + a); }
-static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32(m + a); }
-static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64(m + a); }
-static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32(m + a); }
+static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32_off(m, a); }
+static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64_off(m, a); }
+static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32_off(m, a); }
 static inline float    m_ldf32(const uint8_t *m, uint32_t a){ return le_ldf32(m + a); }
 
 static inline void m_st8(uint8_t *m, uint32_t a, uint8_t v)   { le_st8(m + a, v); }
-static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32(m + a, v); }
-static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64(m + a, v); }
+static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32_off(m, a, v); }
+static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64_off(m, a, v); }
 static inline void m_stf32(uint8_t *m, uint32_t a, float v)   { le_stf32(m + a, v); }
 
 static inline uint32_t f32_to_u32(float f) {
@@ -334,7 +346,7 @@ static inline void v4_mat4_vec(float out[4], const float c0[4], const float c1[4
 // 1. 0x02963080 (#6 hottest): g3d::SkeletonObj::CalculateMtxBlock (102 insns)
 // ============================================================================
 
-void hle_game_02963080(Cpu *c) {
+ACNH_HOT void hle_game_02963080(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x19 = (uint32_t)c->x[0];
     int32_t  w20 = (int32_t)c->x[1];
@@ -470,7 +482,7 @@ static inline void helper_poly_push_vec3(uint8_t *m, uint32_t poly, float x, flo
     m_stf32(m, dst + 8u, z);
 }
 
-void hle_game_02aa72f0(Cpu *c) {
+ACNH_HOT void hle_game_02aa72f0(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x22 = (uint32_t)c->x[1]; // out_poly
     uint32_t x21 = (uint32_t)c->x[2]; // out_isect
@@ -659,7 +671,7 @@ static inline uint8_t bcsv_read_cached_u8(uint8_t *m, uint64_t row64,
     }
 }
 
-void hle_game_01202000(Cpu *c) {
+ACNH_HOT void hle_game_01202000(Cpu *c) {
     uint8_t *m       = c->mem;
     uint32_t self    = (uint32_t)c->x[0];
     uint32_t w1      = (uint32_t)c->x[1];
@@ -731,7 +743,7 @@ static inline void load_particle_rot_cols(const uint8_t *m, uint32_t emitter, in
 }
 
 // Exact 0-ULP replica of the NEON 3x3 matrix inverse + vector transform in 0x0171abb0
-static inline void neon_mat33_inv_mul_vec3(const float c0[4], const float c1[4], const float c2[4],
+static inline ACNH_HOT void neon_mat33_inv_mul_vec3(const float c0[4], const float c1[4], const float c2[4],
                                            const float vin[4], float out[4]) {
     // Determinant via YZXW and ZXYW swizzles
     Vec4f c1_yzx = { c1[1], c1[2], c1[0], c1[3] };
@@ -788,7 +800,7 @@ static inline void neon_mat33_inv_mul_vec3(const float c0[4], const float c1[4],
     v4_add(out, acc, ic3);
 }
 
-void hle_game_0171abb0(Cpu *c) {
+ACNH_HOT void hle_game_0171abb0(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x19 = (uint32_t)c->x[0];
 
@@ -1121,7 +1133,7 @@ void hle_game_0171abb0(Cpu *c) {
 //    (916 insns, 574 SIMD/FP ops, Paired Singles accelerated!)
 // ============================================================================
 
-void hle_game_02aa4a40(Cpu *c) {
+ACNH_HOT void hle_game_02aa4a40(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x20 = (uint32_t)c->x[0];
     uint32_t x19 = (uint32_t)c->x[1];
@@ -1634,7 +1646,7 @@ static inline void vfx_load_ptcl_mat4(const uint8_t *m, uint32_t x19, uint32_t o
     c3[0] = m_ldf32(m, p0 + 12u); c3[1] = m_ldf32(m, p1 + 12u); c3[2] = m_ldf32(m, p2 + 12u); c3[3] = 0.0f;
 }
 
-void hle_game_028d8760(Cpu *c) {
+ACNH_HOT void hle_game_028d8760(Cpu *c) {
     uint8_t *m   = c->mem;
     uint64_t x0_ctx = c->x[0];
     uint32_t x19 = (uint32_t)c->x[1];
@@ -1750,7 +1762,11 @@ void hle_game_028d8760(Cpu *c) {
                     c->x[6] = (uint64_t)(uint32_t)idx;
                     c->x[7] = (uint64_t)st_pos;
                     v_set32(&c->v[0], f32_to_u32(age));
+#ifndef GAME_HOT_HLE_STANDALONE
+                    hle_game_028dfc50(c);
+#else
                     guest_call(c, 0x028dfc50ull);
+#endif
 
                     // Write back pos, vel, birth, life
                     float new_pos[4];
@@ -1921,7 +1937,11 @@ void hle_game_028d8760(Cpu *c) {
                                             c->x[4] = (uint64_t)flag_p;
                                             c->x[5] = (uint64_t)x22_c;
                                             v_set32(&c->v[0], f32_to_u32(step_t));
+#ifndef GAME_HOT_HLE_STANDALONE
+                                            hle_game_028d75e0(c);
+#else
                                             guest_call(c, 0x028d75e0ull);
+#endif
 
                                             m_st32(m, x22_c + 0x688u, 0xffffffffu);
                                             m_st64(m, x22_c + 0x678u, 0ull);

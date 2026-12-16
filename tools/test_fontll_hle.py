@@ -34,6 +34,7 @@ native C reimplemented nn::fontll::ScalableFontEngine + nn::font function:
   - TextureCache::GetKerning                     (0x02908c00)
   - TextureCache::FindGlyphNode                  (0x02909250)
 """
+import os
 import ctypes
 import math
 import random
@@ -47,17 +48,14 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_ALL, UC_HOOK_CODE
 from unicorn.arm64_const import (
     UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
     UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7,
-    UC_ARM64_REG_X30, UC_ARM64_REG_SP, UC_ARM64_REG_CPACR_EL1,
+    UC_ARM64_REG_X30, UC_ARM64_REG_SP, UC_ARM64_REG_CPACR_EL1, UC_ARM64_REG_Q0,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
-DEFAULT_EXEFS_DIR = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0"
-)
+DEFAULT_EXEFS_DIR = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs"
 DEFAULT_SDK_NSO  = DEFAULT_EXEFS_DIR / "sdk"
 DEFAULT_MAIN_NSO = DEFAULT_EXEFS_DIR / "main"
 
@@ -121,8 +119,19 @@ void guest_call(Cpu *c, uint64_t addr) {
     if (g_cb) g_cb(c, addr);
 }
 
+extern uint32_t fontll_hle_get_epoch(void);
+extern void fontll_hle_bump_epoch(void);
+
 void test_reset_caches(void) {
     fontll_hle_reset_caches();
+}
+
+uint32_t test_get_epoch(void) {
+    return fontll_hle_get_epoch();
+}
+
+void test_bump_epoch(void) {
+    fontll_hle_bump_epoch();
 }
 
 int test_invoke(uint32_t pc, Cpu *c) {
@@ -154,6 +163,8 @@ int test_invoke(uint32_t pc, Cpu *c) {
         case 0x02908b20u: hle_font_tc_set_font(c); return 1;
         case 0x02908c00u: hle_font_tc_get_kerning(c); return 1;
         case 0x02909250u: hle_font_tc_find_glyph_node(c); return 1;
+        case 0x0290ad70u: hle_0290ad70(c); return 1;
+        case 0x0290afe0u: hle_font_calc_string_rect_impl(c); return 1;
         default: return 0;
     }
 }
@@ -177,6 +188,9 @@ def compile_hle_lib(tmpdir: Path) -> ctypes.CDLL:
     lib = ctypes.CDLL(str(so_path))
     lib.test_set_guest_callback.argtypes = [GUEST_CALL_CB]
     lib.test_reset_caches.argtypes = []
+    lib.test_get_epoch.argtypes = []
+    lib.test_get_epoch.restype = ctypes.c_uint32
+    lib.test_bump_epoch.argtypes = []
     lib.test_invoke.argtypes = [ctypes.c_uint32, ctypes.POINTER(Cpu)]
     lib.test_invoke.restype = ctypes.c_int
     return lib
@@ -287,7 +301,7 @@ class DualNsoUnicornEnv:
             self.uc.reg_write(rconst, regs.get(i, 0))
         self.uc.reg_write(UC_ARM64_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
         self.uc.reg_write(UC_ARM64_REG_X30, RET_LR)
-        self.uc.emu_start(pc, RET_LR)
+        self.uc.emu_start(pc, RET_LR, timeout=2_000_000, count=200_000)
         x0 = self.uc.reg_read(UC_ARM64_REG_X0)
         out_heap = bytes(self.uc.mem_read(HEAP_BASE, len(heap_bytes)))
         return x0, out_heap
@@ -298,6 +312,9 @@ def run_c_with_unicorn_fallback(lib, env: DualNsoUnicornEnv, pc: int, regs: dict
     arena = (ctypes.c_uint8 * ARENA_SIZE)()
     arena_addr = ctypes.addressof(arena)
     ctypes.memmove(arena_addr + HEAP_BASE, bytes(heap_buf), len(heap_buf))
+    # Mirror relocated ReadNextCharUTF16 slot (0x04318b00) from main_image into C arena
+    p_rnc = 0x04318b00 - MAIN_BASE
+    ctypes.memmove(arena_addr + 0x04318b00, bytes(env.main_image[p_rnc:p_rnc + 8]), 8)
 
     cpu = Cpu()
     cpu.mem = arena_addr
@@ -306,33 +323,43 @@ def run_c_with_unicorn_fallback(lib, env: DualNsoUnicornEnv, pc: int, regs: dict
         cpu.x[k] = v
 
     fallback_calls = []
+    cb_exc = []
 
     def on_guest_call(c_ptr, target_pc):
         tpc = int(target_pc)
         fallback_calls.append(tpc)
+        if cb_exc or len(fallback_calls) > 256:
+            return
         if tpc == env.thr_id_stub_addr:
             c_ptr.contents.x[0] = env.thr_id_return
             return
-        # Sync heap AND stack slice into Unicorn, execute target_pc, copy back
-        cur_heap = bytes(ctypes.string_at(arena_addr + HEAP_BASE, len(heap_buf)))
-        cur_stack = bytes(ctypes.string_at(arena_addr + STACK_BASE, STACK_SIZE))
-        env.uc.mem_write(HEAP_BASE, cur_heap)
-        env.uc.mem_write(STACK_BASE, cur_stack)
-        for i, rconst in enumerate([UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2,
-                                    UC_ARM64_REG_X3, UC_ARM64_REG_X4, UC_ARM64_REG_X5]):
-            env.uc.reg_write(rconst, int(c_ptr.contents.x[i]))
-        env.uc.reg_write(UC_ARM64_REG_SP, int(c_ptr.contents.sp))
-        env.uc.reg_write(UC_ARM64_REG_X30, RET_LR)
-        env.uc.emu_start(tpc, RET_LR)
-        out_heap = bytes(env.uc.mem_read(HEAP_BASE, len(heap_buf)))
-        out_stack = bytes(env.uc.mem_read(STACK_BASE, STACK_SIZE))
-        ctypes.memmove(arena_addr + HEAP_BASE, out_heap, len(out_heap))
-        ctypes.memmove(arena_addr + STACK_BASE, out_stack, len(out_stack))
-        c_ptr.contents.x[0] = env.uc.reg_read(UC_ARM64_REG_X0)
+        try:
+            # Sync heap AND stack slice into Unicorn, execute target_pc, copy back
+            cur_heap = bytes(ctypes.string_at(arena_addr + HEAP_BASE, len(heap_buf)))
+            cur_stack = bytes(ctypes.string_at(arena_addr + STACK_BASE, STACK_SIZE))
+            env.uc.mem_write(HEAP_BASE, cur_heap)
+            env.uc.mem_write(STACK_BASE, cur_stack)
+            for i, rconst in enumerate([UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2,
+                                        UC_ARM64_REG_X3, UC_ARM64_REG_X4, UC_ARM64_REG_X5]):
+                env.uc.reg_write(rconst, int(c_ptr.contents.x[i]))
+            env.uc.reg_write(UC_ARM64_REG_SP, int(c_ptr.contents.sp))
+            env.uc.reg_write(UC_ARM64_REG_X30, RET_LR)
+            env.uc.emu_start(tpc, RET_LR, timeout=2_000_000, count=200_000)
+            out_heap = bytes(env.uc.mem_read(HEAP_BASE, len(heap_buf)))
+            out_stack = bytes(env.uc.mem_read(STACK_BASE, STACK_SIZE))
+            ctypes.memmove(arena_addr + HEAP_BASE, out_heap, len(out_heap))
+            ctypes.memmove(arena_addr + STACK_BASE, out_stack, len(out_stack))
+            c_ptr.contents.x[0] = env.uc.reg_read(UC_ARM64_REG_X0)
+            q0_bytes = env.uc.reg_read(UC_ARM64_REG_Q0).to_bytes(16, "little")
+            for bi in range(16):
+                c_ptr.contents.v[0].b[bi] = q0_bytes[bi]
+        except Exception as e:
+            cb_exc.append((tpc, e))
 
     cb = GUEST_CALL_CB(on_guest_call)
     lib.test_set_guest_callback(cb)
     ok = lib.test_invoke(pc, ctypes.byref(cpu))
+    assert not cb_exc, f"Callback error during 0x{pc:08x}: {cb_exc[0]}"
     assert ok == 1, f"test_invoke failed for 0x{pc:08x}"
     out_heap = bytes(ctypes.string_at(arena_addr + HEAP_BASE, len(heap_buf)))
     return int(cpu.x[0]), out_heap, fallback_calls
@@ -1471,6 +1498,235 @@ def test_main_nn_font_suite(lib, env: DualNsoUnicornEnv) -> int:
     return n
 
 
+def test_calc_string_rect_multiline(lib, env: DualNsoUnicornEnv) -> int:
+    """Differential test 0x0290ad70 (CalcStringRect) & 0x0290afe0 (CalcStringRectImpl)
+    with multi-line '\\n' (0x0a) strings across DefaultTP and LayoutTP (cold + warm hits!)."""
+    rng = random.Random(7701)
+    n = 0
+    lib.test_reset_caches()
+    env.thr_id_return = 0
+    buf, tc_ga, sfont_ga, _, _ = build_texture_cache_fixture(rng, env, multi_thread=False)
+
+    # Locate scratch region at the tail of the 64 KiB heap buffer (offset 0xE000..0xF800)
+    cur = [0xE000]
+    def alloc_tail(sz: int, align: int = 16):
+        o = (cur[0] + align - 1) & ~(align - 1)
+        cur[0] = o + sz
+        return o, HEAP_BASE + o
+
+    # Real relocated ScalableFont vtable (0x04172f80) from main_image
+    sfont_vt_off, sfont_vt_ga = alloc_tail(0xD0)
+    p_sfvt = 0x04172f80 - MAIN_BASE
+    buf[sfont_vt_off:sfont_vt_off + 0xD0] = env.main_image[p_sfvt:p_sfvt + 0xD0]
+    sfont_off = sfont_ga - HEAP_BASE
+    struct.pack_into("<Q", buf, sfont_off + 0x00, sfont_vt_ga)
+    struct.pack_into("<I", buf, sfont_off + 0x18, 24)             # fontWidth = 24
+    struct.pack_into("<I", buf, sfont_off + 0x1c, 26)             # fontHeight = 26
+
+    # Real relocated Default TagProcessor vtable (0x04173290) + object
+    tp_def_vt_off, tp_def_vt_ga = alloc_tail(0x80)
+    p_defvt = 0x04173290 - MAIN_BASE
+    buf[tp_def_vt_off:tp_def_vt_off + 0x78] = env.main_image[p_defvt:p_defvt + 0x78]
+    tp_def_off, tp_def_ga = alloc_tail(0x80)
+    struct.pack_into("<Q", buf, tp_def_off + 0x00, tp_def_vt_ga)
+
+    # Real relocated Layout TagProcessor vtable (0x0401e038) + object
+    tp_lay_vt_off, tp_lay_vt_ga = alloc_tail(0xE0)
+    p_layvt = 0x0401e038 - MAIN_BASE
+    buf[tp_lay_vt_off:tp_lay_vt_off + 0xD8] = env.main_image[p_layvt:p_layvt + 0xD8]
+    tp_lay_off, tp_lay_ga = alloc_tail(0x80)
+    struct.pack_into("<Q", buf, tp_lay_off + 0x00, tp_lay_vt_ga)
+    struct.pack_into("<f", buf, tp_lay_off + 0x30, 1.0)           # orig scaleY
+
+    writer_off, writer_ga = alloc_tail(0x80)
+    rect_off,   rect_ga   = alloc_tail(0x20)
+    pstr_off,   pstr_ga   = alloc_tail(0x10)
+    str_off,    str_ga    = alloc_tail(0x100)
+
+    # Warm TextureCache glyph existence once so all test chars ('A','B',' ','\u3042','\u4E00') are stable
+    for cp in (0x0020, 0x0041, 0x0042, 0x3042, 0x4E00):
+        _, h_c, _ = run_c_with_unicorn_fallback(lib, env, 0x029048e0, {0: sfont_ga, 1: cp}, buf)
+        buf = bytearray(h_c)
+
+    test_strings = [
+        ("single_line",    "AB A"),
+        ("two_lines_nl",   "AB\nBA"),
+        ("three_lines_nl", "A B\nBA\n\u3042\u4E00"),
+        ("leading_nl",     "\nAB"),
+        ("trailing_nl",    "AB\n"),
+        ("double_nl",      "A\n\nB"),
+        ("tab_ctrl",       "A\tB"),
+    ]
+
+    for tp_name, tp_ga in (("default", tp_def_ga), ("layout", tp_lay_ga)):
+        for flag62 in (0, 1):
+            for sname, s in test_strings:
+                u16_bytes = s.encode("utf-16-le") + b"\x00\x00"
+                buf[str_off:str_off + len(u16_bytes)] = u16_bytes
+
+                # Configure TextWriterBase (0x68 bytes)
+                buf[writer_off:writer_off + 0x68] = b"\x00" * 0x68
+                struct.pack_into("<f", buf, writer_off + 0x0c, 1.25)        # scaleX
+                struct.pack_into("<f", buf, writer_off + 0x10, 1.5)         # scaleY
+                struct.pack_into("<f", buf, writer_off + 0x14, 0.0)         # cursorX
+                struct.pack_into("<f", buf, writer_off + 0x18, 0.0)         # cursorY
+                struct.pack_into("<Q", buf, writer_off + 0x28, sfont_ga)    # mFont
+                struct.pack_into("<B", buf, writer_off + 0x38, 0)           # isWidthFixed
+                struct.pack_into("<I", buf, writer_off + 0x3c, 0x7f7fffff)  # widthLimit = FLT_MAX
+                struct.pack_into("<f", buf, writer_off + 0x40, 2.0)         # charSpace
+                struct.pack_into("<f", buf, writer_off + 0x44, 4.0)         # lineSpace
+                struct.pack_into("<f", buf, writer_off + 0x48, 0.0)         # margin
+                struct.pack_into("<I", buf, writer_off + 0x4c, 4)           # tabWidth
+                struct.pack_into("<Q", buf, writer_off + 0x58, tp_ga)       # mTagProcessor
+                struct.pack_into("<B", buf, writer_off + 0x61, 0)           # flag61
+                struct.pack_into("<B", buf, writer_off + 0x62, flag62)      # flag62
+                struct.pack_into("<B", buf, writer_off + 0x63, 0)           # flag63
+
+                # 1) Whole-string 0x0290ad70 (cold pass -> warm zero-fallback hit!)
+                for pass_idx in (0, 1):
+                    buf[rect_off:rect_off + 16] = b"\xCC" * 16
+                    regs = {0: writer_ga, 1: rect_ga, 2: str_ga, 3: len(s)}
+                    _, h_arm = env.run_arm64(0x0290ad70, regs, bytes(buf))
+                    _, h_c, fb = run_c_with_unicorn_fallback(lib, env, 0x0290ad70, regs, buf)
+                    r_arm = struct.unpack_from("<4I", h_arm, rect_off)
+                    r_c   = struct.unpack_from("<4I", h_c, rect_off)
+                    assert r_arm == r_c, (
+                        f"0x0290ad70 {tp_name} f62={flag62} {sname} pass={pass_idx}: "
+                        f"ARM64={[hex(v) for v in r_arm]} vs C={[hex(v) for v in r_c]}"
+                    )
+                    if pass_idx == 1 and sname != "tab_ctrl":
+                        assert not fb, (
+                            f"0x0290ad70 warm newline pass fell back ({tp_name} f62={flag62} {sname}): {fb}"
+                        )
+                    n += 1
+
+                # 2) Single-line 0x0290afe0 (cold pass -> warm zero-fallback hit + cursorX/Y parity!)
+                for pass_idx in (0, 1):
+                    buf[rect_off:rect_off + 16] = b"\x00" * 16
+                    struct.pack_into("<Q", buf, pstr_off, str_ga)
+                    struct.pack_into("<ff", buf, writer_off + 0x14, 0.0, 5.0)
+                    regs = {0: writer_ga, 1: rect_ga, 2: pstr_ga, 3: len(s)}
+                    x0_a, h_arm = env.run_arm64(0x0290afe0, regs, bytes(buf))
+                    x0_c, h_c, fb = run_c_with_unicorn_fallback(lib, env, 0x0290afe0, regs, buf)
+                    r_arm = struct.unpack_from("<4I", h_arm, rect_off)
+                    r_c   = struct.unpack_from("<4I", h_c, rect_off)
+                    p_arm = struct.unpack_from("<Q", h_arm, pstr_off)[0]
+                    p_c   = struct.unpack_from("<Q", h_c, pstr_off)[0]
+                    c_arm = struct.unpack_from("<2I", h_arm, writer_off + 0x14)
+                    c_c   = struct.unpack_from("<2I", h_c, writer_off + 0x14)
+                    assert (x0_a & 1) == (x0_c & 1) and r_arm == r_c and p_arm == p_c and c_arm == c_c, (
+                        f"0x0290afe0 {tp_name} f62={flag62} {sname} pass={pass_idx}: "
+                        f"ret={x0_a&1}/{x0_c&1} rect={r_arm}/{r_c} ptr={hex(p_arm)}/{hex(p_c)} cur={c_arm}/{c_c}"
+                    )
+                    if pass_idx == 1 and sname != "tab_ctrl":
+                        assert not fb, (
+                            f"0x0290afe0 warm newline pass fell back ({tp_name} f62={flag62} {sname}): {fb}"
+                        )
+                    n += 1
+
+    return n
+
+
+def test_bump_epoch_invalidation(lib, env: DualNsoUnicornEnv):
+    """Wave W.4 regression test: fontll_hle_bump_epoch() keeps s_global_font_epoch EVEN
+    and invalidates cached CalcStringRect results when UpdateTextureCache updates glyph metrics."""
+    lib.test_reset_caches()
+    n = 0
+
+    ep0 = lib.test_get_epoch()
+    assert ep0 == 2 and (ep0 & 1) == 0, f"expected initial even epoch 2, got {ep0}"
+    n += 1
+    for i in range(1, 5):
+        lib.test_bump_epoch()
+        ep = lib.test_get_epoch()
+        assert ep == ep0 + 2 * i and (ep & 1) == 0, f"bump #{i}: expected {ep0 + 2 * i} (even), got {ep}"
+        n += 1
+
+    # Build a valid TextureCache + ScalableFont + TextWriterBase and verify bump invalidates memo!
+    lib.test_reset_caches()
+    env.thr_id_return = 0
+    buf, tc_ga, sfont_ga, _, _ = build_texture_cache_fixture(random.Random(8801), env, multi_thread=False)
+
+    cur = [0xE000]
+    def alloc_tail(sz: int, align: int = 16):
+        o = (cur[0] + align - 1) & ~(align - 1)
+        cur[0] = o + sz
+        return o, HEAP_BASE + o
+
+    sfont_vt_off, sfont_vt_ga = alloc_tail(0xD0)
+    p_sfvt = 0x04172f80 - MAIN_BASE
+    buf[sfont_vt_off:sfont_vt_off + 0xD0] = env.main_image[p_sfvt:p_sfvt + 0xD0]
+    sfont_off = sfont_ga - HEAP_BASE
+    struct.pack_into("<Q", buf, sfont_off + 0x00, sfont_vt_ga)
+    struct.pack_into("<I", buf, sfont_off + 0x18, 24)
+    struct.pack_into("<I", buf, sfont_off + 0x1c, 26)
+
+    tp_def_vt_off, tp_def_vt_ga = alloc_tail(0x80)
+    p_defvt = 0x04173290 - MAIN_BASE
+    buf[tp_def_vt_off:tp_def_vt_off + 0x78] = env.main_image[p_defvt:p_defvt + 0x78]
+    tp_def_off, tp_def_ga = alloc_tail(0x80)
+    struct.pack_into("<Q", buf, tp_def_off + 0x00, tp_def_vt_ga)
+
+    writer_off, writer_ga = alloc_tail(0x80)
+    rect_off,   rect_ga   = alloc_tail(0x20)
+    str_off,    str_ga    = alloc_tail(0x40)
+
+    s = "AB"
+    u16_bytes = s.encode("utf-16-le") + b"\x00\x00"
+    buf[str_off:str_off + len(u16_bytes)] = u16_bytes
+    buf[writer_off:writer_off + 0x68] = b"\x00" * 0x68
+    struct.pack_into("<f", buf, writer_off + 0x0c, 1.0)
+    struct.pack_into("<f", buf, writer_off + 0x10, 1.0)
+    struct.pack_into("<Q", buf, writer_off + 0x28, sfont_ga)
+    struct.pack_into("<I", buf, writer_off + 0x3c, 0x7f7fffff)
+    struct.pack_into("<Q", buf, writer_off + 0x58, tp_def_ga)
+
+    # Warm glyph existence & locate 'A' node via TextureCache::FindGlyphNode (0x02909250)
+    for cp in (0x0041, 0x0042):
+        _, h_c, _ = run_c_with_unicorn_fallback(lib, env, 0x029048e0, {0: sfont_ga, 1: cp}, buf)
+        buf = bytearray(h_c)
+    node_a_ga, h_c, _ = run_c_with_unicorn_fallback(
+        lib, env, 0x02909250, {0: tc_ga, 1: 0x0041, 2: 24, 3: 0}, buf
+    )
+    buf = bytearray(h_c)
+    assert node_a_ga >= HEAP_BASE, f"expected valid 'A' node, got {hex(node_a_ga)}"
+
+    # Pass 0 (cold) + Pass 1 (warm hit)
+    regs = {0: writer_ga, 1: rect_ga, 2: str_ga, 3: len(s)}
+    _, h_c0, _ = run_c_with_unicorn_fallback(lib, env, 0x0290ad70, regs, buf)
+    r0 = struct.unpack_from("<4I", h_c0, rect_off)
+    _, h_c1, fb1 = run_c_with_unicorn_fallback(lib, env, 0x0290ad70, regs, buf)
+    r1 = struct.unpack_from("<4I", h_c1, rect_off)
+    assert r1 == r0 and not fb1, f"expected warm hit before bump: r0={r0} r1={r1} fb={fb1}"
+    n += 1
+
+    # Simulate UpdateTextureCache updating glyph 'A' width (+10 px) and calling fontll_hle_bump_epoch()!
+    node_a_off = node_a_ga - HEAP_BASE
+    old_w = struct.unpack_from("<H", buf, node_a_off + 0x4c)[0]
+    struct.pack_into("<H", buf, node_a_off + 0x4c, old_w + 10)
+    lib.test_bump_epoch()
+
+    _, h_arm2 = env.run_arm64(0x0290ad70, regs, bytes(buf))
+    _, h_c2, _ = run_c_with_unicorn_fallback(lib, env, 0x0290ad70, regs, buf)
+    r_arm2 = struct.unpack_from("<4I", h_arm2, rect_off)
+    r_c2   = struct.unpack_from("<4I", h_c2, rect_off)
+    assert r_c2 == r_arm2 and r_c2 != r0, (
+        f"fontll_hle_bump_epoch() did not invalidate stale CalcStringRect cache: "
+        f"old={r0} arm={r_arm2} c={r_c2}"
+    )
+    n += 1
+
+    # Next pass at new EVEN epoch must be a warm 0-fallback cache hit!
+    _, h_c3, fb3 = run_c_with_unicorn_fallback(lib, env, 0x0290ad70, regs, buf)
+    r_c3 = struct.unpack_from("<4I", h_c3, rect_off)
+    assert r_c3 == r_arm2 and not fb3, (
+        f"expected warm 0-fallback hit after even epoch bump: r={r_c3} fb={fb3}"
+    )
+    n += 1
+
+    return n
+
+
 def main():
     sdk_path = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SDK_NSO
     main_path = Path(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_MAIN_NSO
@@ -1492,6 +1748,8 @@ def main():
             ("SetFont (0x052fca60, memo+switch+cmap)",    test_set_font(lib, env)),
             ("CheckGlyphExist BMP/non-BMP + GetKerning",  test_check_glyph_bmp_nonbmp_and_get_kerning(lib, env)),
             ("main nn::font suite (8 main NSO HLEs!)",    test_main_nn_font_suite(lib, env)),
+            ("CalcStringRect multi-line '\\n' memo",      test_calc_string_rect_multiline(lib, env)),
+            ("fontll_hle_bump_epoch invalidation",        test_bump_epoch_invalidation(lib, env)),
         ]
         total = 0
         for name, cnt in results:

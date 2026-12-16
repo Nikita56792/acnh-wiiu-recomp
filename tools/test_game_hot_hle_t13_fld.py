@@ -7,6 +7,7 @@ runtime/hle/game_hot_hle_t13_fld.c:
   4. 0x01667700: Field draw list wrapper (runs REAL 0x0175e250 in Unicorn; all pass/g140/bounds cases)
   5. 0x025c0760: NPC/Field ground-attribute query (runs REAL 0x01162dc0, 0x0152b340, 0x0152b3e0, 0x01186960, 0x01186a00, 0x01186a20 in Unicorn)
 """
+import os
 import ctypes
 import random
 import struct
@@ -23,6 +24,7 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X23, UC_ARM64_REG_X24, UC_ARM64_REG_X25, UC_ARM64_REG_X26,
     UC_ARM64_REG_X27, UC_ARM64_REG_X28, UC_ARM64_REG_X29, UC_ARM64_REG_X30,
     UC_ARM64_REG_SP, UC_ARM64_REG_PC, UC_ARM64_REG_CPACR_EL1,
+    UC_ARM64_REG_S0, UC_ARM64_REG_S1,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,10 +32,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -124,6 +123,10 @@ def compile_shared_lib(tmpdir: Path) -> ctypes.CDLL:
         "hle_game_02adc4e0",
         "hle_game_01667700",
         "hle_game_025c0760",
+        "hle_game_02951f30",
+        "hle_game_02adf390",
+        "hle_game_02adcbf0",
+        "hle_game_02adf3e0",
     ]:
         fn = getattr(lib, name)
         fn.argtypes = [ctypes.POINTER(Cpu)]
@@ -180,6 +183,7 @@ class Harness:
         self.active_stubs: dict[int, callable] = {}
         self.uc_trace: list = []
         self.c_trace: list = []
+        self._cur_cpu = None
 
         self.mu.hook_add(UC_HOOK_CODE, self._uc_hook)
         self._c_cb_ref = GUEST_CALL_CB(self._c_guest_call)
@@ -231,8 +235,16 @@ class Harness:
         lr = uc.reg_read(UC_ARM64_REG_X30)
         uc.reg_write(UC_ARM64_REG_PC, lr)
 
+    def read_sreg_u32(self, side: str, idx: int) -> int:
+        if side == "uc":
+            reg = UC_ARM64_REG_S0 if idx == 0 else UC_ARM64_REG_S1
+            return self.mu.reg_read(reg) & 0xFFFFFFFF
+        v = self._cur_cpu.v[idx].b
+        return struct.unpack("<I", bytes(v[:4]))[0]
+
     def _c_guest_call(self, cpu_ptr, addr):
         cpu = cpu_ptr.contents
+        self._cur_cpu = cpu
         fn = self.active_stubs.get(addr)
         if fn is None:
             raise RuntimeError(f"Unexpected C guest_call to unstubbed address 0x{addr:08x}")
@@ -970,6 +982,429 @@ def test_025c0760(h: Harness):
     print(f"  PASS: {len(scenarios)}/{len(scenarios)} cases bit-exact (REAL 0x01162dc0 + 0x0152b340/3e0 + 0x01186960/a00/a20 in Unicorn)!")
 
 
+def test_02951f30(h: Harness):
+    print("[6/9] Testing 0x02951f30 (nn::g3d::ShaderProgram::Load)...")
+    flags_list = [0x0000, 0x0001, 0x0004, 0x0008, 0x0010, 0x001c, 0x0018, 0x000c, 0xffe3]
+    for ci, flg in enumerate(flags_list):
+        h.reset_heap_and_globals()
+        self_va = HEAP_BASE + 0x1000
+        cmd_va  = HEAP_BASE + 0x2000
+        tbl_va  = HEAP_BASE + 0x3000
+        base_va = HEAP_BASE + 0x4000
+        ent_va  = HEAP_BASE + 0x5000
+
+        h.write_u16(self_va + 0x34, flg)
+        h.write_u64(self_va + 0x20, base_va)
+        h.write_u64(0x04318ad0, tbl_va)
+        for i in range(3):
+            off = 0x10 * (i + 1)
+            h.write_u64(tbl_va + i * 8, off)
+            e = ent_va + i * 0x100
+            h.write_u64(base_va + off, e)
+            h.write_u64(e + 0x68, 0x06500000 + i * 0x1000 + ci)
+
+        def stub_28fa680(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("28fa680", args[0], args[1], args[2])
+            )
+            return None
+
+        h.run_both(
+            0x02951f30, "hle_game_02951f30",
+            [self_va, cmd_va],
+            stubs={0x028fa680: stub_28fa680},
+            check_ret_w0=False,
+        )
+    print(f"  PASS: {len(flags_list)}/{len(flags_list)} cases bit-exact!")
+
+
+def test_02adf390(h: Harness):
+    print("[7/9] Testing 0x02adf390 (gsys::ModelSceneEnv::bindTexture)...")
+    cases = [
+        (0, 0, 0, 0),
+        (1, 0, 0, 0),
+        (1, 1, 0, 0),
+        (1, 1, 1, 0),
+        (1, 1, 1, 1),
+        (1, 1, 1, 2),
+        (1, 1, 1, 3),
+        (1, 0xfe, 1, 2),
+    ]
+    for ci, (has_p380, b8, has_p40, slot_idx) in enumerate(cases):
+        h.reset_heap_and_globals()
+        self_va = HEAP_BASE + 0x1000
+        x1_va   = HEAP_BASE + 0x1200
+        x2_va   = HEAP_BASE + 0x1400
+        p380    = HEAP_BASE + 0x2000 if has_p380 else 0
+        p120    = HEAP_BASE + 0x3000
+        p40     = HEAP_BASE + 0x4000 if has_p40 else 0
+
+        h.write_u64(self_va + 0x380, p380)
+        if p380:
+            h.write_u64(p380 + 0x120, p120)
+            h.write_u8(p380 + 0x2e5, slot_idx | (ci << 2))
+            h.write_u8(p120 + 8, b8)
+            h.write_u64(p120 + 0x40, p40)
+            h.write_u64(p120 + 0x60, 0x06550000 + ci * 0x10)
+
+        def stub_2a2cf90(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("2a2cf90", args[0], args[1], args[2], args[3], args[4])
+            )
+            return None
+
+        h.run_both(
+            0x02adf390, "hle_game_02adf390",
+            [self_va, x1_va, x2_va],
+            stubs={0x02a2cf90: stub_2a2cf90},
+            check_ret_w0=False,
+        )
+    print(f"  PASS: {len(cases)}/{len(cases)} cases bit-exact!")
+
+
+def test_02adcbf0(h: Harness):
+    print("[8/9] Testing 0x02adcbf0 (gsys::ModelMaterial::apply)...")
+    rng = random.Random(20261206)
+    CUSTOM_ALIGN = STUB_BASE + 0x200
+    n_cases = 45
+    for ci in range(n_cases):
+        h.reset_heap_and_globals()
+        self_va = HEAP_BASE + 0x1000
+        ctx_va  = HEAP_BASE + 0x2000
+        x2_va   = HEAP_BASE + 0x2400
+        x24_va  = HEAP_BASE + 0x3000
+        ubo_va  = HEAP_BASE + 0x4000
+        vt_va   = HEAP_BASE + 0x4400
+
+        h.write_u64(x2_va + 0x00, HEAP_BASE + 0x5000)
+        h.write_u64(x2_va + 0x08, x24_va)
+        h.write_u64(self_va + 0x10, HEAP_BASE + 0x6000)
+        h.write_u64(self_va + 0x18, HEAP_BASE + 0x6100)
+        h.write_u64(self_va + 0x28, ubo_va)
+        h.write_u8(self_va + 0x34, 5)
+
+        same_id0 = (ci % 5 == 0)
+        same_id4 = (ci % 7 == 0)
+        h.write_u32(x24_va + 0x00, 100 + ci)
+        h.write_u32(self_va + 0x148, (100 + ci) if same_id0 else (200 + ci))
+        h.write_u32(x24_va + 0x9c, 0x1111 + ci)
+        h.write_u32(x24_va + 0xa4, 0x2222 + ci)
+        h.write_u32(x24_va + 0x94, 0x3333 + ci)
+        h.write_u32(self_va + 0x150, (0x3333 + ci) if (ci % 3 == 0) else 0x9999)
+        h.write_u32(x24_va + 0xb8, 0x4444 + ci)
+        h.write_u32(self_va + 0x174, (0x4444 + ci) if (ci % 4 == 0) else 0x8888)
+        h.write_u32(x24_va + 0xa8, 0x5555 + ci)
+        h.write_u32(self_va + 0x164, (0x5555 + ci) if (ci % 6 == 0) else 0x7777)
+
+        h.write_u32(x24_va + 0x04, 300 + ci)
+        h.write_u32(self_va + 0x40, (300 + ci) if same_id4 else (400 + ci))
+        if ci == 0:
+            mask = 0
+        elif ci == 1:
+            mask = 0x1fffffff
+        elif ci == 2:
+            mask = 0xe0000000  # upper 3 bits must be ignored!
+        else:
+            mask = rng.getrandbits(32)
+        h.write_u32(x24_va + 0x0c, mask)
+        for i in range(29):
+            h.write_u64(self_va + 0x48 + i * 8, HEAP_BASE + 0x10000 + i * 0x40)
+            h.write_u32(x24_va + 0x10 + i * 4, 0x800 + i)
+        h.write_u32(x24_va + 0x88, 10 + (ci & 3))
+        h.write_u32(self_va + 0x188, 10)
+        h.write_u64(self_va + 0x190, 0xdeadbeef)
+        h.write_u32(x24_va + 0x8c, 20 + (ci & 1))
+        h.write_u32(self_va + 0x18c, 20)
+        h.write_u64(self_va + 0x198, 0xcafebabe)
+
+        # UBO setup with 3 alignment vfn modes: 0x029dad00, 0x029c4910, custom stub
+        mode = ci % 3
+        vfn = [0x029dad00, 0x029c4910, CUSTOM_ALIGN][mode]
+        h.write_u64(ubo_va + 0x00, vt_va)
+        h.write_u64(vt_va + 0x20, vfn)
+        h.write_u32(ubo_va + 0x30, 0x120 + ci * 4)
+        h.write_u8(ubo_va + 0x39, (ci % 4) + 1)
+        h.write_u16(ubo_va + 0x3a, (ci % 5) + 1)
+        h.write_u64(ubo_va + 0x70, 0x06600000 + ci * 0x100)
+        h.write_u32(ubo_va + 0x7c, 0x40)
+
+        def stub_2951f30(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("2951f30", args[0], args[1]))
+            return None
+
+        def stub_1661000(har, side, addr, args):
+            gpu = struct.unpack("<Q", har.read_uc(args[2], 8) if side == "uc" else har.read_c(args[2], 8))[0]
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("1661000", args[0], args[1], gpu, args[3], args[4], args[5])
+            )
+            return None
+
+        def stub_2adf390(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("2adf390", args[0], args[1], args[2]))
+            return None
+
+        def stub_29d9dc0(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("29d9dc0", args[0], args[1], args[2], args[3], args[4])
+            )
+            return None
+
+        def stub_custom_align(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("align", args[0]))
+            return 0x80
+
+        stubs = {
+            0x02951f30: stub_2951f30,
+            0x01661000: stub_1661000,
+            0x02adf390: stub_2adf390,
+            0x029d9dc0: stub_29d9dc0,
+        }
+        if mode == 2:
+            stubs[CUSTOM_ALIGN] = stub_custom_align
+
+        h.run_both(
+            0x02adcbf0, "hle_game_02adcbf0",
+            [self_va, ctx_va, x2_va],
+            stubs=stubs,
+            check_mem=[(self_va, 0x200)],
+            check_ret_w0=False,
+        )
+    print(f"  PASS: {n_cases}/{n_cases} cases bit-exact (REAL 0x029dad00 + 0x029c4910 + custom vfn)!")
+
+
+def test_02adf3e0(h: Harness):
+    print("[9/9] Testing 0x02adf3e0 (gsys::ModelSceneEnv::updateFogUBO, 1,086L Tier-1)...")
+    rng = random.Random(20261207)
+    STUB_RTTI_TRUE  = STUB_BASE + 0x300
+    STUB_RTTI_FALSE = STUB_BASE + 0x310
+    STUB_CB         = STUB_BASE + 0x320
+    STUB_V20_CUSTOM = STUB_BASE + 0x330
+    STUB_GUARD_ACQ  = 0x0320e3e0
+    STUB_GUARD_REL  = 0x0320e3f0
+
+    n_cases = 32
+    for ci in range(n_cases):
+        h.reset_heap_and_globals()
+        self_va = HEAP_BASE + 0x1000
+        arr390  = HEAP_BASE + 0x2000
+        mgr_va  = HEAP_BASE + 0x4000
+        mgr_arr = HEAP_BASE + 0x4400
+        grp0    = HEAP_BASE + 0x5000
+        grp1    = HEAP_BASE + 0x5200
+        vt_x19  = HEAP_BASE + 0x6000
+        vt_true = HEAP_BASE + 0x6100
+        vt_fls  = HEAP_BASE + 0x6200
+        vt_cb   = HEAP_BASE + 0x6300
+
+        # Wire all GOT pointers for types, guards, typeinfo slots, and vtable base
+        got_base = HEAP_BASE + 0x7000
+        type_ptrs = {
+            0x042e8520: (got_base + 0x00, got_base + 0x40, 0),  # DL
+            0x04319e18: (got_base + 0x08, got_base + 0x44, 1),  # Ambient
+            0x042e7dc0: (got_base + 0x10, got_base + 0x48, 2),  # Hemi
+            0x042e7de0: (got_base + 0x18, got_base + 0x4c, 3),  # Fog
+        }
+        for got_va, (ptr_slot, val_va, tidx) in type_ptrs.items():
+            h.write_u64(got_va, ptr_slot)
+            h.write_u64(ptr_slot, val_va)
+            h.write_u16(val_va, tidx)
+
+        guard_warm = 0 if (ci % 8 == 3) else 1
+        for gi, (g_got, ti_got) in enumerate([
+            (0x042e8528, 0x042e8530),
+            (0x04319e08, 0x04319e10),
+            (0x042e7dc8, 0x042e7dd0),
+            (0x042e7de8, 0x042e7df0),
+        ]):
+            g_va  = got_base + 0x80 + gi * 0x10
+            ti_va = got_base + 0x100 + gi * 0x10
+            h.write_u64(g_got, g_va)
+            h.write_u8(g_va, guard_warm)
+            h.write_u64(ti_got, ti_va)
+            h.write_u64(ti_va, 0x06660000 + gi * 0x10)
+        h.write_u64(0x042e7dd8, got_base + 0x200)
+
+        h.write_u64(vt_true + 0x48, STUB_RTTI_TRUE)
+        h.write_u64(vt_fls  + 0x48, STUB_RTTI_FALSE)
+        h.write_u64(vt_cb   + 0x00, STUB_CB)
+
+        # Select w1 & x19 slot
+        if ci == 0:
+            w1 = 0xFFFFFFFF  # early return -1
+        elif ci == 1:
+            w1 = 1           # clean flag (bit 0 == 0) early return
+        elif ci == 2:
+            w1 = 5           # out of range (>= cnt388=3) clamps to arr390
+        else:
+            w1 = ci % 3
+
+        h.write_u8(self_va + 8, ci % 4)
+        h.write_u32(self_va + 0x388, 3)
+        h.write_u64(self_va + 0x390, arr390)
+        h.write_u64(self_va + 0x310, mgr_va)
+        h.write_u32(mgr_va + 0x1e8, 8)
+        h.write_u64(mgr_va + 0x1f0, mgr_arr)
+        for mi in range(8):
+            h.write_u64(mgr_arr + mi * 8, grp1 if mi == 2 else grp0)
+
+        # Configure x19 (all 3 entries in arr390)
+        v20_mode = ci % 3
+        v20_fn = [0x029c4910, 0x029dad00, STUB_V20_CUSTOM][v20_mode]
+        h.write_u64(vt_x19 + 0x20, v20_fn)
+
+        for slot_i in range(3):
+            x19 = arr390 + slot_i * 0xb8
+            h.write_u64(x19 + 0x00, vt_x19)
+            h.write_u64(x19 + 0x10, HEAP_BASE + 0x9000)
+            h.write_u32(x19 + 0x18, 0x400 + slot_i * 0x10)
+            h.write_u32(x19 + 0x1c, 0x11)
+            h.write_u64(x19 + 0x20, 0x06700000 + slot_i * 0x100)
+            h.write_u64(x19 + 0x28, 0x2233445566778899)
+            h.write_u32(x19 + 0x30, 0x140 + ci * 4)
+            h.write_u8(x19 + 0x39, (ci % 3) + 1)
+            h.write_u16(x19 + 0x3a, (ci % 4) + 1)
+            if ci % 2 == 0:
+                h.write_u16(x19 + 0x78, 0xFFFF)
+                h.write_u16(x19 + 0x7a, 0xFFFF)
+            else:
+                h.write_u16(x19 + 0x78, 0)
+                h.write_u16(x19 + 0x7a, 2 if (ci % 4 == 1) else 0xFFFF)
+            h.write_u32(x19 + 0x7c, 0x40 if (ci % 2 == 0) else struct.unpack("<I", struct.pack("<f", 0.375))[0])
+            if ci % 3 == 1:
+                h.write_u64(x19 + 0x80, HEAP_BASE + 0x9400)
+                h.write_u32(x19 + 0x88, 0x40)
+                h.write_u64(x19 + 0x90, vt_cb)
+            else:
+                h.write_u64(x19 + 0x80, 0)
+            h.write_u8(x19 + 0xb0, 0x00 if ci == 1 else 0x03)
+
+        # Populate grp0 and grp1 env object tables
+        def populate_grp(grp_va: int, base_off: int, seed_shift: int):
+            tbl_va  = grp_va + 0x40
+            ptrs_va = grp_va + 0x80
+            h.write_u32(grp_va + 0x18, 4)
+            h.write_u64(grp_va + 0x20, tbl_va)
+            h.write_u64(grp_va + 0x30, ptrs_va)
+            obj_cursor = HEAP_BASE + base_off
+            ptr_idx = 0
+            # type 0: DL (2 objs), type 1: Ambient (1 obj), type 2: Hemi (1 obj), type 3: Fog (4 objs)
+            counts = [2, 1, 1, 4]
+            for tidx, cnt in enumerate(counts):
+                actual_cnt = 0 if ((ci + tidx + seed_shift) % 7 == 0) else cnt
+                h.write_u16(tbl_va + tidx * 4 + 0, ptr_idx)
+                h.write_u16(tbl_va + tidx * 4 + 2, actual_cnt)
+                for j in range(actual_cnt):
+                    obj = obj_cursor
+                    obj_cursor += 0x240
+                    if ((ci + tidx + j + seed_shift) % 9 == 0):
+                        h.write_u64(ptrs_va + ptr_idx * 8, 0)
+                    else:
+                        h.write_u64(ptrs_va + ptr_idx * 8, obj)
+                        use_rtti = ((ci + tidx + j + seed_shift) % 5 != 0)
+                        h.write_u64(obj + 0x00, vt_true if use_rtti else vt_fls)
+                        h.write_u8(obj + 0x58, 0 if ((ci + tidx + j) % 6 == 0) else 1)
+                        # Populate Color4f + scale + vec3 arrays
+                        for off in (0x128, 0x150, 0x178, 0x198, 0x1a0):
+                            for k in range(4):
+                                fv = rng.uniform(-2.0, 3.0)
+                                h.write_u32(obj + off + k * 4, struct.unpack("<I", struct.pack("<f", fv))[0])
+                        # vec3 arrays for DL (+0x1f0/+0x1f8, +0x200/+0x208) and Hemi (+0x1a8/+0x1b0)
+                        v_arr1 = obj + 0x210
+                        v_arr2 = obj + 0x220
+                        h.write_u32(obj + 0x1f0, 3)
+                        h.write_u64(obj + 0x1f8, v_arr1)
+                        h.write_u32(obj + 0x200, 2)
+                        h.write_u64(obj + 0x208, v_arr2)
+                        h.write_u32(obj + 0x1a8, 3)
+                        h.write_u64(obj + 0x1b0, v_arr1)
+                    ptr_idx += 1
+
+        populate_grp(grp0, 0x10000, 0)
+        populate_grp(grp1, 0x18000, 3)
+
+        def stub_rtti_true(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("rtti1", args[0], args[1]))
+            return 1
+
+        def stub_rtti_false(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("rtti0", args[0], args[1]))
+            return 0
+
+        def stub_guard_acq(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("g_acq", args[0]))
+            return 1
+
+        def stub_guard_rel(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("g_rel", args[0]))
+            if side == "uc":
+                har.mu.mem_write(args[0], b"\x01")
+            else:
+                ctypes.memmove(har.host_mem_ptr + args[0], b"\x01", 1)
+            return None
+
+        def stub_29daa30(har, side, addr, args):
+            slot = args[2] & 0xFFFFFFFF
+            src  = args[3]
+            nbytes = 4 if slot == 5 else 16
+            payload = har.read_uc(src, nbytes) if side == "uc" else har.read_c(src, nbytes)
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("29daa30", args[0], args[1], slot, args[4], args[5], payload.hex())
+            )
+            return None
+
+        def stub_29dab90(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("29dab90", args[0], args[1], args[2], args[3], args[4], args[5], args[6])
+            )
+            return None
+
+        def stub_2addf10(har, side, addr, args):
+            s0 = har.read_sreg_u32(side, 0)
+            s1 = har.read_sreg_u32(side, 1)
+            (har.uc_trace if side == "uc" else har.c_trace).append(
+                ("2addf10", args[0], args[1], args[2], args[3], s0, s1)
+            )
+            return None
+
+        def stub_cb(har, side, addr, args):
+            payload = har.read_uc(args[1], 24) if side == "uc" else har.read_c(args[1], 24)
+            (har.uc_trace if side == "uc" else har.c_trace).append(("cb", args[0], payload.hex()))
+            return None
+
+        def stub_29c3a70(har, side, addr, args):
+            gmem = har.read_uc(args[0], 24) if side == "uc" else har.read_c(args[0], 24)
+            (har.uc_trace if side == "uc" else har.c_trace).append(("29c3a70", gmem.hex(), args[1]))
+            return None
+
+        def stub_v20_custom(har, side, addr, args):
+            (har.uc_trace if side == "uc" else har.c_trace).append(("v20", args[0]))
+            return 0x40
+
+        stubs = {
+            STUB_RTTI_TRUE:  stub_rtti_true,
+            STUB_RTTI_FALSE: stub_rtti_false,
+            STUB_CB:         stub_cb,
+            STUB_GUARD_ACQ:  stub_guard_acq,
+            STUB_GUARD_REL:  stub_guard_rel,
+            0x029daa30:      stub_29daa30,
+            0x029dab90:      stub_29dab90,
+            0x02addf10:      stub_2addf10,
+            0x029c3a70:      stub_29c3a70,
+        }
+        if v20_mode == 2:
+            stubs[STUB_V20_CUSTOM] = stub_v20_custom
+
+        h.run_both(
+            0x02adf3e0, "hle_game_02adf3e0",
+            [self_va, w1],
+            stubs=stubs,
+            check_mem=[(arr390, 3 * 0xb8)],
+            check_ret_w0=False,
+            check_ret_x0=True,
+        )
+    print(f"  PASS: {n_cases}/{n_cases} cases 0-ULP bit-exact (REAL 0x029c4910/0x029dad00/0x029a60a0 in Unicorn)!")
+
+
 def main():
     main_nso = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     assert main_nso.exists(), f"NSO not found: {main_nso}"
@@ -977,7 +1412,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         lib = compile_shared_lib(Path(td))
         count = lib.test_t13_count()
-        assert count == 5, f"Expected 5 T13 FLD entries, got {count}"
+        assert count == 9, f"Expected 9 T13 FLD entries, got {count}"
         h = Harness(main_nso, lib)
 
         test_01162dc0(h)
@@ -985,8 +1420,12 @@ def main():
         test_02adc4e0(h)
         test_01667700(h)
         test_025c0760(h)
+        test_02951f30(h)
+        test_02adf390(h)
+        test_02adcbf0(h)
+        test_02adf3e0(h)
 
-    print("\nALL 5 TIER-13 FLD FUNCTIONS PASSED 100% BIT-EXACT UNICORN DIFFERENTIAL VERIFICATION!")
+    print("\nALL 9 TIER-13 FLD FUNCTIONS PASSED 100% BIT-EXACT UNICORN DIFFERENTIAL VERIFICATION!")
 
 
 if __name__ == "__main__":

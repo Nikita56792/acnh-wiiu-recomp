@@ -63,10 +63,28 @@ typedef struct ShaderPakEntry {
     // Maps Maxwell ShaderInfo.tex[i] (0..15) -> sequential GX2 sampler binding (0..15, or 0xFF unused)
     uint8_t  vs_tex_map[SHADER_PAK_MAX_TEX];
     uint8_t  fs_tex_map[SHADER_PAK_MAX_TEX];
-    uint32_t reserved;      // Zero padding for 8-byte alignment
+    // Byte-packed VS RScale + VS NVN texture slot metadata (replaces 4-byte reserved pad,
+    // 0-initialized = backward-compatible legacy identity / no VS RScale; max_vtex == 3 in ACNH):
+    //   vs_rscale_bind_plus1: 0 = NONE (SHADER_PAK_BIND_NONE), 1..14 = GX2 VS UBO binding (val - 1)
+    //   vs_tex_slot_plus1[i]: 0 = identity (slot i), 1..32 = NVN VS texture slot ((hoff - 0x20) >> 3) + 1
+    uint8_t  vs_rscale_bind_plus1;
+    uint8_t  vs_tex_slot_plus1[3];
     // Byte offsets of texture handles in NVN texture cbuf (FS slots 0..15)
     uint16_t fs_tex_handle_off[SHADER_PAK_MAX_TEX];
 } ShaderPakEntry;
+
+static inline uint8_t shader_pak_vs_rscale_bind(const ShaderPakEntry *e) {
+    return (e && e->vs_rscale_bind_plus1 > 0u)
+               ? (uint8_t)(e->vs_rscale_bind_plus1 - 1u)
+               : (uint8_t)SHADER_PAK_BIND_NONE;
+}
+
+static inline uint32_t shader_pak_vs_tex_slot(const ShaderPakEntry *e, uint32_t i) {
+    if (e && i < 3u && e->vs_tex_slot_plus1[i] > 0u) {
+        return (uint32_t)(e->vs_tex_slot_plus1[i] - 1u);
+    }
+    return i;
+}
 
 #ifdef __cplusplus
 static_assert(sizeof(ShaderPakHeader) == 32, "ShaderPakHeader must be 32 bytes");

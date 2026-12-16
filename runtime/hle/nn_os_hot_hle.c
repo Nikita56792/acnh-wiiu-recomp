@@ -58,7 +58,9 @@ extern void hle_nn_util_tvsnprintf(Cpu *c);
 // ============================================================================
 #define NN_OS_WAITERS_BIT           0x40000000u
 #define NN_OS_RESULT_MASK           0x003FFFFFu
+#define NN_OS_R_INVALID_HANDLE      0x0000E401u
 #define NN_OS_R_TIMEOUT             0x0000EA01u
+#define NN_OS_R_CANCELLED           0x0000EC01u
 #define NN_OS_R_INVALID_STATE       0x0000FA01u
 
 #define NN_OS_ARB_WAIT_EQ           2u
@@ -125,9 +127,11 @@ extern void hle_nn_util_tvsnprintf(Cpu *c);
 #define ADDR_NN_OS_SDK_MUTEX_TRY_LOCK           (SDK_BASE + 0x000CCA60ull) // 0x050cca60
 #define ADDR_NN_OS_SDK_MUTEX_UNLOCK             (SDK_BASE + 0x000CCAA0ull) // 0x050ccaa0
 
-// TickManager / nn::os::ConvertToTimeSpan
+// TickManager / nn::os::ConvertToTimeSpan & ConvertToTick
 #define ADDR_NN_OS_TICK_MGR_CONVERT_TO_TIMESPAN (SDK_BASE + 0x000D0620ull) // 0x050d0620
 #define ADDR_NN_OS_CONVERT_TO_TIMESPAN          (SDK_BASE + 0x000CDCD0ull) // 0x050cdcd0
+#define ADDR_NN_OS_TICK_MGR_CONVERT_TO_TICK     (SDK_BASE + 0x000D06B0ull) // 0x050d06b0
+#define ADDR_NN_OS_CONVERT_TO_TICK              (SDK_BASE + 0x000CDCF0ull) // 0x050cdcf0
 
 // sead::Event (LightEventType at this+0x20) & sead::MessageQueue (MessageQueueType at this+0x00)
 // Verified directly from ACNH v1.0.0 `main` NSO0 ARM64 disassembly (MAIN_BASE = 0x01000000).
@@ -165,6 +169,14 @@ static inline void nn_os_full_barrier(void) {
     __asm__ volatile("sync" ::: "memory");
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline void nn_os_release_barrier(void) {
+#ifdef __WIIU__
+    __asm__ volatile("lwsync" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
 }
 
@@ -315,6 +327,38 @@ static inline uint32_t nn_os_cur_thread_tag(const Cpu *c) {
 __attribute__((noinline))
 static void nn_os_cs_enter_slow(Cpu *c, uint64_t cs_ga, uint32_t tag, uint32_t v) {
     uint8_t *rawp = c->mem + (uint32_t)cs_ga;
+#ifdef __WIIU__
+    // Wave I: Core 1 bounded ~12 us (750 TB ticks @ 62.15625 MHz) read-only spin-before-sleep.
+    // ZERO lwarx/stwcx. inside spin (plain lwbrx + isync only) so we never disturb the owner's
+    // release CAS on Core 0/2; retries CAS once when unlocked (0) and breaks immediately if a
+    // waiter queues (NN_OS_WAITERS_BIT) or 750 TB ticks elapse.
+    if (v != 0u && !(v & NN_OS_WAITERS_BIT) &&
+        ((uintptr_t)rawp & 3u) == 0u &&
+        wiiu_current_core() == WIIU_CORE_MAIN) {
+        uint32_t t0;
+        __asm__ __volatile__("mftb %0" : "=r"(t0));
+        for (;;) {
+            uint32_t cur;
+            __asm__ __volatile__(
+                "lwbrx %0, 0, %1\n\t"
+                "isync"
+                : "=r"(cur)
+                : "r"(rawp), "m"(*(const volatile uint32_t *)rawp)
+                : "memory"
+            );
+            if ((cur & ~NN_OS_WAITERS_BIT) == 0u) {
+                v = 0u;
+                if (nn_os_atomic_cas32_acq(rawp, cs_ga, &v, tag)) return;
+                break;
+            }
+            v = cur;
+            if (cur & NN_OS_WAITERS_BIT) break;
+            uint32_t now;
+            __asm__ __volatile__("mftb %0" : "=r"(now));
+            if ((uint32_t)(now - t0) >= 750u) break;
+        }
+    }
+#endif
     for (;;) {
         while (v != 0u && !(v & NN_OS_WAITERS_BIT)) {
             if (nn_os_atomic_cas32(rawp, cs_ga, &v, v | NN_OS_WAITERS_BIT)) {
@@ -396,17 +440,23 @@ static inline void nn_os_cv_signal_locked_fast(Cpu *c, uint64_t cv_ga, int32_t c
 }
 
 __attribute__((noinline))
-static void nn_os_cv_wait_locked(Cpu *c, uint64_t cv_ga, uint64_t cs_ga, uint32_t tag, uint64_t svc_pc) {
+static bool nn_os_cv_wait_locked(Cpu *c, uint64_t cv_ga, uint64_t cs_ga, uint32_t tag, uint64_t svc_pc) {
     c->x[0] = cs_ga;
     c->x[1] = cv_ga;
     c->x[2] = (uint64_t)tag;
     c->x[3] = 0xFFFFFFFFFFFFFFFFull;
     rt_svc(c, 0x1Cu, svc_pc);
     uint32_t r = (uint32_t)c->x[0];
-    if (__builtin_expect(r != 0u, 0)) {
-        FATAL("nn::os InternalConditionVariable::Wait svcWaitProcessWideKeyAtomic failed: 0x%x (cv=0x%llx cs=0x%llx)",
-              r, (unsigned long long)cv_ga, (unsigned long long)cs_ga);
+    if (__builtin_expect(r == 0u, 1)) {
+        return true;
     }
+    if ((r & NN_OS_RESULT_MASK) == NN_OS_R_CANCELLED) {
+        rt_unwind_point();
+        return false;
+    }
+    FATAL("nn::os InternalConditionVariable::Wait svcWaitProcessWideKeyAtomic failed: 0x%x (cv=0x%llx cs=0x%llx)",
+          r, (unsigned long long)cv_ga, (unsigned long long)cs_ga);
+    return false;
 }
 
 __attribute__((noinline))
@@ -468,13 +518,18 @@ static void hle_nn_os_signal_light_event_slow(Cpu *c, uint32_t cur) {
             rt_svc(c, 0x35u, SDK_BASE + 0x000CA5ECull);
         }
 
-        uint32_t r = (uint32_t)c->x[0];
+        uint32_t r  = (uint32_t)c->x[0];
+        uint32_t rm = r & NN_OS_RESULT_MASK;
         if (r == 0u) {
             return;
         }
-        if ((r & NN_OS_RESULT_MASK) == NN_OS_R_INVALID_STATE) {
+        if (rm == NN_OS_R_INVALID_STATE) {
             cur = 0u;
             continue;
+        }
+        if (rm == NN_OS_R_CANCELLED) {
+            rt_unwind_point();
+            return;
         }
         FATAL("nn::os::SignalLightEventImpl svcSignalToAddress failed: 0x%x (ev=0x%llx)",
               r, (unsigned long long)ev_ga);
@@ -537,8 +592,14 @@ static void hle_nn_os_wait_light_event_manual_slow(Cpu *c, uint32_t cur) {
     c->x[3] = 0xFFFFFFFFFFFFFFFFull;
     rt_svc(c, 0x34u, SDK_BASE + 0x000CA78Cull);
 
-    uint32_t r = (uint32_t)c->x[0];
-    if (r == 0u || (r & NN_OS_RESULT_MASK) == NN_OS_R_INVALID_STATE) {
+    uint32_t r  = (uint32_t)c->x[0];
+    uint32_t rm = r & NN_OS_RESULT_MASK;
+    if (r == 0u || rm == NN_OS_R_INVALID_STATE) {
+        nn_os_full_barrier();
+        return;
+    }
+    if (rm == NN_OS_R_CANCELLED) {
+        rt_unwind_point();
         nn_os_full_barrier();
         return;
     }
@@ -580,14 +641,20 @@ static void hle_nn_os_wait_light_event_auto_slow(Cpu *c, uint32_t cur) {
         c->x[3] = 0xFFFFFFFFFFFFFFFFull;
         rt_svc(c, 0x34u, SDK_BASE + 0x000CA714ull);
 
-        uint32_t r = (uint32_t)c->x[0];
+        uint32_t r  = (uint32_t)c->x[0];
+        uint32_t rm = r & NN_OS_RESULT_MASK;
         if (r == 0u) {
             nn_os_full_barrier();
             return;
         }
-        if ((r & NN_OS_RESULT_MASK) == NN_OS_R_INVALID_STATE) {
+        if (rm == NN_OS_R_INVALID_STATE) {
             cur = nn_os_atomic_ld32(ep, ev_ga);
             continue;
+        }
+        if (rm == NN_OS_R_CANCELLED) {
+            rt_unwind_point();
+            nn_os_full_barrier();
+            return;
         }
         FATAL("nn::os::WaitLightEventImpl(Auto) svcWaitForAddress failed: 0x%x (ev=0x%llx)",
               r, (unsigned long long)ev_ga);
@@ -693,7 +760,10 @@ static void nn_os_timed_wait_light_event_manual_slow(Cpu *c, uint64_t ev_ga, uin
         c->x[0] = 1ull;
         return;
     }
-    if (rm == NN_OS_R_TIMEOUT) {
+    if (rm == NN_OS_R_TIMEOUT || rm == NN_OS_R_CANCELLED) {
+        if (rm == NN_OS_R_CANCELLED) {
+            rt_unwind_point();
+        }
         nn_os_full_barrier();
         c->x[0] = 0ull;
         return;
@@ -786,7 +856,10 @@ static void nn_os_timed_wait_light_event_auto_slow(Cpu *c, uint64_t ev_ga, uint3
             cur = nn_os_atomic_ld32(ep, ev_ga);
             continue;
         }
-        if (rm == NN_OS_R_TIMEOUT) {
+        if (rm == NN_OS_R_TIMEOUT || rm == NN_OS_R_CANCELLED) {
+            if (rm == NN_OS_R_CANCELLED) {
+                rt_unwind_point();
+            }
             nn_os_full_barrier();
             c->x[0] = 0ull;
             return;
@@ -862,7 +935,7 @@ void hle_nn_os_icv_wait(Cpu *c) {
         FATAL("nn::os InternalConditionVariable::Wait mutex not owned by current thread (owner=0x%x tag=0x%x)",
               owner, tag);
     }
-    nn_os_cv_wait_locked(c, cv_ga, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+    (void)nn_os_cv_wait_locked(c, cv_ga, cs_ga, tag, SDK_BASE + 0x000D5324ull);
 }
 
 void hle_nn_os_signal_cv(Cpu *c) {
@@ -891,7 +964,9 @@ void hle_nn_os_wait_cv(Cpu *c) {
     }
 
     uint32_t tag = le_ld32(mem + (uint32_t)ttype + 0x1B0u);
-    nn_os_cv_wait_locked(c, cv_type_ga + 4ull, mtx_ga + 0x18ull, tag, SDK_BASE + 0x000D5324ull);
+    if (!nn_os_cv_wait_locked(c, cv_type_ga + 4ull, mtx_ga + 0x18ull, tag, SDK_BASE + 0x000D5324ull)) {
+        return;
+    }
 
     le_st32(mp + 0x08u, le_ld32(mp + 0x08u) + 1u);
     le_st64(mp + 0x10u, nn_os_cur_thread_type(c));
@@ -906,6 +981,7 @@ static inline void mq_enqueue_back_locked(Cpu *c, uint64_t mq_ga, uint8_t *mp, i
     int32_t  idx      = off_read + cnt;
     if (idx >= max_cnt) idx -= max_cnt;
     le_st64(c->mem + (uint32_t)(buf_ga + (uint64_t)(int64_t)idx * 8ull), data);
+    nn_os_release_barrier();
     le_st32(mp + 0x2Cu, (uint32_t)(cnt + 1));
     nn_os_cv_signal_locked_fast(c, mq_ga + 0x40ull, -1, SDK_BASE + 0x000D52D4ull);
     nn_os_notify_multiwait_list(c, mq_ga + 0x10ull);
@@ -916,8 +992,9 @@ static inline void mq_enqueue_front_locked(Cpu *c, uint64_t mq_ga, uint8_t *mp, 
     uint64_t buf_ga   = le_ld64(mp + 0x20u);
     int32_t  idx      = (off_read < 1) ? (off_read + max_cnt - 1) : (off_read - 1);
     le_st64(c->mem + (uint32_t)(buf_ga + (uint64_t)(int64_t)idx * 8ull), data);
-    le_st32(mp + 0x2Cu, (uint32_t)(cnt + 1));
     le_st32(mp + 0x30u, (uint32_t)idx);
+    nn_os_release_barrier();
+    le_st32(mp + 0x2Cu, (uint32_t)(cnt + 1));
     nn_os_cv_signal_locked_fast(c, mq_ga + 0x40ull, -1, SDK_BASE + 0x000D52D4ull);
     nn_os_notify_multiwait_list(c, mq_ga + 0x10ull);
 }
@@ -990,7 +1067,9 @@ static void hle_nn_os_send_mq_slow(Cpu *c, uint32_t tag, uint32_t v, uint32_t lo
     int32_t max_cnt = (int32_t)le_ld32(mp + 0x28u);
     int32_t cnt     = (int32_t)le_ld32(mp + 0x2Cu);
     while (cnt >= max_cnt) {
-        nn_os_cv_wait_locked(c, mq_ga + 0x3Cull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+        if (!nn_os_cv_wait_locked(c, mq_ga + 0x3Cull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+            return;
+        }
         max_cnt = (int32_t)le_ld32(mp + 0x28u);
         cnt     = (int32_t)le_ld32(mp + 0x2Cu);
     }
@@ -1023,6 +1102,7 @@ void hle_nn_os_send_mq(Cpu *c) {
         int32_t  idx      = off_read + cnt;
         if (idx >= max_cnt) idx -= max_cnt;
         le_st64(mem + buf_ga32 + ((uint32_t)idx << 3), c->x[1]);
+        nn_os_release_barrier();
         le_st32(mp + 0x2Cu, (uint32_t)(cnt + 1));
         if (__builtin_expect(le_ld32(mp + 0x40u) != 0u || le_ld32(mp + 0x18u) != (mq_ga32 + 0x10u), 0)) {
             mq_post_enqueue_unlock_slow(c, tag, 0u);
@@ -1089,6 +1169,7 @@ void hle_nn_os_try_send_mq(Cpu *c) {
         int32_t  idx      = off_read + cnt;
         if (idx >= max_cnt) idx -= max_cnt;
         le_st64(mem + buf_ga32 + ((uint32_t)idx << 3), c->x[1]);
+        nn_os_release_barrier();
         le_st32(mp + 0x2Cu, (uint32_t)(cnt + 1));
         if (__builtin_expect(le_ld32(mp + 0x40u) != 0u || le_ld32(mp + 0x18u) != (mq_ga32 + 0x10u), 0)) {
             mq_post_enqueue_unlock_slow(c, tag, 1u);
@@ -1117,7 +1198,9 @@ void hle_nn_os_jam_mq(Cpu *c) {
     int32_t max_cnt = (int32_t)le_ld32(mp + 0x28u);
     int32_t cnt     = (int32_t)le_ld32(mp + 0x2Cu);
     while (__builtin_expect(cnt >= max_cnt, 0)) {
-        nn_os_cv_wait_locked(c, mq_ga + 0x3Cull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+        if (!nn_os_cv_wait_locked(c, mq_ga + 0x3Cull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+            return;
+        }
         max_cnt = (int32_t)le_ld32(mp + 0x28u);
         cnt     = (int32_t)le_ld32(mp + 0x2Cu);
     }
@@ -1157,7 +1240,9 @@ static void hle_nn_os_receive_mq_slow(Cpu *c, uint32_t tag, uint32_t v, uint32_t
     }
     int32_t cnt = (int32_t)le_ld32(mp + 0x2Cu);
     while (cnt == 0) {
-        nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+        if (!nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+            return;
+        }
         cnt = (int32_t)le_ld32(mp + 0x2Cu);
     }
     mq_dequeue_front_locked(c, out_ga, mq_ga, mp, cnt);
@@ -1286,7 +1371,9 @@ void hle_nn_os_peek_mq(Cpu *c) {
 
     nn_os_cs_enter(c, cs_ga, tag);
     while (le_ld32(mp + 0x2Cu) == 0u) {
-        nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+        if (!nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+            return;
+        }
     }
     uint64_t buf_ga   = le_ld64(mp + 0x20u);
     int32_t  off_read = (int32_t)le_ld32(mp + 0x30u);
@@ -1364,7 +1451,9 @@ void hle_nn_os_wait_event(Cpu *c) {
     if (ep[0x10u] == 0u) {
         uint64_t bc = le_ld64(ep + 0x14u);
         do {
-            nn_os_cv_wait_locked(c, ev_ga + 0x20ull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+            if (!nn_os_cv_wait_locked(c, ev_ga + 0x20ull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+                return;
+            }
         } while (ep[0x10u] == 0u && le_ld64(ep + 0x14u) == bc);
     }
     if (ep[0x12u] == 1u) {
@@ -1504,6 +1593,60 @@ void hle_nn_os_convert_to_time_span(Cpu *c) {
     c->x[0] = (uint64_t)nn_os_ticks_to_ns((int64_t)c->x[0]);
 }
 
+// Exact 64x64->64 high-half unsigned multiply (portable PPC32, zero __uint128_t, zero __udivdi3!)
+static inline uint64_t nn_umulh64(uint64_t a, uint64_t b) {
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+// Exact for all uint64_t u: floor(u / 625) = umulh64(u, 0xD1B71758E219652C) >> 9
+static inline uint64_t nn_u64_div625_fast(uint64_t u) {
+    return nn_umulh64(u, 0xD1B71758E219652Cull) >> 9;
+}
+
+__attribute__((noinline))
+static int64_t nn_os_ns_to_ticks_slow(int64_t ns) {
+    if (ns == INT64_MIN) return INT64_MIN;
+    bool neg = (ns < 0);
+    uint64_t abs_ns = neg ? (uint64_t)(-(ns + 1)) + 1ull : (uint64_t)ns;
+    // Exact for all 0 <= abs_ns <= INT64_MAX: floor(abs_ns / 1,000,000,000)
+    uint64_t q = nn_umulh64(abs_ns, 0x112E0BE826D694B3ull) >> 26;
+    uint64_t r = abs_ns - q * 1000000000ull;
+    uint64_t rem_ticks = nn_u64_div625_fast(r * 12ull + 624ull);
+    uint64_t ticks = q * 19200000ull + rem_ticks;
+    return neg ? -(int64_t)ticks : (int64_t)ticks;
+}
+
+// Exact ns -> 19.2 MHz ticks (rounds magnitude away from zero: ceil(|ns| * 12 / 625)).
+// Verified 100% bit-exact against sdk 0x050d06b0 ARM64 disassembly across full int64_t range.
+static inline int64_t nn_os_ns_to_ticks(int64_t ns) {
+    // Fast path 1 (0 <= ns <= 357,913,889 ns = ~357.9 ms): pure 32-bit mul + magic div625 (~5 PPC cycles!)
+    if (__builtin_expect((uint64_t)ns <= 357913889ull, 1)) {
+        return (int64_t)(((uint32_t)ns * 12u + 624u) / 625u);
+    }
+    // Fast path 2 (0 <= ns <= 1,537,228,672,809,129,249 ns = ~48.7 years): pure umulh64, zero __udivdi3!
+    if (__builtin_expect((uint64_t)ns <= 1537228672809129249ull, 1)) {
+        return (int64_t)nn_u64_div625_fast((uint64_t)ns * 12ull + 624ull);
+    }
+    return nn_os_ns_to_ticks_slow(ns);
+}
+
+void hle_nn_os_tick_manager_convert_to_tick(Cpu *c) {
+    // ABI: x0 = this (TickManager*), x1 = nn::TimeSpan (int64_t ns) -> x0 = nn::os::Tick (int64_t)
+    c->x[0] = (uint64_t)nn_os_ns_to_ticks((int64_t)c->x[1]);
+}
+
+void hle_nn_os_convert_to_tick(Cpu *c) {
+    // ABI: x0 = nn::TimeSpan (int64_t ns) -> x0 = nn::os::Tick (int64_t)
+    c->x[0] = (uint64_t)nn_os_ns_to_ticks((int64_t)c->x[0]);
+}
+
 // ============================================================================
 // 7. sead::Event direct native C HLEs (LightEventType embedded at this + 0x20)
 //    Verified from main NSO0: 0x029a27d0 (wait), 0x029a27e0 (wait(TickSpan)),
@@ -1615,7 +1758,10 @@ static void hle_sead_mq_pop_slow(Cpu *c, uint64_t mq_ga, uint32_t nonblock, uint
         }
     } else {
         while (cnt == 0) {
-            nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+            if (!nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+                c->x[0] = 0ull;
+                return;
+            }
             cnt = (int32_t)le_ld32(mp + 0x2Cu);
         }
     }
@@ -1706,7 +1852,10 @@ static void hle_sead_mq_peek_slow(Cpu *c, uint64_t mq_ga, uint32_t nonblock, uin
         }
     } else {
         while (cnt == 0) {
-            nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull);
+            if (!nn_os_cv_wait_locked(c, mq_ga + 0x40ull, cs_ga, tag, SDK_BASE + 0x000D5324ull)) {
+                c->x[0] = 0ull;
+                return;
+            }
             cnt = (int32_t)le_ld32(mp + 0x2Cu);
         }
     }
@@ -1763,23 +1912,31 @@ void hle_sead_mq_peek(Cpu *c) {
     hle_sead_mq_peek_slow(c, (uint64_t)mq_ga32, nonblock, tag, 0u, 0u);
 }
 
+__attribute__((weak)) void t10_worker_latch_wake_mq(uint32_t mq_va) { (void)mq_va; }
+
 void hle_sead_mq_push(Cpu *c) {
     // ABI: x0 = sead::MessageQueue*, x1 = Element, w2 = BlockType (0=Block, !=0=NoBlock) -> w0 = bool
+    uint32_t mq_va = (uint32_t)c->x[0];
     if ((uint32_t)c->x[2] != 0u) {
         hle_nn_os_try_send_mq(c);
+        if ((c->x[0] & 1ull) != 0ull) t10_worker_latch_wake_mq(mq_va);
         return;
     }
     hle_nn_os_send_mq(c);
+    t10_worker_latch_wake_mq(mq_va);
     c->x[0] = 1ull;
 }
 
 void hle_sead_mq_jam(Cpu *c) {
     // ABI: x0 = sead::MessageQueue*, x1 = Element, w2 = BlockType (0=Block, !=0=NoBlock) -> w0 = bool
+    uint32_t mq_va = (uint32_t)c->x[0];
     if ((uint32_t)c->x[2] != 0u) {
         hle_nn_os_try_jam_mq(c);
+        if ((c->x[0] & 1ull) != 0ull) t10_worker_latch_wake_mq(mq_va);
         return;
     }
     hle_nn_os_jam_mq(c);
+    t10_worker_latch_wake_mq(mq_va);
     c->x[0] = 1ull;
 }
 
@@ -1947,10 +2104,26 @@ static void hle_nn_os_ipe_wait_slow(Cpu *c, uint32_t handle, bool auto_clear) {
         c->x[2] = 1ull;
         c->x[3] = 0xFFFFFFFFFFFFFFFFull;
         rt_svc(c, 0x18u, SDK_BASE + 0x000D4DC4ull); // svcWaitSynchronization
-        if ((uint32_t)c->x[0] != 0u) {
-            continue;
+        uint32_t r  = (uint32_t)c->x[0];
+        uint32_t rm = r & NN_OS_RESULT_MASK;
+        if (r != 0u) {
+            if (rm == NN_OS_R_CANCELLED) {
+                rt_unwind_point();
+                c->x[0] = (uint64_t)NN_OS_R_CANCELLED;
+                break;
+            }
+            if (rm == NN_OS_R_INVALID_HANDLE) {
+                c->x[0] = (uint64_t)NN_OS_R_INVALID_HANDLE;
+                break;
+            }
+            if (rm == NN_OS_R_TIMEOUT || rm == NN_OS_R_INVALID_STATE) {
+                continue;
+            }
+            c->x[0] = (uint64_t)r;
+            break;
         }
         if (!auto_clear) {
+            c->x[0] = 0ull;
             break;
         }
         wiiu_mutex_lock(g_klock);
@@ -1959,14 +2132,18 @@ static void hle_nn_os_ipe_wait_slow(Cpu *c, uint32_t handle, bool auto_clear) {
             if (__builtin_expect(o->signaled, 1)) {
                 o->signaled = false;
                 wiiu_mutex_unlock(g_klock);
+                c->x[0] = 0ull;
                 break;
             }
             // Raced with another waiter (matches svcResetSignal -> R_INVALID_STATE 0xFA01): retry wait
             wiiu_mutex_unlock(g_klock);
             continue;
         }
+        // Handle was closed concurrently between svcWaitSynchronization and reset:
+        // return R_INVALID_HANDLE (0xE401) cleanly instead of crashing with FATAL.
         wiiu_mutex_unlock(g_klock);
-        FATAL("nn::os InterProcessEventImplByHorizon::Wait invalid handle 0x%x", handle);
+        c->x[0] = (uint64_t)NN_OS_R_INVALID_HANDLE;
+        break;
     }
 
     c->sp = saved_sp;
@@ -1977,30 +2154,22 @@ void hle_nn_os_ipe_wait(Cpu *c) {
     bool     auto_clear = ((c->x[1] & 1ull) != 0ull);
 
     if (__builtin_expect(g_klock != NULL, 1)) {
+        wiiu_mutex_lock(g_klock);
         KObject *o = handle_get(handle);
-        if (o != NULL && *(const volatile bool *)&o->signaled) {
-            if (!auto_clear) {
-#ifdef __WIIU__
-                __asm__ __volatile__("lwsync" ::: "memory");
-#else
-                __atomic_thread_fence(__ATOMIC_ACQUIRE);
-#endif
-                return;
-            }
-            wiiu_mutex_lock(g_klock);
-            KObject *o2 = handle_get(handle);
-            if (__builtin_expect(o2 != NULL && o2->type == KOBJ_EVENT, 1)) {
-                if (__builtin_expect(o2->signaled, 1)) {
-                    o2->signaled = false;
-                    wiiu_mutex_unlock(g_klock);
-                    return;
-                }
-            } else {
-                wiiu_mutex_unlock(g_klock);
-                FATAL("nn::os InterProcessEventImplByHorizon::Wait invalid handle 0x%x", handle);
+        if (__builtin_expect(o == NULL || o->type != KOBJ_EVENT, 0)) {
+            wiiu_mutex_unlock(g_klock);
+            c->x[0] = (uint64_t)NN_OS_R_INVALID_HANDLE;
+            return;
+        }
+        if (__builtin_expect(o->signaled, 1)) {
+            if (auto_clear) {
+                o->signaled = false;
             }
             wiiu_mutex_unlock(g_klock);
+            c->x[0] = 0ull;
+            return;
         }
+        wiiu_mutex_unlock(g_klock);
     }
 
     hle_nn_os_ipe_wait_slow(c, handle, auto_clear);
@@ -2071,7 +2240,7 @@ void nn_os_hot_hle_register(void) {
     hle_override(ADDR_NN_OS_SDK_MUTEX_TRY_LOCK,          hle_nn_os_sdk_mutex_try_lock,     "SdkMutexType::TryLock");
     hle_override(ADDR_NN_OS_SDK_MUTEX_UNLOCK,            hle_nn_os_sdk_mutex_unlock,       "SdkMutexType::Unlock");
 
-    // 6. TickManager::ConvertToTimeSpan & nn::os::ConvertToTimeSpan (2 symbols)
+    // 6. TickManager::{ConvertToTimeSpan, ConvertToTick} & nn::os::{ConvertToTimeSpan, ConvertToTick} (4 symbols)
     uint64_t addr_tm_cts = loader_find_symbol("_ZNK2nn2os6detail11TickManager17ConvertToTimeSpanENS0_4TickE");
     if (!addr_tm_cts) addr_tm_cts = ADDR_NN_OS_TICK_MGR_CONVERT_TO_TIMESPAN;
     hle_override(addr_tm_cts,                            hle_nn_os_tick_manager_convert_to_time_span, "TickManager::ConvertToTimeSpan");
@@ -2079,6 +2248,14 @@ void nn_os_hot_hle_register(void) {
     uint64_t addr_os_cts = loader_find_symbol("_ZN2nn2os17ConvertToTimeSpanENS0_4TickE");
     if (!addr_os_cts) addr_os_cts = ADDR_NN_OS_CONVERT_TO_TIMESPAN;
     hle_override(addr_os_cts,                            hle_nn_os_convert_to_time_span,   "nn::os::ConvertToTimeSpan");
+
+    uint64_t addr_tm_ctt = loader_find_symbol("_ZNK2nn2os6detail11TickManager13ConvertToTickENS_8TimeSpanE");
+    if (!addr_tm_ctt) addr_tm_ctt = ADDR_NN_OS_TICK_MGR_CONVERT_TO_TICK;
+    hle_override(addr_tm_ctt,                            hle_nn_os_tick_manager_convert_to_tick, "TickManager::ConvertToTick");
+
+    uint64_t addr_os_ctt = loader_find_symbol("_ZN2nn2os13ConvertToTickENS_8TimeSpanE");
+    if (!addr_os_ctt) addr_os_ctt = ADDR_NN_OS_CONVERT_TO_TICK;
+    hle_override(addr_os_ctt,                            hle_nn_os_convert_to_tick,        "nn::os::ConvertToTick");
 
     // 7. sead::Event direct native C fast-paths (4 symbols)
     hle_override(ADDR_SEAD_EVENT_WAIT,                   hle_sead_event_wait,              "sead::Event::wait()");

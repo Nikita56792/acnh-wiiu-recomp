@@ -2,20 +2,24 @@
 """Stage the complete Wii U title tree (code/, content/, meta/) for Cemu 2.6 and NUSPacker WUP packaging.
 
 Uses APFS copy-on-write clones (`cp -cR`) on macOS so multi-GB RomFS/ExeFS trees consume ~0 extra disk bytes.
-Automatically sizes `cos.xml` `max_codesize` from the actual uncompressed `.text`+`.rodata`+`.data` of
+Automatically sizes `cos.xml` `max_codesize` from the actual Cafe OS Code Area footprint
+(`SHT_RPL_FILEINFO` `textSize + trampAddition + loadSize`, excluding `datamem` `.rodata`/`.data`/`.bss`
+which Cafe OS allocates in `0x10000000` MEM2 data/heap rather than `max_codesize`) across
 acnh.rpx + acnh_rt.rpl + all split acnh_main_*.rpl + acnh_sdk_*.rpl modules.
 """
 import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT.parent
-DEFAULT_EXEFS = WORKSPACE / "game/decrypted/bd68bf29c8500e9c88ca844e1a6f77e8/0"
+DEFAULT_EXEFS = Path(os.environ.get("ACNH_GAME_DIR", str(WORKSPACE / "game/decrypted"))) / "exefs"
 DEFAULT_ROMFS = ROOT / "build/romfs_wiiu"
 DEFAULT_SHADERS = ROOT / "build/shaders/wiiu_shaders.pak"
 DEFAULT_RPLS = ROOT / "build/rpls"
@@ -41,41 +45,77 @@ def clone_tree(src: Path, dst: Path):
         shutil.copytree(src, dst)
 
 
+SHT_NOBITS       = 0x00000008
+SHT_RPL_FILEINFO = 0x80000004
+SHF_ALLOC        = 0x00000002
+SHF_RPL_ZLIB     = 0x08000000
+CAFE_DATAMEM_LO  = 0x10000000
+CAFE_LOADMEM_LO  = 0xC0000000
+CAFE_CODE_ALIGN  = 0x00010000  # 64 KiB worst-case per-module Cafe OS Code Area alignment granularity
+
+
+def _align_up(val: int, align: int) -> int:
+    return ((val + align - 1) // align) * align if val > 0 else 0
+
+
+def rpl_fileinfo_sizes(path: Path) -> tuple[int, int, int]:
+    """Return (text_plus_tramp_bytes, load_bytes, data_bytes) for a Cafe OS RPX/RPL.
+
+    Reads SHT_RPL_FILEINFO directly (big-endian ELF32, decompressing SHF_RPL_ZLIB when set).
+    Falls back to summing SHF_ALLOC ELF sections partitioned by Cafe OS address space
+    (codemem < 0x10000000, datamem [0x10000000, 0xC0000000), loadmem >= 0xC0000000).
+    """
+    raw = path.read_bytes()
+    if raw[:4] != b"\x7fELF":
+        est = path.stat().st_size * 3
+        return est, 0, 0
+
+    e_shoff = struct.unpack_from(">I", raw, 32)[0]
+    e_shentsize, e_shnum = struct.unpack_from(">HH", raw, 46)
+    sec_text = 0
+    sec_load = 0
+    sec_data = 0
+    fi_sizes = None
+
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(">IIIII", raw, off + 4)
+        is_zlib = bool(sh_flags & SHF_RPL_ZLIB)
+        if sh_type == SHT_RPL_FILEINFO:
+            if is_zlib:
+                fi_raw = zlib.decompress(raw[sh_offset + 4 : sh_offset + sh_size])
+            else:
+                fi_raw = raw[sh_offset : sh_offset + sh_size]
+            if len(fi_raw) >= 40:
+                # RplFileInfo: magic(0), textSize(1), textAlign(2), dataSize(3), dataAlign(4),
+                #              loadSize(5), loadAlign(6), tempSize(7), trampAdjust(8), trampAddition(9)
+                vals = struct.unpack_from(">IIIIIIIIII", fi_raw, 0)
+                fi_text = vals[1] + vals[9]
+                fi_data = vals[3]
+                fi_load = vals[5]
+                fi_sizes = (fi_text, fi_load, fi_data)
+        if sh_flags & SHF_ALLOC:
+            uncomp = struct.unpack_from(">I", raw, sh_offset)[0] if is_zlib else sh_size
+            if CAFE_DATAMEM_LO <= sh_addr < CAFE_LOADMEM_LO:
+                sec_data += uncomp
+            elif sh_addr >= CAFE_LOADMEM_LO:
+                sec_load += uncomp
+            elif sh_type != SHT_NOBITS:
+                sec_text += uncomp
+
+    if fi_sizes is not None:
+        return fi_sizes
+    return sec_text, sec_load, sec_data
+
+
 def rpl_uncompressed_code_bytes(path: Path) -> int:
-    """Estimate uncompressed code/data load size of a Cafe OS RPX/RPL via readrpl -S."""
-    if not READRPL.exists():
-        return path.stat().st_size * 3
-    r = subprocess.run([str(READRPL), "-S", str(path)], capture_output=True, text=True)
-    total = 0
-    for line in r.stdout.splitlines():
-        # Match section lines with AX / A flags and hex size (column 6 in readrpl -S)
-        parts = line.split()
-        if len(parts) >= 8 and parts[0].startswith("["):
-            try:
-                # readrpl -S formats vary; grab hex size field safely
-                for tok in parts:
-                    if re.fullmatch(r"0x[0-9a-fA-F]+", tok):
-                        pass
-            except Exception:
-                pass
-    # Fallback via readrpl -s / ELF file size heuristic if readrpl -S format differs
-    if total == 0:
-        # Parse RPL section headers directly (big-endian ELF32 with SHF_ALLOC & ZLIB)
-        import struct, zlib
-        raw = path.read_bytes()
-        if raw[:4] == b"\x7fELF":
-            e_shoff = struct.unpack_from(">I", raw, 32)[0]
-            e_shentsize, e_shnum = struct.unpack_from(">HH", raw, 46)
-            for i in range(e_shnum):
-                off = e_shoff + i * e_shentsize
-                sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(">IIIII", raw, off + 4)
-                if sh_flags & 0x2:  # SHF_ALLOC
-                    if sh_flags & 0x08000000:  # SHF_RPL_ZLIB
-                        decomp_sz = struct.unpack_from(">I", raw, sh_offset)[0]
-                        total += decomp_sz
-                    else:
-                        total += sh_size
-    return total
+    """Return Cafe OS Code Area bytes (textSize + trampAddition + loadSize) of an RPX/RPL.
+
+    Excludes datamem (.rodata/.eh_frame/.data/.bss at 0x10000000), which Cafe OS allocates in
+    the MEM2 data area / default heap rather than inside cos.xml max_codesize (0x02000000).
+    """
+    text_sz, load_sz, _data_sz = rpl_fileinfo_sizes(path)
+    return text_sz + load_sz
 
 
 def main():
@@ -122,6 +162,7 @@ def main():
         shutil.copyfile(templates_dir / "meta.xml", meta_dir / "meta.xml")
         shutil.copyfile(templates_dir / "app.xml", code_dir / "app.xml")
     for bm_cand in (
+        *([Path(os.environ["WIIU_BOOT_MOVIE"])] if os.environ.get("WIIU_BOOT_MOVIE") else []),
         templates_dir / "bootMovie.h264",
     ):
         if bm_cand.is_file() and bm_cand.stat().st_size > 1000:
@@ -164,18 +205,42 @@ def main():
                 continue
             staged_bins.append(existing)
 
-    # 3. Compute exact uncompressed code size and update cos.xml max_codesize
-    total_alloc = 0
+    # 3. Compute exact Cafe OS Code Area footprint (textSize + loadSize, excluding datamem/bss)
+    #    and update cos.xml max_codesize.
+    #    Cafe OS maps RPX/RPL dataSize (.rodata/.eh_frame/.data/.bss @ 0x10000000) in the MEM2
+    #    data area / default heap, NOT inside max_codesize (0x02000000). Counting dataSize inside
+    #    max_codesize double-counts ~13.5 MiB of real Wii U physical MEM2!
+    total_text = 0
+    total_load = 0
+    total_data = 0
+    total_code_aligned = 0
     print("=== Staged Cafe OS Code Modules ===")
     for b in staged_bins:
-        sz = rpl_uncompressed_code_bytes(b)
-        total_alloc += sz
-        print(f"  {b.name:22s}: disk={b.stat().st_size / 1048576:6.2f} MiB  uncomp_alloc={sz / 1048576:6.2f} MiB")
+        text_sz, load_sz, data_sz = rpl_fileinfo_sizes(b)
+        code_sz = text_sz + load_sz
+        total_text += text_sz
+        total_load += load_sz
+        total_data += data_sz
+        total_code_aligned += _align_up(text_sz, CAFE_CODE_ALIGN) + _align_up(load_sz, CAFE_CODE_ALIGN)
+        print(
+            f"  {b.name:22s}: disk={b.stat().st_size / 1048576:6.2f} MiB  "
+            f"code+load={code_sz / 1048576:6.2f} MiB "
+            f"(text={text_sz / 1048576:5.2f}M load={load_sz / 1048576:4.2f}M)  "
+            f"data_mem2={data_sz / 1048576:5.2f}M"
+        )
 
-    # Round up to next 2 MiB boundary with >= 2.0 MiB headroom (floor 148 MiB = 0x09400000)
-    needed = ((total_alloc + 0x00200000 + 0x001FFFFF) // 0x00200000) * 0x00200000
+    total_code = total_text + total_load
+    # Round up per-module 64 KiB-aligned (textSize + loadSize) to next 1 MiB boundary with >= 1.0 MiB
+    # headroom for OSDynLoad import trampolines (~42 KiB), loader metadata, and Aroma hooks
+    # (floor 148 MiB = 0x09400000, cap 224 MiB = 0x0E000000).
+    needed = ((total_code_aligned + 0x00100000 + 0x000FFFFF) // 0x00100000) * 0x00100000
     max_codesize = max(0x09400000, min(0x0E000000, needed))
-    print(f"  TOTAL uncomp_alloc = {total_alloc / 1048576:.2f} MiB -> cos.xml max_codesize = {max_codesize:#010x} ({max_codesize // 1048576} MiB)")
+    print(
+        f"  TOTAL code+load = {total_code / 1048576:.2f} MiB "
+        f"(64K-aligned={total_code_aligned / 1048576:.2f} MiB; "
+        f"excluded data+bss={total_data / 1048576:.2f} MiB in MEM2) -> "
+        f"cos.xml max_codesize = {max_codesize:#010x} ({max_codesize // 1048576} MiB)"
+    )
 
     cos_path = code_dir / "cos.xml"
     cos_txt = (templates_dir / "cos.xml").read_text(encoding="utf-8")
@@ -233,6 +298,10 @@ def main():
         for pak in paks:
             clone_file(pak, content_dir / pak.name)
             print(f"Staged {pak.name} ({pak.stat().st_size / 1048576:.1f} MiB)")
+        bars_sidecar = pak_dir / "wiiu_bars_ima.bin"
+        if bars_sidecar.exists():
+            clone_file(bars_sidecar, content_dir / "wiiu_bars_ima.bin")
+            print(f"Staged BARS IMA sidecar ({bars_sidecar.stat().st_size / 1024:.1f} KiB) -> {content_dir / 'wiiu_bars_ima.bin'}")
         # Remove any legacy 66,819-file loose content/romfs tree!
         loose_romfs = content_dir / "romfs"
         if loose_romfs.exists() or loose_romfs.is_symlink():

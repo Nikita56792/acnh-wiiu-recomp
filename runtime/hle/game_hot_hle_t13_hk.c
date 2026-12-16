@@ -27,10 +27,21 @@
 
 #ifndef GAME_HOT_HLE_STANDALONE
 #include "rt.h"
+// Wave Q5: Weak stubs overridden by strong exports in game_hot_hle_t12_sys.c for
+// lock-free Core 1 + Core 2 parallel vertex skinning fan-out.
+__attribute__((weak)) uint32_t t12_amc_can_fanout_cloth(const Cpu *c) {
+    (void)c;
+    return 0u;
+}
+__attribute__((weak)) uint32_t t12_amc_try_fanout_cloth_insts(
+    Cpu *c,
+    uint32_t count,
+    void (*fn)(Cpu *c, uint32_t idx, void *user),
+    void *user) {
+    (void)c; (void)count; (void)fn; (void)user;
+    return 0u;
+}
 #else
-#ifndef ACNH_HOT
-#define ACNH_HOT
-#endif
 void guest_call(Cpu *c, uint64_t addr);
 #endif
 
@@ -289,11 +300,11 @@ ACNH_ALWAYS_INLINE void hk_timer_end_impl(Cpu *c, uint64_t self, uint64_t name, 
     hk_timer_end_slow(c, self, name, allow_tail);
 }
 
-ACNH_HOT void hle_game_02fb7d70(Cpu *c) {
+void hle_game_02fb7d70(Cpu *c) {
     hk_timer_begin_impl(c, c->x[0], c->x[1]);
 }
 
-ACNH_HOT void hle_game_02fb7de0(Cpu *c) {
+void hle_game_02fb7de0(Cpu *c) {
     hk_timer_end_impl(c, c->x[0], c->x[1], 1);
 }
 
@@ -341,7 +352,7 @@ ACNH_ALWAYS_INLINE void hk_quat_to_mat3x3_rows(uint8_t *m, uint32_t src_va, uint
     m_stf32(m, dst_mat_va + 0x28u, one_m_xx - yy);
 }
 
-ACNH_HOT void hle_game_02f56d70(Cpu *c) {
+void hle_game_02f56d70(Cpu *c) {
     uint8_t *m = c->mem;
 
     uint32_t self_va     = (uint32_t)c->x[0];
@@ -416,7 +427,7 @@ ACNH_HOT void hle_game_02f56d70(Cpu *c) {
 // 4. hclMeshBoneDeformOperator (0x0318a380, 165 insns)
 // ============================================================================
 
-ACNH_HOT void hle_game_0318a380(Cpu *c) {
+void hle_game_0318a380(Cpu *c) {
     uint8_t *m = c->mem;
 
     uint32_t self_va  = (uint32_t)c->x[0];
@@ -656,7 +667,7 @@ ACNH_ALWAYS_INLINE void hk_skinp_mul_bone(uint8_t *m, uint32_t dst_va, uint32_t 
     (oz) = (((_m0z * (lx)) + (_m1z * (ly))) + (_m2z * (lz))) + (_m3z * (lw)); \
 } while (0)
 
-static ACNH_HOT void hk_skinp_run_chunks_vec4(uint8_t *m, uint32_t self_va, uint32_t mesh_va,
+static void hk_skinp_run_chunks_vec4(uint8_t *m, uint32_t self_va, uint32_t mesh_va,
                                               uint32_t scratch, uint32_t local_p) {
     int32_t num_chunks = (int32_t)m_ld32(m, self_va + 0xa8u);
     if (num_chunks < 1) return;
@@ -759,7 +770,7 @@ static ACNH_HOT void hk_skinp_run_chunks_vec4(uint8_t *m, uint32_t self_va, uint
     }
 }
 
-static ACNH_HOT void hk_skinp_run_chunks_vec3(uint8_t *m, uint32_t self_va, uint32_t mesh_va,
+static void hk_skinp_run_chunks_vec3(uint8_t *m, uint32_t self_va, uint32_t mesh_va,
                                               uint32_t scratch, uint32_t local_p) {
     int32_t num_chunks = (int32_t)m_ld32(m, self_va + 0xa8u);
     if (num_chunks < 1) return;
@@ -854,7 +865,7 @@ static ACNH_HOT void hk_skinp_run_chunks_vec3(uint8_t *m, uint32_t self_va, uint
     }
 }
 
-ACNH_HOT void hle_game_030a3dd0(Cpu *c) {
+void hle_game_030a3dd0(Cpu *c) {
     uint8_t *m = c->mem;
 
     uint32_t self_va  = (uint32_t)c->x[0];
@@ -976,7 +987,186 @@ ACNH_ALWAYS_INLINE void hk_oskin_load_pos(const uint8_t *m, uint32_t local_p, ui
 #define HK_NOINLINE_NOCLONE __attribute__((noinline))
 #endif
 
-static HK_NOINLINE_NOCLONE ACNH_HOT void hk_oskin_blend_and_store(
+#ifdef __WIIU__
+typedef union __attribute__((aligned(16))) {
+    float    f[16];
+    uint32_t u[16];
+} HkPsMat4;
+
+typedef union __attribute__((aligned(16))) {
+    float    f[4];
+    uint32_t u[4];
+} HkPsVec4;
+
+// Non-FMA PPC32 Paired-Singles affine 4x4 matmul: out = lhs * rhs (ZERO ps_madd, 0-ULP bit-exact!)
+//   out.c0 = (lhs.c0 * rhs.c0.x + lhs.c1 * rhs.c0.y) + lhs.c2 * rhs.c0.z
+//   out.c1 = lhs.c2 * rhs.c1.z + (lhs.c0 * rhs.c1.x + lhs.c1 * rhs.c1.y)
+//   out.c2 = lhs.c2 * rhs.c2.z + (lhs.c0 * rhs.c2.x + lhs.c1 * rhs.c2.y)
+//   out.c3 = lhs.c2 * rhs.c3.z + (lhs.c1 * rhs.c3.y + (lhs.c3 + lhs.c0 * rhs.c3.x))
+static inline void hk_ps_affine_mul_4x4(HkPsMat4 *out, const HkPsMat4 *lhs, const HkPsMat4 *rhs) {
+    double b0a, b0b, b1a, b1b, b2a, b2b, oxy, oz, t0a, t0b, t1a, t1b;
+    __asm__ volatile(
+        "psq_l    %[b0a],  0(%[bp]), 0, 0\n\t"
+        "psq_l    %[b0b],  8(%[bp]), 0, 0\n\t"
+        "psq_l    %[b1a], 16(%[bp]), 0, 0\n\t"
+        "psq_l    %[b1b], 24(%[bp]), 0, 0\n\t"
+        "psq_l    %[b2a], 32(%[bp]), 0, 0\n\t"
+        "psq_l    %[b2b], 40(%[bp]), 0, 0\n\t"
+        // Col 0
+        "psq_l    %[oxy],  0(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],   8(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "psq_st   %[t0a],  0(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b],  8(%[dp]), 0, 0\n\t"
+        // Col 1
+        "psq_l    %[oxy], 16(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],  24(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "psq_st   %[t0a], 16(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b], 24(%[dp]), 0, 0\n\t"
+        // Col 2
+        "psq_l    %[oxy], 32(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],  40(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "psq_st   %[t0a], 32(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b], 40(%[dp]), 0, 0\n\t"
+        // Col 3
+        "psq_l    %[oxy], 48(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],  56(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "psq_l    %[b0a], 48(%[bp]), 0, 0\n\t"
+        "psq_l    %[b0b], 56(%[bp]), 0, 0\n\t"
+        "ps_add   %[t0a], %[b0a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[b0b], %[t0b]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "psq_st   %[t0a], 48(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b], 56(%[dp]), 0, 0"
+        : [b0a] "=&f"(b0a), [b0b] "=&f"(b0b), [b1a] "=&f"(b1a), [b1b] "=&f"(b1b),
+          [b2a] "=&f"(b2a), [b2b] "=&f"(b2b), [oxy] "=&f"(oxy), [oz]  "=&f"(oz),
+          [t0a] "=&f"(t0a), [t0b] "=&f"(t0b), [t1a] "=&f"(t1a), [t1b] "=&f"(t1b),
+          "=m"(*out)
+        : [bp] "b"(lhs), [op] "b"(rhs), [dp] "b"(out),
+          "m"(*lhs), "m"(*rhs)
+    );
+}
+#endif
+
+// Wave Q4 R1: Native C lift of 0x030a0a50 (indexed) & 0x0309fa40 (linear)
+// Havok Object-Space Skin Prepare Matrices: out[i] = (*mesh_inv) * (bone_arr[bidx] * inv_bind[i])
+// Eliminates 2.5 KiB guest stack frame spills & hundreds of hot_v_fidx_s per 16-bone cloth solve!
+static HK_NOINLINE_NOCLONE void hk_oskin_prep_matrices_impl(
+    uint8_t *m, uint32_t mesh_inv_va, uint32_t bone_arr_va,
+    uint32_t idx_arr_va, uint32_t inv_bind_va,
+    uint32_t num_bones, uint32_t out_va, int indexed) {
+    uint32_t n = num_bones & 0xfffffu;
+    if (n == 0u) return;
+
+#ifdef __WIIU__
+    HkPsMat4 A, B, C, T, O;
+    {
+        const uint8_t *ap = m + mesh_inv_va;
+        for (uint32_t j = 0u; j < 16u; j++) {
+            A.u[j] = le_ld32(ap + (j << 2));
+        }
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t bidx = indexed ? (uint32_t)m_ld16(m, idx_arr_va + (i << 1)) : i;
+        const uint8_t *bp = m + bone_arr_va + (bidx << 6);
+        const uint8_t *cp = m + inv_bind_va + (i << 6);
+        for (uint32_t j = 0u; j < 16u; j++) B.u[j] = le_ld32(bp + (j << 2));
+        for (uint32_t j = 0u; j < 16u; j++) C.u[j] = le_ld32(cp + (j << 2));
+        hk_ps_affine_mul_4x4(&T, &B, &C);
+        hk_ps_affine_mul_4x4(&O, &A, &T);
+        uint8_t *op = m + out_va + (i << 6);
+        for (uint32_t j = 0u; j < 16u; j++) le_st32(op + (j << 2), O.u[j]);
+    }
+#else
+    float a[16];
+    for (uint32_t j = 0u; j < 16u; j++) {
+        a[j] = m_ldf32(m, mesh_inv_va + (j << 2));
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t bidx = indexed ? (uint32_t)m_ld16(m, idx_arr_va + (i << 1)) : i;
+        uint32_t b_va = bone_arr_va + (bidx << 6);
+        uint32_t c_va = inv_bind_va + (i << 6);
+        uint32_t o_va = out_va + (i << 6);
+
+        float b[16], c[16], t[16];
+        for (uint32_t j = 0u; j < 16u; j++) b[j] = m_ldf32(m, b_va + (j << 2));
+        for (uint32_t j = 0u; j < 16u; j++) c[j] = m_ldf32(m, c_va + (j << 2));
+
+        // T = B * C (exact non-FMA affine 4x4 matmul)
+        for (uint32_t r = 0u; r < 4u; r++) {
+            float b0 = b[r], b1 = b[4u + r], b2 = b[8u + r], b3 = b[12u + r];
+            t[0u + r]  = (b0 * c[0u]  + b1 * c[1u])  + b2 * c[2u];
+            t[4u + r]  = b2 * c[6u]   + (b0 * c[4u]  + b1 * c[5u]);
+            t[8u + r]  = b2 * c[10u]  + (b0 * c[8u]  + b1 * c[9u]);
+            t[12u + r] = b2 * c[14u]  + (b1 * c[13u] + (b3 + b0 * c[12u]));
+        }
+
+        // O = A * T (exact non-FMA affine 4x4 matmul)
+        for (uint32_t r = 0u; r < 4u; r++) {
+            float a0 = a[r], a1 = a[4u + r], a2 = a[8u + r], a3 = a[12u + r];
+            m_stf32(m, o_va + ((0u  + r) << 2), (a0 * t[0u]  + a1 * t[1u])  + a2 * t[2u]);
+            m_stf32(m, o_va + ((4u  + r) << 2), a2 * t[6u]   + (a0 * t[4u]  + a1 * t[5u]));
+            m_stf32(m, o_va + ((8u  + r) << 2), a2 * t[10u]  + (a0 * t[8u]  + a1 * t[9u]));
+            m_stf32(m, o_va + ((12u + r) << 2), a2 * t[14u]  + (a1 * t[13u] + (a3 + a0 * t[12u])));
+        }
+    }
+#endif
+}
+
+static inline void hk_oskin_prep_matrices_030a0a50(
+    uint8_t *m, uint32_t mesh_inv_va, uint32_t bone_arr_va,
+    uint32_t idx_arr_va, uint32_t inv_bind_va,
+    uint32_t num_bones, uint32_t out_va) {
+    hk_oskin_prep_matrices_impl(m, mesh_inv_va, bone_arr_va, idx_arr_va,
+                                inv_bind_va, num_bones, out_va, 1);
+}
+
+static inline void hk_oskin_prep_matrices_0309fa40(
+    uint8_t *m, uint32_t mesh_inv_va, uint32_t bone_arr_va,
+    uint32_t inv_bind_va, uint32_t num_bones, uint32_t out_va) {
+    hk_oskin_prep_matrices_impl(m, mesh_inv_va, bone_arr_va, 0u,
+                                inv_bind_va, num_bones, out_va, 0);
+}
+
+static HK_NOINLINE_NOCLONE void hk_oskin_blend_and_store(
     uint8_t *m, uint32_t scratch,
     uint32_t bone_va, uint32_t w_va,
     int n_bones, int w16,
@@ -985,6 +1175,121 @@ static HK_NOINLINE_NOCLONE ACNH_HOT void hk_oskin_blend_and_store(
     const float k_inv255   = u32_to_f32(0x3b808081u);
     const float k_inv65535 = u32_to_f32(0x37800080u);
 
+#ifdef __WIIU__
+    if (__builtin_expect(n_bones < 2 || n_bones > 8, 0)) {
+        goto scalar_fallback;
+    }
+    // Wave Q4 R1: Non-FMA PPC32 Paired-Singles bone-matrix blend + transform (11 volatile FPRs,
+    // ZERO ps_madd, 0-ULP IEEE-754 single-precision bit-exact with scalar ARM64 fmul+fadd!).
+    HkPsMat4 mats[8];
+    float __attribute__((aligned(16))) ws[8];
+    HkPsVec4 pos;
+    HkPsVec4 out;
+    pos.f[0] = px;
+    pos.f[1] = py;
+    pos.f[2] = pz;
+    pos.f[3] = 0.0f;
+
+    for (int k = 0; k < n_bones; k++) {
+        uint32_t mk = scratch + ((uint32_t)m_ld16(m, bone_va + (uint32_t)(k << 1)) << 6);
+        ws[k] = w16 ? ((float)(uint32_t)m_ld16(m, w_va + (uint32_t)(k << 1)) * k_inv65535)
+                    : ((float)(uint32_t)m_ld8(m, w_va + (uint32_t)k)         * k_inv255);
+        const uint8_t *ms = m + mk;
+        for (uint32_t j = 0u; j < 16u; j++) {
+            mats[k].u[j] = le_ld32(ms + (j << 2));
+        }
+    }
+
+    const float *mp  = mats[0].f;
+    const float *wp  = ws;
+    const float *pp  = pos.f;
+    float       *op  = out.f;
+    uint32_t     rem = (uint32_t)(n_bones - 1);
+    double c0a, c0b, c1a, c1b, c2a, c2b, c3a, c3b, wk, ma, mb;
+    __asm__ volatile(
+        "psq_l    %[wk],   0(%[wp]), 1, 0\n\t"
+        "psq_l    %[c0a],  0(%[mp]), 0, 0\n\t"
+        "psq_l    %[c0b],  8(%[mp]), 0, 0\n\t"
+        "psq_l    %[c1a], 16(%[mp]), 0, 0\n\t"
+        "psq_l    %[c1b], 24(%[mp]), 0, 0\n\t"
+        "psq_l    %[c2a], 32(%[mp]), 0, 0\n\t"
+        "psq_l    %[c2b], 40(%[mp]), 0, 0\n\t"
+        "psq_l    %[c3a], 48(%[mp]), 0, 0\n\t"
+        "psq_l    %[c3b], 56(%[mp]), 0, 0\n\t"
+        "ps_muls0 %[c0a], %[c0a], %[wk]\n\t"
+        "ps_muls0 %[c0b], %[c0b], %[wk]\n\t"
+        "ps_muls0 %[c1a], %[c1a], %[wk]\n\t"
+        "ps_muls0 %[c1b], %[c1b], %[wk]\n\t"
+        "ps_muls0 %[c2a], %[c2a], %[wk]\n\t"
+        "ps_muls0 %[c2b], %[c2b], %[wk]\n\t"
+        "ps_muls0 %[c3a], %[c3a], %[wk]\n\t"
+        "ps_muls0 %[c3b], %[c3b], %[wk]\n\t"
+        "mtctr    %[rem]\n\t"
+        "1:\n\t"
+        "addi     %[wp],  %[wp],  4\n\t"
+        "addi     %[mp],  %[mp],  64\n\t"
+        "psq_l    %[wk],   0(%[wp]), 1, 0\n\t"
+        "psq_l    %[ma],   0(%[mp]), 0, 0\n\t"
+        "psq_l    %[mb],   8(%[mp]), 0, 0\n\t"
+        "ps_muls0 %[ma],  %[ma],  %[wk]\n\t"
+        "ps_muls0 %[mb],  %[mb],  %[wk]\n\t"
+        "ps_add   %[c0a], %[c0a], %[ma]\n\t"
+        "ps_add   %[c0b], %[c0b], %[mb]\n\t"
+        "psq_l    %[ma],  16(%[mp]), 0, 0\n\t"
+        "psq_l    %[mb],  24(%[mp]), 0, 0\n\t"
+        "ps_muls0 %[ma],  %[ma],  %[wk]\n\t"
+        "ps_muls0 %[mb],  %[mb],  %[wk]\n\t"
+        "ps_add   %[c1a], %[c1a], %[ma]\n\t"
+        "ps_add   %[c1b], %[c1b], %[mb]\n\t"
+        "psq_l    %[ma],  32(%[mp]), 0, 0\n\t"
+        "psq_l    %[mb],  40(%[mp]), 0, 0\n\t"
+        "ps_muls0 %[ma],  %[ma],  %[wk]\n\t"
+        "ps_muls0 %[mb],  %[mb],  %[wk]\n\t"
+        "ps_add   %[c2a], %[c2a], %[ma]\n\t"
+        "ps_add   %[c2b], %[c2b], %[mb]\n\t"
+        "psq_l    %[ma],  48(%[mp]), 0, 0\n\t"
+        "psq_l    %[mb],  56(%[mp]), 0, 0\n\t"
+        "ps_muls0 %[ma],  %[ma],  %[wk]\n\t"
+        "ps_muls0 %[mb],  %[mb],  %[wk]\n\t"
+        "ps_add   %[c3a], %[c3a], %[ma]\n\t"
+        "ps_add   %[c3b], %[c3b], %[mb]\n\t"
+        "bdnz     1b\n\t"
+        // out = ((c3 + c0 * px) + c1 * py) + c2 * pz (non-FMA!)
+        "psq_l    %[ma],   0(%[pp]), 0, 0\n\t"
+        "psq_l    %[mb],   8(%[pp]), 1, 0\n\t"
+        "ps_muls0 %[c0a], %[c0a], %[ma]\n\t"
+        "ps_muls0 %[c0b], %[c0b], %[ma]\n\t"
+        "ps_muls1 %[c1a], %[c1a], %[ma]\n\t"
+        "ps_muls1 %[c1b], %[c1b], %[ma]\n\t"
+        "ps_muls0 %[c2a], %[c2a], %[mb]\n\t"
+        "ps_muls0 %[c2b], %[c2b], %[mb]\n\t"
+        "ps_add   %[c3a], %[c3a], %[c0a]\n\t"
+        "ps_add   %[c3b], %[c3b], %[c0b]\n\t"
+        "ps_add   %[c3a], %[c3a], %[c1a]\n\t"
+        "ps_add   %[c3b], %[c3b], %[c1b]\n\t"
+        "ps_add   %[c3a], %[c3a], %[c2a]\n\t"
+        "ps_add   %[c3b], %[c3b], %[c2b]\n\t"
+        "psq_st   %[c3a],  0(%[op]), 0, 0\n\t"
+        "psq_st   %[c3b],  8(%[op]), 0, 0"
+        : [c0a] "=&f"(c0a), [c0b] "=&f"(c0b), [c1a] "=&f"(c1a), [c1b] "=&f"(c1b),
+          [c2a] "=&f"(c2a), [c2b] "=&f"(c2b), [c3a] "=&f"(c3a), [c3b] "=&f"(c3b),
+          [wk]  "=&f"(wk),  [ma]  "=&f"(ma),  [mb]  "=&f"(mb),
+          [mp]  "+&b"(mp),  [wp]  "+&b"(wp),
+          "=m"(out)
+        : [rem] "r"(rem), [pp] "b"(pp), [op] "b"(op),
+          "m"(mats), "m"(ws), "m"(pos)
+        : "ctr"
+    );
+    le_st32(m + dst_va + 0x00u, out.u[0]);
+    le_st32(m + dst_va + 0x04u, out.u[1]);
+    le_st32(m + dst_va + 0x08u, out.u[2]);
+    if (write_vec4) {
+        le_st32(m + dst_va + 0x0cu, out.u[3]);
+    }
+    return;
+scalar_fallback:
+#endif
+    {
     uint32_t m0 = scratch + ((uint32_t)m_ld16(m, bone_va) << 6);
     float w0 = w16 ? ((float)(uint32_t)m_ld16(m, w_va) * k_inv65535)
                    : ((float)(uint32_t)m_ld8(m, w_va)  * k_inv255);
@@ -1029,6 +1334,7 @@ static HK_NOINLINE_NOCLONE ACNH_HOT void hk_oskin_blend_and_store(
         m_stf32(m, dst_va + 0x04u, ((c3y + c0y * px) + c1y * py) + c2y * pz);
         m_stf32(m, dst_va + 0x08u, ((c3z + c0z * px) + c1z * py) + c2z * pz);
     }
+    }
 }
 
 ACNH_ALWAYS_INLINE void hk_oskin_single_and_store(uint8_t *m, uint32_t scratch,
@@ -1048,27 +1354,17 @@ ACNH_ALWAYS_INLINE void hk_oskin_single_and_store(uint8_t *m, uint32_t scratch,
     }
 }
 
-static ACNH_HOT void hk_oskin_run_chunks(uint8_t *m, uint32_t self_va, uint32_t mesh_va,
-                                         uint32_t scratch, uint32_t local_p,
-                                         int is_packed, int write_vec4) {
-    int32_t num_chunks = (int32_t)m_ld32(m, self_va + 0xf8u);
-    if (num_chunks < 1) return;
+static void hk_oskin_run_chunks_range(
+    uint8_t *m, uint32_t types_p,
+    uint32_t c8_p, uint32_t c7_p, uint32_t c6_p, uint32_t c5_p,
+    uint32_t c4_p, uint32_t c3_p, uint32_t c2_p, uint32_t c1_p,
+    uint32_t dst_base, uint32_t dst_stride,
+    uint32_t scratch, uint32_t local_p,
+    int32_t ci_lo, int32_t ci_hi,
+    int is_packed, int write_vec4) {
+    uint32_t lp_step = is_packed ? 0x80u : 0x100u;
 
-    uint32_t c8_p    = m_ldp32(m, self_va + 0x70u); // case 5: 8 bones, u16 w, stride 0x220
-    uint32_t c7_p    = m_ldp32(m, self_va + 0x80u); // case 6: 7 bones, u16 w, stride 0x1e0
-    uint32_t c6_p    = m_ldp32(m, self_va + 0x90u); // case 7: 6 bones, u16 w, stride 0x1a0
-    uint32_t c5_p    = m_ldp32(m, self_va + 0xa0u); // case 8: 5 bones, u16 w, stride 0x160
-    uint32_t c4_p    = m_ldp32(m, self_va + 0xb0u); // case 0: 4 bones, u8  w, stride 0xe0
-    uint32_t c3_p    = m_ldp32(m, self_va + 0xc0u); // case 1: 3 bones, u8  w, stride 0xb0
-    uint32_t c2_p    = m_ldp32(m, self_va + 0xd0u); // case 2: 2 bones, u8  w, stride 0x80
-    uint32_t c1_p    = m_ldp32(m, self_va + 0xe0u); // case 3: 1 bone,  no  w, stride 0x40
-    uint32_t types_p = m_ldp32(m, self_va + 0xf0u);
-
-    uint32_t dst_base   = m_ldp32(m, mesh_va + 0x18u);
-    uint32_t dst_stride = (uint32_t)m_ld8(m, mesh_va + 0x24u);
-    uint32_t lp_step    = is_packed ? 0x80u : 0x100u;
-
-    for (int32_t ci = 0; ci < num_chunks; ci++) {
+    for (int32_t ci = ci_lo; ci < ci_hi; ci++) {
         uint32_t ctype = (uint32_t)m_ld8(m, types_p + (uint32_t)ci);
         if (ctype == 0u) {
             for (uint32_t v = 0u; v < 16u; v++) {
@@ -1156,7 +1452,193 @@ static ACNH_HOT void hk_oskin_run_chunks(uint8_t *m, uint32_t self_va, uint32_t 
     }
 }
 
-ACNH_HOT void hle_game_030b2120(Cpu *c) {
+static void hk_oskin_run_chunks(uint8_t *m, uint32_t self_va, uint32_t mesh_va,
+                                         uint32_t scratch, uint32_t local_p,
+                                         int is_packed, int write_vec4) {
+    int32_t num_chunks = (int32_t)m_ld32(m, self_va + 0xf8u);
+    if (num_chunks < 1) return;
+
+    uint32_t c8_p    = m_ldp32(m, self_va + 0x70u); // case 5: 8 bones, u16 w, stride 0x220
+    uint32_t c7_p    = m_ldp32(m, self_va + 0x80u); // case 6: 7 bones, u16 w, stride 0x1e0
+    uint32_t c6_p    = m_ldp32(m, self_va + 0x90u); // case 7: 6 bones, u16 w, stride 0x1a0
+    uint32_t c5_p    = m_ldp32(m, self_va + 0xa0u); // case 8: 5 bones, u16 w, stride 0x160
+    uint32_t c4_p    = m_ldp32(m, self_va + 0xb0u); // case 0: 4 bones, u8  w, stride 0xe0
+    uint32_t c3_p    = m_ldp32(m, self_va + 0xc0u); // case 1: 3 bones, u8  w, stride 0xb0
+    uint32_t c2_p    = m_ldp32(m, self_va + 0xd0u); // case 2: 2 bones, u8  w, stride 0x80
+    uint32_t c1_p    = m_ldp32(m, self_va + 0xe0u); // case 3: 1 bone,  no  w, stride 0x40
+    uint32_t types_p = m_ldp32(m, self_va + 0xf0u);
+
+    uint32_t dst_base   = m_ldp32(m, mesh_va + 0x18u);
+    uint32_t dst_stride = (uint32_t)m_ld8(m, mesh_va + 0x24u);
+
+    hk_oskin_run_chunks_range(m, types_p,
+                              c8_p, c7_p, c6_p, c5_p, c4_p, c3_p, c2_p, c1_p,
+                              dst_base, dst_stride, scratch, local_p,
+                              0, num_chunks, is_packed, write_vec4);
+}
+
+#ifndef GAME_HOT_HLE_STANDALONE
+typedef struct T13OskinSlice {
+    uint32_t c8_p, c7_p, c6_p, c5_p, c4_p, c3_p, c2_p, c1_p;
+    uint32_t local_p;
+    int32_t  ci_lo;
+    int32_t  ci_hi;
+} T13OskinSlice;
+
+typedef struct T13OskinJob {
+    uint8_t      *m;
+    uint32_t      types_p;
+    uint32_t      dst_base;
+    uint32_t      dst_stride;
+    uint32_t      scratch;
+    int           is_packed;
+    int           write_vec4;
+    T13OskinSlice slices[2];
+} T13OskinJob;
+
+static void t13_oskin_c2_worker(Cpu *c, uint32_t idx, void *user) {
+    (void)c;
+    const T13OskinJob   *j = (const T13OskinJob *)user;
+    const T13OskinSlice *s = &j->slices[idx];
+    hk_oskin_run_chunks_range(j->m, j->types_p,
+                              s->c8_p, s->c7_p, s->c6_p, s->c5_p,
+                              s->c4_p, s->c3_p, s->c2_p, s->c1_p,
+                              j->dst_base, j->dst_stride,
+                              j->scratch, s->local_p,
+                              s->ci_lo, s->ci_hi,
+                              j->is_packed, j->write_vec4);
+}
+
+// Wave Q5: Split hclObjectSpaceSkinPOperator vertex skinning [0..mid) / [mid..num_chunks) across
+// Core 1 + Core 2 when >= 4 chunks (>= 64 vertices) and 32-byte cache-line bitmask proves 100%
+// disjoint per-vertex output (zero padding-lane race, zero Espresso false sharing!).
+static __attribute__((noinline)) int t13_oskin_try_fanout(
+    Cpu *c, uint8_t *m, uint32_t self_va, uint32_t mesh_va,
+    uint32_t scratch, uint32_t local_p, int is_packed, int write_vec4) {
+    int32_t num_chunks = (int32_t)m_ld32(m, self_va + 0xf8u);
+    if (num_chunks < 4 || t12_amc_can_fanout_cloth(c) == 0u) {
+        return 0;
+    }
+
+    uint32_t dst_base   = m_ldp32(m, mesh_va + 0x18u);
+    uint32_t dst_stride = (uint32_t)m_ld8(m, mesh_va + 0x24u);
+    uint32_t elem_bytes = write_vec4 ? 16u : 12u;
+    if (dst_stride < elem_bytes) {
+        return 0;
+    }
+
+    uint32_t c8_p    = m_ldp32(m, self_va + 0x70u);
+    uint32_t c7_p    = m_ldp32(m, self_va + 0x80u);
+    uint32_t c6_p    = m_ldp32(m, self_va + 0x90u);
+    uint32_t c5_p    = m_ldp32(m, self_va + 0xa0u);
+    uint32_t c4_p    = m_ldp32(m, self_va + 0xb0u);
+    uint32_t c3_p    = m_ldp32(m, self_va + 0xc0u);
+    uint32_t c2_p    = m_ldp32(m, self_va + 0xd0u);
+    uint32_t c1_p    = m_ldp32(m, self_va + 0xe0u);
+    uint32_t types_p = m_ldp32(m, self_va + 0xf0u);
+    uint32_t lp_step = is_packed ? 0x80u : 0x100u;
+
+    int32_t mid = num_chunks >> 1;
+
+    T13OskinJob job;
+    job.m          = m;
+    job.types_p    = types_p;
+    job.dst_base   = dst_base;
+    job.dst_stride = dst_stride;
+    job.scratch    = scratch;
+    job.is_packed  = is_packed;
+    job.write_vec4 = write_vec4;
+
+    job.slices[0].c8_p    = c8_p;
+    job.slices[0].c7_p    = c7_p;
+    job.slices[0].c6_p    = c6_p;
+    job.slices[0].c5_p    = c5_p;
+    job.slices[0].c4_p    = c4_p;
+    job.slices[0].c3_p    = c3_p;
+    job.slices[0].c2_p    = c2_p;
+    job.slices[0].c1_p    = c1_p;
+    job.slices[0].local_p = local_p;
+    job.slices[0].ci_lo   = 0;
+    job.slices[0].ci_hi   = mid;
+
+    // 2048-bit (64 KiB output buffer) physical 32-byte cache-line bitmask for Half A [0..mid)
+    uint64_t half_a_cl[32];
+    memset(half_a_cl, 0, sizeof(half_a_cl));
+    uint32_t align_off = dst_base & 31u;
+    uint32_t lp_cur    = local_p;
+
+    for (int32_t ci = 0; ci < mid; ci++) {
+        uint32_t ctype = (uint32_t)m_ld8(m, types_p + (uint32_t)ci);
+        uint32_t vptr  = 0u;
+        switch (ctype) {
+        case 0u: vptr = c4_p; c4_p += 0xe0u;  lp_cur += lp_step; break;
+        case 1u: vptr = c3_p; c3_p += 0xb0u;  lp_cur += lp_step; break;
+        case 2u: vptr = c2_p; c2_p += 0x80u;  lp_cur += lp_step; break;
+        case 3u: vptr = c1_p; c1_p += 0x40u;  lp_cur += lp_step; break;
+        case 5u: vptr = c8_p; c8_p += 0x220u; lp_cur += lp_step; break;
+        case 6u: vptr = c7_p; c7_p += 0x1e0u; lp_cur += lp_step; break;
+        case 7u: vptr = c6_p; c6_p += 0x1a0u; lp_cur += lp_step; break;
+        case 8u: vptr = c5_p; c5_p += 0x160u; lp_cur += lp_step; break;
+        default: continue;
+        }
+        for (uint32_t v = 0u; v < 16u; v++) {
+            uint32_t vidx = (uint32_t)m_ld16(m, vptr + (v << 1));
+            uint32_t b0   = align_off + vidx * dst_stride;
+            uint32_t cl0  = b0 >> 5;
+            uint32_t cl1  = (b0 + elem_bytes - 1u) >> 5;
+            if (cl1 >= 2048u) {
+                return 0;
+            }
+            half_a_cl[cl0 >> 6] |= (1ull << (cl0 & 63u));
+            half_a_cl[cl1 >> 6] |= (1ull << (cl1 & 63u));
+        }
+    }
+
+    job.slices[1].c8_p    = c8_p;
+    job.slices[1].c7_p    = c7_p;
+    job.slices[1].c6_p    = c6_p;
+    job.slices[1].c5_p    = c5_p;
+    job.slices[1].c4_p    = c4_p;
+    job.slices[1].c3_p    = c3_p;
+    job.slices[1].c2_p    = c2_p;
+    job.slices[1].c1_p    = c1_p;
+    job.slices[1].local_p = lp_cur;
+    job.slices[1].ci_lo   = mid;
+    job.slices[1].ci_hi   = num_chunks;
+
+    // Verify Half B [mid..num_chunks) touches ZERO cache lines of Half A!
+    for (int32_t ci = mid; ci < num_chunks; ci++) {
+        uint32_t ctype = (uint32_t)m_ld8(m, types_p + (uint32_t)ci);
+        uint32_t vptr  = 0u;
+        switch (ctype) {
+        case 0u: vptr = c4_p; c4_p += 0xe0u;  break;
+        case 1u: vptr = c3_p; c3_p += 0xb0u;  break;
+        case 2u: vptr = c2_p; c2_p += 0x80u;  break;
+        case 3u: vptr = c1_p; c1_p += 0x40u;  break;
+        case 5u: vptr = c8_p; c8_p += 0x220u; break;
+        case 6u: vptr = c7_p; c7_p += 0x1e0u; break;
+        case 7u: vptr = c6_p; c6_p += 0x1a0u; break;
+        case 8u: vptr = c5_p; c5_p += 0x160u; break;
+        default: continue;
+        }
+        for (uint32_t v = 0u; v < 16u; v++) {
+            uint32_t vidx = (uint32_t)m_ld16(m, vptr + (v << 1));
+            uint32_t b0   = align_off + vidx * dst_stride;
+            uint32_t cl0  = b0 >> 5;
+            uint32_t cl1  = (b0 + elem_bytes - 1u) >> 5;
+            if (cl1 >= 2048u ||
+                (half_a_cl[cl0 >> 6] & (1ull << (cl0 & 63u))) != 0ull ||
+                (half_a_cl[cl1 >> 6] & (1ull << (cl1 & 63u))) != 0ull) {
+                return 0;
+            }
+        }
+    }
+
+    return (t12_amc_try_fanout_cloth_insts(c, 2u, t13_oskin_c2_worker, &job) != 0u) ? 1 : 0;
+}
+#endif
+
+void hle_game_030b2120(Cpu *c) {
     uint8_t *m = c->mem;
 
     uint32_t self_va  = (uint32_t)c->x[0];
@@ -1187,24 +1669,18 @@ ACNH_HOT void hle_game_030b2120(Cpu *c) {
         hk_timer_begin_impl(c, ms_prep, 0x039c0722ull); // "TtPrepare Matrices"
     }
 
-    // Call Havok's pure-leaf matrix prep helpers:
+    // Wave Q4 R1: Native C lifted matrix prep helpers (0x030a0a50 indexed / 0x0309fa40 linear):
     //   used_bones >= 1 -> 0x030a0a50(mesh+0xd0, xform->0x18, self->0x58, self->0x48, num_bones, scratch)
     //   used_bones <  1 -> 0x0309fa40(mesh+0xd0, xform->0x18, self->0x48, num_bones, scratch)
-    uint64_t inv_bind = m_ld64(m, self_va + 0x48u);
-    uint64_t bone_arr = m_ld64(m, xform_va + 0x18u);
-    c->x[0] = (uint64_t)(mesh_va + 0xd0u);
-    c->x[1] = bone_arr;
+    uint32_t inv_bind = m_ldp32(m, self_va + 0x48u);
+    uint32_t bone_arr = m_ldp32(m, xform_va + 0x18u);
     if (used_bones >= 1) {
-        c->x[2] = m_ld64(m, self_va + 0x58u);
-        c->x[3] = inv_bind;
-        c->x[4] = (uint64_t)num_bones;
-        c->x[5] = (uint64_t)scratch;
-        hk_call(c, 0x030a0a50ull, 0x030b225cull);
+        uint32_t idx_arr = m_ldp32(m, self_va + 0x58u);
+        hk_oskin_prep_matrices_030a0a50(m, mesh_va + 0xd0u, bone_arr, idx_arr,
+                                        inv_bind, num_bones, scratch);
     } else {
-        c->x[2] = inv_bind;
-        c->x[3] = (uint64_t)num_bones;
-        c->x[4] = (uint64_t)scratch;
-        hk_call(c, 0x0309fa40ull, 0x030b3ed8ull);
+        hk_oskin_prep_matrices_0309fa40(m, mesh_va + 0xd0u, bone_arr,
+                                        inv_bind, num_bones, scratch);
     }
 
     if (__builtin_expect(ms_prep != 0ull, 0)) {
@@ -1216,17 +1692,26 @@ ACNH_HOT void hle_game_030b2120(Cpu *c) {
         hk_timer_begin_impl(c, ms_skin, 0x03929374ull); // "TtObject Space Deform"
     }
 
-    if (is_packed) {
-        if (write_vec4) {
-            hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 1, 1);
+    int fanned_skin = 0;
+#ifndef GAME_HOT_HLE_STANDALONE
+    if (__builtin_expect((int32_t)m_ld32(m, self_va + 0xf8u) >= 4, 0)) {
+        fanned_skin = t13_oskin_try_fanout(c, m, self_va, mesh_va, scratch, local_p,
+                                           is_packed, write_vec4);
+    }
+#endif
+    if (!fanned_skin) {
+        if (is_packed) {
+            if (write_vec4) {
+                hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 1, 1);
+            } else {
+                hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 1, 0);
+            }
         } else {
-            hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 1, 0);
-        }
-    } else {
-        if (write_vec4) {
-            hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 0, 1);
-        } else {
-            hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 0, 0);
+            if (write_vec4) {
+                hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 0, 1);
+            } else {
+                hk_oskin_run_chunks(m, self_va, mesh_va, scratch, local_p, 0, 0);
+            }
         }
     }
 

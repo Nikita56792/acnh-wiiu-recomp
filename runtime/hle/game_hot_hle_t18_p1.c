@@ -40,6 +40,11 @@ extern void t19_field_rw_read_unlock(Cpu *c, uint32_t cs_va, int mode);
 extern void hle_game_01157270(Cpu *c);
 extern void hle_game_017bccf0(Cpu *c);
 extern void hle_game_01069670(Cpu *c);
+// Wave J T44 direct C call target (weak fallback guarantees zero undefined weak relocs if linked alone).
+__attribute__((weak)) void hle_game_0115bbf0(Cpu *c) {
+    c->pc = 0x0115bbf0ull;
+    rt_dispatch(c);
+}
 #else
 #ifndef ACNH_HOT
 #define ACNH_HOT
@@ -483,7 +488,11 @@ ACNH_HOT void hle_game_0115e120(Cpu *c) {
 
     c->x[0] = (uint64_t)mgr;
     c->x[1] = (uint64_t)ctx;
+#ifndef GAME_HOT_HLE_STANDALONE
+    t18_direct_call(c, hle_game_0115bbf0, 0x0115e1d0ull);
+#else
     t18_call(c, 0x0115bbf0ull, 0x0115e1d0ull);
+#endif
 
     c->x[1] = (uint64_t)ctx;
     t18_call(c, 0x0115cde0ull, 0x0115e1d8ull);

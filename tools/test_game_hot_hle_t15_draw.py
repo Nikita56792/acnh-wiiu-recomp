@@ -12,6 +12,7 @@ Unicorn runs the REAL unstubbed ARM64 code from ACNH v1.0.0 `main` NSO for
 0x02ac43e0, 0x02adbf40, 0x02adbf60, 0x029ca990, 0x029ca970, 0x02adcfb0,
 0x02adbfb0, 0x02adc100, 0x02adc220, and ALL 32 kernels 0x02ae1140..0x02ae39e0!
 """
+import os
 import ctypes
 import random
 import struct
@@ -35,10 +36,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000

@@ -14,8 +14,16 @@ static inline int atomic_ea_ok(uint64_t a, uint32_t sz) {
     return (uint32_t)((uint32_t)a - (uint32_t)GUEST_LO) <= (g_simd_arena_size - sz);
 }
 
-static void __attribute__((noinline, cold)) atomic_oob_report(const Cpu *c, uint32_t kind, uint64_t a) {
-    if (g_simd_oob_log) g_simd_oob_log(kind, (uint32_t)a, c ? c->pc : 0ull, c ? c->x[30] : 0ull);
+#if defined(__GNUC__) && !defined(__clang__)
+#define ATOMIC_COLD_ATTR __attribute__((noinline, cold, noipa))
+#define ATOMIC_NOINL_ATTR __attribute__((noinline, noipa))
+#else
+#define ATOMIC_COLD_ATTR __attribute__((noinline, cold))
+#define ATOMIC_NOINL_ATTR __attribute__((noinline))
+#endif
+
+static void ATOMIC_COLD_ATTR atomic_oob_report(const Cpu *c, uint32_t kind, uint32_t ea) {
+    if (g_simd_oob_log) g_simd_oob_log(kind, ea, c ? c->pc : 0ull, c ? c->x[30] : 0ull);
 }
 
 // ---- Inline PPC32 rA=0 lwarx/stwcx. 8/16/32-bit lock-free atomics (zero OSFastMutex/RPL overhead).
@@ -30,20 +38,32 @@ static inline uint32_t atomic_bucket(uint64_t a) {
 }
 
 #ifdef __WIIU__
+// PPC architectural control-dependency load-acquire (`cmpw; bne-; isync`), matching GCC -mcpu=750
+// __ATOMIC_ACQUIRE: avoids PPC750CL `lwsync` (which executes as full heavyweight `sync` bus drain).
 static inline uint8_t ppc_ld8_acq(const uint8_t *p) {
-    uint8_t v = *(const volatile uint8_t *)p;
-    __asm__ __volatile__("lwsync" ::: "memory");
-    return v;
+    uint32_t v;
+    __asm__ __volatile__(
+        "lbz  %0, 0(%1)\n\t"
+        "cmpw 0, %0, %0\n\t"
+        "bne- 0, 1f\n\t"
+        "1: isync"
+        : "=&r"(v)
+        : "b"(p), "m"(*(const volatile uint8_t *)p)
+        : "cc", "memory"
+    );
+    return (uint8_t)v;
 }
 
 static inline uint16_t ppc_ld16_le_acq(const uint8_t *p) {
     uint32_t v;
     __asm__ __volatile__(
         "lhbrx %0, 0, %1\n\t"
-        "lwsync"
-        : "=r"(v)
+        "cmpw  0, %0, %0\n\t"
+        "bne-  0, 1f\n\t"
+        "1: isync"
+        : "=&r"(v)
         : "r"(p), "m"(*(const volatile uint16_t *)p)
-        : "memory"
+        : "cc", "memory"
     );
     return (uint16_t)v;
 }
@@ -52,10 +72,12 @@ static inline uint32_t ppc_ld32_le_acq(const uint8_t *p) {
     uint32_t v;
     __asm__ __volatile__(
         "lwbrx %0, 0, %1\n\t"
-        "lwsync"
-        : "=r"(v)
+        "cmpw  0, %0, %0\n\t"
+        "bne-  0, 1f\n\t"
+        "1: isync"
+        : "=&r"(v)
         : "r"(p), "m"(*(const volatile uint32_t *)p)
-        : "memory"
+        : "cc", "memory"
     );
     return v;
 }
@@ -175,10 +197,111 @@ static inline uint32_t ppc_stx32_le(uint8_t *p, uint32_t exp_le, uint32_t new_le
 }
 #endif
 
+// ---- Out-of-line cold OOB & unaligned locked fallbacks so aligned lock-free fast paths
+// compile 100% frameless on Espresso PPC32 (0 stack frame, 0 mflr/mtlr, 0 callee-saved spills).
+#ifdef __WIIU__
+#define ATOMIC_SLOW_ATTR ATOMIC_COLD_ATTR
+#else
+#define ATOMIC_SLOW_ATTR ATOMIC_NOINL_ATTR
+#endif
+
+static uint64_t ATOMIC_COLD_ATTR atomic_ldx_oob(Cpu *c, uint32_t kind, uint32_t ea) {
+    atomic_oob_report(c, kind, ea);
+    c->excl_addr = ~0ull;
+    return 0ull;
+}
+
+static uint32_t ATOMIC_COLD_ATTR atomic_stx_oob(Cpu *c, uint32_t kind, uint32_t ea) {
+    atomic_oob_report(c, kind, ea);
+    return 1u;
+}
+
+static uint64_t ATOMIC_COLD_ATTR atomic_lda_oob(Cpu *c, uint32_t kind, uint32_t ea) {
+    atomic_oob_report(c, kind, ea);
+    return 0ull;
+}
+
+static uint64_t ATOMIC_SLOW_ATTR ldx16_locked(Cpu *c, uint32_t a32) {
+    uint8_t *p = c->mem + a32;
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    rt_atomic_lock(b);
+    uint16_t v = le_ld16(p);
+    rt_atomic_unlock(b);
+    c->excl_addr = (uint64_t)a32;
+    c->excl_val = v;
+    return v;
+}
+
+static uint64_t ATOMIC_SLOW_ATTR ldx32_locked(Cpu *c, uint32_t a32) {
+    uint8_t *p = c->mem + a32;
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    rt_atomic_lock(b);
+    uint32_t v = le_ld32(p);
+    rt_atomic_unlock(b);
+    c->excl_addr = (uint64_t)a32;
+    c->excl_val = v;
+    return v;
+}
+
+static uint32_t ATOMIC_SLOW_ATTR stx16_locked(Cpu *c, uint32_t a32, uint32_t v32) {
+    uint8_t *p = c->mem + a32;
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    rt_atomic_lock(b);
+    uint32_t fail = 1u;
+    if (le_ld16(p) == (uint16_t)c->excl_val) {
+        le_st16(p, (uint16_t)v32);
+        fail = 0u;
+    }
+    rt_atomic_unlock(b);
+    return fail;
+}
+
+static uint32_t ATOMIC_SLOW_ATTR stx32_locked(Cpu *c, uint32_t a32, uint32_t v32) {
+    uint8_t *p = c->mem + a32;
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    rt_atomic_lock(b);
+    uint32_t fail = 1u;
+    if (le_ld32(p) == (uint32_t)c->excl_val) {
+        le_st32(p, v32);
+        fail = 0u;
+    }
+    rt_atomic_unlock(b);
+    return fail;
+}
+
+static uint32_t ATOMIC_NOINL_ATTR stx64_locked(Cpu *c, uint32_t a32, uint64_t v) {
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    uint8_t *p = c->mem + a32;
+    rt_atomic_lock(b);
+    uint32_t fail = 1u;
+    if (le_ld64(p) == c->excl_val) {
+        le_st64(p, v);
+        fail = 0u;
+    }
+    rt_atomic_unlock(b);
+    return fail;
+}
+
+static void ATOMIC_SLOW_ATTR stl16_locked(Cpu *c, uint32_t a32, uint32_t v32) {
+    uint8_t *p = c->mem + a32;
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    rt_atomic_lock(b);
+    le_st16(p, (uint16_t)v32);
+    rt_atomic_unlock(b);
+}
+
+static void ATOMIC_SLOW_ATTR stl32_locked(Cpu *c, uint32_t a32, uint32_t v32) {
+    uint8_t *p = c->mem + a32;
+    uint32_t b = atomic_bucket((uint64_t)a32);
+    rt_atomic_lock(b);
+    le_st32(p, v32);
+    rt_atomic_unlock(b);
+}
+
 // ---- Exclusive monitor (LDXR/STXR) & acquire-release (LDAR/STLR)
 
 ACNH_HOT uint64_t ldx8(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) { atomic_oob_report(c, 1u, a); c->excl_addr = ~0ull; return 0ull; }
+    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) return atomic_ldx_oob(c, 1u, (uint32_t)a);
     uint8_t *p = c->mem + (uint32_t)a;
 #ifdef __WIIU__
     uint8_t v = ppc_ld8_acq(p);
@@ -194,47 +317,37 @@ ACNH_HOT uint64_t ldx8(Cpu *c, uint64_t a) {
 }
 
 uint64_t ldx16(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) { atomic_oob_report(c, 2u, a); c->excl_addr = ~0ull; return 0ull; }
-    uint8_t *p = c->mem + (uint32_t)a;
-    uint16_t v;
+    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) return atomic_ldx_oob(c, 2u, (uint32_t)a);
+    uint32_t a32 = (uint32_t)a;
 #ifdef __WIIU__
+    uint8_t *p = c->mem + a32;
     if (__builtin_expect(((uintptr_t)p & 1u) == 0u, 1)) {
-        v = ppc_ld16_le_acq(p);
-    } else
-#endif
-    {
-        uint32_t b = atomic_bucket(a);
-        rt_atomic_lock(b);
-        v = le_ld16(p);
-        rt_atomic_unlock(b);
+        uint16_t v = ppc_ld16_le_acq(p);
+        c->excl_addr = (uint64_t)a32;
+        c->excl_val = v;
+        return v;
     }
-    c->excl_addr = a;
-    c->excl_val = v;
-    return v;
+#endif
+    return ldx16_locked(c, a32);
 }
 
 ACNH_HOT uint64_t ldx32(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) { atomic_oob_report(c, 4u, a); c->excl_addr = ~0ull; return 0ull; }
-    uint8_t *p = c->mem + (uint32_t)a;
-    uint32_t v;
+    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) return atomic_ldx_oob(c, 4u, (uint32_t)a);
+    uint32_t a32 = (uint32_t)a;
 #ifdef __WIIU__
+    uint8_t *p = c->mem + a32;
     if (__builtin_expect(((uintptr_t)p & 3u) == 0u, 1)) {
-        v = ppc_ld32_le_acq(p);
-    } else
-#endif
-    {
-        uint32_t b = atomic_bucket(a);
-        rt_atomic_lock(b);
-        v = le_ld32(p);
-        rt_atomic_unlock(b);
+        uint32_t v = ppc_ld32_le_acq(p);
+        c->excl_addr = (uint64_t)a32;
+        c->excl_val = v;
+        return v;
     }
-    c->excl_addr = a;
-    c->excl_val = v;
-    return v;
+#endif
+    return ldx32_locked(c, a32);
 }
 
 uint64_t ldx64(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) { atomic_oob_report(c, 8u, a); c->excl_addr = ~0ull; return 0ull; }
+    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) return atomic_ldx_oob(c, 8u, (uint32_t)a);
     uint32_t b = atomic_bucket(a);
     rt_atomic_lock(b);
     uint64_t v = le_ld64(c->mem + (uint32_t)a);
@@ -247,7 +360,7 @@ uint64_t ldx64(Cpu *c, uint64_t a) {
 ACNH_HOT uint32_t stx8(Cpu *c, uint64_t a, uint64_t v) {
     if (c->excl_addr != a) return 1u;
     c->excl_addr = ~0ull;
-    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) { atomic_oob_report(c, 0x101u, a); return 1u; }
+    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) return atomic_stx_oob(c, 0x101u, (uint32_t)a);
     uint8_t *p = c->mem + (uint32_t)a;
 #ifdef __WIIU__
     return ppc_stx8_le(p, (uint8_t)c->excl_val, (uint8_t)v);
@@ -268,63 +381,40 @@ ACNH_HOT uint32_t stx8(Cpu *c, uint64_t a, uint64_t v) {
 uint32_t stx16(Cpu *c, uint64_t a, uint64_t v) {
     if (c->excl_addr != a) return 1u;
     c->excl_addr = ~0ull;
-    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) { atomic_oob_report(c, 0x102u, a); return 1u; }
-    uint8_t *p = c->mem + (uint32_t)a;
+    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) return atomic_stx_oob(c, 0x102u, (uint32_t)a);
+    uint32_t a32 = (uint32_t)a;
 #ifdef __WIIU__
+    uint8_t *p = c->mem + a32;
     if (__builtin_expect(((uintptr_t)p & 1u) == 0u, 1)) {
         return ppc_stx16_le(p, (uint16_t)c->excl_val, (uint16_t)v);
     }
 #endif
-    uint32_t b = atomic_bucket(a);
-    rt_atomic_lock(b);
-    uint32_t fail = 1u;
-    if (le_ld16(p) == (uint16_t)c->excl_val) {
-        le_st16(p, (uint16_t)v);
-        fail = 0u;
-    }
-    rt_atomic_unlock(b);
-    return fail;
+    return stx16_locked(c, a32, (uint32_t)v);
 }
 
 ACNH_HOT uint32_t stx32(Cpu *c, uint64_t a, uint64_t v) {
     if (c->excl_addr != a) return 1u;
     c->excl_addr = ~0ull;
-    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) { atomic_oob_report(c, 0x104u, a); return 1u; }
-    uint8_t *p = c->mem + (uint32_t)a;
+    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) return atomic_stx_oob(c, 0x104u, (uint32_t)a);
+    uint32_t a32 = (uint32_t)a;
 #ifdef __WIIU__
+    uint8_t *p = c->mem + a32;
     if (__builtin_expect(((uintptr_t)p & 3u) == 0u, 1)) {
         return ppc_stx32_le(p, (uint32_t)c->excl_val, (uint32_t)v);
     }
 #endif
-    uint32_t b = atomic_bucket(a);
-    rt_atomic_lock(b);
-    uint32_t fail = 1u;
-    if (le_ld32(p) == (uint32_t)c->excl_val) {
-        le_st32(p, (uint32_t)v);
-        fail = 0u;
-    }
-    rt_atomic_unlock(b);
-    return fail;
+    return stx32_locked(c, a32, (uint32_t)v);
 }
 
 uint32_t stx64(Cpu *c, uint64_t a, uint64_t v) {
     if (c->excl_addr != a) return 1u;
     c->excl_addr = ~0ull;
-    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) { atomic_oob_report(c, 0x108u, a); return 1u; }
-    uint32_t b = atomic_bucket(a);
-    uint8_t *p = c->mem + (uint32_t)a;
-    rt_atomic_lock(b);
-    uint32_t fail = 1u;
-    if (le_ld64(p) == c->excl_val) {
-        le_st64(p, v);
-        fail = 0u;
-    }
-    rt_atomic_unlock(b);
-    return fail;
+    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) return atomic_stx_oob(c, 0x108u, (uint32_t)a);
+    return stx64_locked(c, (uint32_t)a, v);
 }
 
 ACNH_HOT uint64_t lda8(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) { atomic_oob_report(c, 1u, a); return 0ull; }
+    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) return atomic_lda_oob(c, 1u, (uint32_t)a);
     const uint8_t *p = c->mem + (uint32_t)a;
 #ifdef __WIIU__
     return ppc_ld8_acq(p);
@@ -336,7 +426,7 @@ ACNH_HOT uint64_t lda8(Cpu *c, uint64_t a) {
 }
 
 uint64_t lda16(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) { atomic_oob_report(c, 2u, a); return 0ull; }
+    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) return atomic_lda_oob(c, 2u, (uint32_t)a);
     const uint8_t *p = c->mem + (uint32_t)a;
 #ifdef __WIIU__
     if (__builtin_expect(((uintptr_t)p & 1u) == 0u, 1)) {
@@ -349,7 +439,7 @@ uint64_t lda16(Cpu *c, uint64_t a) {
 }
 
 ACNH_HOT uint64_t lda32(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) { atomic_oob_report(c, 4u, a); return 0ull; }
+    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) return atomic_lda_oob(c, 4u, (uint32_t)a);
     const uint8_t *p = c->mem + (uint32_t)a;
 #ifdef __WIIU__
     if (__builtin_expect(((uintptr_t)p & 3u) == 0u, 1)) {
@@ -362,7 +452,7 @@ ACNH_HOT uint64_t lda32(Cpu *c, uint64_t a) {
 }
 
 uint64_t lda64(Cpu *c, uint64_t a) {
-    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) { atomic_oob_report(c, 8u, a); return 0ull; }
+    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) return atomic_lda_oob(c, 8u, (uint32_t)a);
     uint32_t b = atomic_bucket(a);
     rt_atomic_lock(b);
     uint64_t v = le_ld64(c->mem + (uint32_t)a);
@@ -371,7 +461,7 @@ uint64_t lda64(Cpu *c, uint64_t a) {
 }
 
 ACNH_HOT void stl8(Cpu *c, uint64_t a, uint64_t v) {
-    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) { atomic_oob_report(c, 0x101u, a); return; }
+    if (__builtin_expect(!atomic_ea_ok(a, 1u), 0)) { atomic_oob_report(c, 0x101u, (uint32_t)a); return; }
     uint8_t *p = c->mem + (uint32_t)a;
 #ifdef __WIIU__
     ppc_st8_rel(p, (uint8_t)v);
@@ -384,37 +474,33 @@ ACNH_HOT void stl8(Cpu *c, uint64_t a, uint64_t v) {
 }
 
 void stl16(Cpu *c, uint64_t a, uint64_t v) {
-    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) { atomic_oob_report(c, 0x102u, a); return; }
-    uint8_t *p = c->mem + (uint32_t)a;
+    if (__builtin_expect(!atomic_ea_ok(a, 2u), 0)) { atomic_oob_report(c, 0x102u, (uint32_t)a); return; }
+    uint32_t a32 = (uint32_t)a;
 #ifdef __WIIU__
+    uint8_t *p = c->mem + a32;
     if (__builtin_expect(((uintptr_t)p & 1u) == 0u, 1)) {
         ppc_st16_le_rel(p, (uint16_t)v);
         return;
     }
 #endif
-    uint32_t b = atomic_bucket(a);
-    rt_atomic_lock(b);
-    le_st16(p, (uint16_t)v);
-    rt_atomic_unlock(b);
+    stl16_locked(c, a32, (uint32_t)v);
 }
 
 ACNH_HOT void stl32(Cpu *c, uint64_t a, uint64_t v) {
-    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) { atomic_oob_report(c, 0x104u, a); return; }
-    uint8_t *p = c->mem + (uint32_t)a;
+    if (__builtin_expect(!atomic_ea_ok(a, 4u), 0)) { atomic_oob_report(c, 0x104u, (uint32_t)a); return; }
+    uint32_t a32 = (uint32_t)a;
 #ifdef __WIIU__
+    uint8_t *p = c->mem + a32;
     if (__builtin_expect(((uintptr_t)p & 3u) == 0u, 1)) {
         ppc_st32_le_rel(p, (uint32_t)v);
         return;
     }
 #endif
-    uint32_t b = atomic_bucket(a);
-    rt_atomic_lock(b);
-    le_st32(p, (uint32_t)v);
-    rt_atomic_unlock(b);
+    stl32_locked(c, a32, (uint32_t)v);
 }
 
 void stl64(Cpu *c, uint64_t a, uint64_t v) {
-    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) { atomic_oob_report(c, 0x108u, a); return; }
+    if (__builtin_expect(!atomic_ea_ok(a, 8u), 0)) { atomic_oob_report(c, 0x108u, (uint32_t)a); return; }
     uint32_t b = atomic_bucket(a);
     rt_atomic_lock(b);
     le_st64(c->mem + (uint32_t)a, v);

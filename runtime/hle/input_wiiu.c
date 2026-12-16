@@ -69,16 +69,30 @@ static bool            g_hid_hw_inited;
 static uint64_t        g_last_poll_ns;
 static uint64_t        g_last_kpad_scan_ns;
 
-// Rumble state
-static WiiuRumbleValue g_rumble_vals[2];
+// Rumble state (guarded exclusively by g_rumble_lock; NEVER hold g_pad_lock across motor IPCs!)
+static WiiuMutex      *g_rumble_lock;
+static WiiuRumbleValue g_rumble_vals[2] = {
+    {0.0f, 160.0f, 0.0f, 320.0f},
+    {0.0f, 160.0f, 0.0f, 320.0f},
+};
 static bool            g_rumble_allowed = true;
 static bool            g_rumble_motor_on;
-static int             g_last_rumble_duty = -1;
+static int             g_rumble_level;
 static uint64_t        g_last_rumble_ns;
+static bool            g_pro_motor_on;
+static int32_t         g_pro_motor_chan = -1;
+static bool            g_pro_pwm_active;
+static uint64_t        g_pro_pwm_start_ns;
+
+// Lock-free atomic snapshots (32-bit plain load/store -> zero lwarx/stwcx. hazards on Espresso)
+static uint32_t        g_rumble_hw_active;
+static int32_t         g_pro_chan_atomic        = -1;
+static int32_t         g_pro_active_chan_atomic = -1;
 
 static void ensure_pad_init(void) {
     if (!g_pad_lock) g_pad_lock = wiiu_mutex_create();
     if (!g_poll_lock) g_poll_lock = wiiu_mutex_create();
+    if (!g_rumble_lock) g_rumble_lock = wiiu_mutex_create();
     if (g_hid_hw_inited) return;
     g_hid_hw_inited = true;
     g_vpad_cache.accel_y = -1.0f;
@@ -127,57 +141,258 @@ static int32_t pick_stick(int32_t a, int32_t b) {
     return bb > aa ? b : a;
 }
 
-static void apply_rumble_hw(void) {
 #ifdef __WIIU__
-    float mag = 0.0f;
-    if (g_rumble_allowed) {
-        for (int i = 0; i < 2; i++) {
-            if (g_rumble_vals[i].low_amp > mag) mag = g_rumble_vals[i].low_amp;
-            if (g_rumble_vals[i].high_amp > mag) mag = g_rumble_vals[i].high_amp;
-        }
+// 8-level front-loaded 16-bit PWM table (length = 16 bits = 2 bytes, LSB-first).
+// Bit 0 is ALWAYS 1 for 0 ms attack; levels 2..8 are 2-bit pair aligned for exact
+// duty-cycle parity between Real Wii U (16 bits @ 120 Hz = 133.3 ms) and Cemu 2.6
+// (8 x 16 ms = 128 ms, 2-bit OR per slot).
+static const uint8_t kRumblePwm[9][2] = {
+    {0x00u, 0x00u}, // Level 0: OFF
+    {0x01u, 0x00u}, // Level 1:  6.25% Wii U / 12.5% Cemu (crisp 1-slot tick)
+    {0x03u, 0x03u}, // Level 2: 25.0%
+    {0x33u, 0x03u}, // Level 3: 37.5%
+    {0x33u, 0x33u}, // Level 4: 50.0%
+    {0xCFu, 0x33u}, // Level 5: 62.5%
+    {0xCFu, 0xCFu}, // Level 6: 75.0%
+    {0xFFu, 0xCFu}, // Level 7: 87.5%
+    {0xFFu, 0xFFu}, // Level 8: 100.0%
+};
+#endif
+
+#define RUMBLE_JUMP_MIN_NS     33000000ull  // 33 ms: sharp jump (|delta| >= 2)
+#define RUMBLE_SMALL_MIN_NS    66000000ull  // 66 ms: small delta (|delta| == 1)
+#define RUMBLE_STEADY_NS      128000000ull  // 128 ms: sustained same-level refresh (<= 7.8 Hz)
+#define RUMBLE_PRO_STEP_NS     50000000ull  // 50 ms: Pro Controller software PWM step
+#define RUMBLE_TRYLOCK_MAX_NS  20000000ull  // 20 ms: bounded trylock on fg-release/shutdown
+
+static float rumble_clamp_amp(float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    return v;
+}
+
+static float rumble_clamp_freq(float v, float lo, float hi, float def_hz) {
+    if (!isfinite(v)) return def_hz;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static WiiuRumbleValue sanitize_rumble_value(const WiiuRumbleValue *in) {
+    WiiuRumbleValue out;
+    out.low_amp  = rumble_clamp_amp(in->low_amp);
+    out.low_hz   = rumble_clamp_freq(in->low_hz,  40.0f,  650.0f, 160.0f);
+    out.high_amp = rumble_clamp_amp(in->high_amp);
+    out.high_hz  = rumble_clamp_freq(in->high_hz, 80.0f, 1300.0f, 320.0f);
+    return out;
+}
+
+static void rumble_reset_vals_locked(void) {
+    for (int i = 0; i < 2; i++) {
+        g_rumble_vals[i].low_amp  = 0.0f;
+        g_rumble_vals[i].low_hz   = 160.0f;
+        g_rumble_vals[i].high_amp = 0.0f;
+        g_rumble_vals[i].high_hz  = 320.0f;
     }
-    bool want = mag > 0.08f;
+}
+
+static float rumble_compute_mag(const WiiuRumbleValue vals[2]) {
+    float e[2];
+    for (int s = 0; s < 2; s++) {
+        float la = rumble_clamp_amp(vals[s].low_amp);
+        float lf = rumble_clamp_freq(vals[s].low_hz,  40.0f,  650.0f, 160.0f);
+        float ha = rumble_clamp_amp(vals[s].high_amp);
+        float hf = rumble_clamp_freq(vals[s].high_hz, 80.0f, 1300.0f, 320.0f);
+        float lw = (lf < 120.0f) ? 1.12f : 1.00f;
+        float hw = (hf > 450.0f) ? 0.55f : 0.72f;
+        float a  = la * lw;
+        float b  = ha * hw;
+        float hi = (a > b) ? a : b;
+        float lo = (a < b) ? a : b;
+        float es = hi + 0.35f * lo;
+        e[s] = (es > 1.0f) ? 1.0f : es;
+    }
+    float mhi = (e[0] > e[1]) ? e[0] : e[1];
+    float mlo = (e[0] < e[1]) ? e[0] : e[1];
+    float mag = mhi + 0.20f * mlo;
+    if (!isfinite(mag) || mag < 0.0f) return 0.0f;
+    if (mag > 1.0f) mag = 1.0f;
+    return mag;
+}
+
+static int rumble_mag_to_level(float mag) {
+    if (!isfinite(mag) || mag <= 0.03f) return 0;
+    if (mag <= 0.14f) return 1;
+    if (mag <= 0.26f) return 2;
+    if (mag <= 0.40f) return 3;
+    if (mag <= 0.55f) return 4;
+    if (mag <= 0.70f) return 5;
+    if (mag <= 0.84f) return 6;
+    if (mag <= 0.94f) return 7;
+    return 8;
+}
+
+// Caller MUST hold g_rumble_lock and MUST NOT hold g_pad_lock or g_poll_lock.
+static void apply_rumble_hw_locked(int32_t pro_chan) {
+#ifdef __WIIU__
+    float mag = g_rumble_allowed ? rumble_compute_mag(g_rumble_vals) : 0.0f;
+    int new_lvl = rumble_mag_to_level(mag);
+    bool want_on = (new_lvl > 0);
+
+    // Idle fast path: 0 IPC when already off and remaining off.
+    if (!want_on && !g_rumble_motor_on && !g_pro_motor_on && g_pro_motor_chan < 0) {
+        return;
+    }
+
     uint64_t now = wiiu_time_ns();
-    if (want) {
-        int duty = (int)(mag * 120.0f + 0.5f);
-        if (duty < 1) duty = 1;
-        if (duty > 120) duty = 120;
-        // Throttle motor control updates (only resend on duty change or every 100 ms while running)
-        // VPADControlMotor length is in BITS (120 bits = 15 bytes = 1 second @ 120 Hz).
-        if (!g_rumble_motor_on || duty != g_last_rumble_duty || (now - g_last_rumble_ns) >= 100000000ull) {
-            static uint8_t pattern[15];
-            memset(pattern, 0, sizeof pattern);
-            int acc = 0;
-            for (int bit = 0; bit < 120; bit++) {
-                acc += duty;
-                if (acc >= 120) {
-                    acc -= 120;
-                    pattern[bit >> 3] |= (uint8_t)(1u << (bit & 7));
-                }
-            }
-            VPADControlMotor(VPAD_CHAN_0, pattern, 120);
-            if (g_pad.pro_connected && g_pad.pro_chan >= 0) {
-                WPADControlMotor((WPADChan)g_pad.pro_chan, TRUE);
-            }
-            g_rumble_motor_on = true;
-            g_last_rumble_duty = duty;
+
+    if (!want_on) {
+        // ON -> OFF: stop GamePad + Pro motor once and clear state.
+        if (g_rumble_motor_on) {
+            VPADStopMotor(VPAD_CHAN_0);
+        }
+        if (g_pro_motor_on && g_pro_motor_chan >= 0 && g_pro_motor_chan < 4) {
+            WPADControlMotor((WPADChan)g_pro_motor_chan, FALSE);
+        }
+        g_rumble_motor_on  = false;
+        g_rumble_level     = 0;
+        g_last_rumble_ns   = now;
+        g_pro_motor_on     = false;
+        g_pro_motor_chan   = -1;
+        g_pro_pwm_active   = false;
+        g_pro_pwm_start_ns = 0ull;
+        __atomic_store_n(&g_pro_active_chan_atomic, -1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rumble_hw_active, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    // Re-check foreground & ProcUI running state inside g_rumble_lock BEFORE starting motors.
+    if (!wiiu_platform_in_foreground() || !wiiu_platform_proc_running()) {
+        return;
+    }
+
+    // Mark active before motor IPCs so concurrent fg-release/shutdown never skips stop.
+    __atomic_store_n(&g_rumble_hw_active, 1u, __ATOMIC_RELEASE);
+
+    // 1. GamePad (VPAD) with Cemu 5-slot FIFO rate-limiting
+    uint8_t pat[16];
+    memset(pat, 0, sizeof pat);
+    pat[0] = kRumblePwm[new_lvl][0];
+    pat[1] = kRumblePwm[new_lvl][1];
+
+    if (!g_rumble_motor_on) {
+        // OFF -> ON: 0 ms latency
+        (void)VPADControlMotor(VPAD_CHAN_0, pat, 16u);
+        g_rumble_motor_on = true;
+        g_rumble_level    = new_lvl;
+        g_last_rumble_ns  = now;
+    } else {
+        uint64_t elapsed = (now >= g_last_rumble_ns) ? (now - g_last_rumble_ns) : 0ull;
+        int delta = new_lvl - g_rumble_level;
+        int abs_delta = (delta < 0) ? -delta : delta;
+        if (abs_delta >= 2 && elapsed >= RUMBLE_JUMP_MIN_NS) {
+            // Sharp jump: flush Cemu FIFO for crisp attack
+            VPADStopMotor(VPAD_CHAN_0);
+            (void)VPADControlMotor(VPAD_CHAN_0, pat, 16u);
+            g_rumble_level   = new_lvl;
+            g_last_rumble_ns = now;
+        } else if (abs_delta == 1 && elapsed >= RUMBLE_SMALL_MIN_NS) {
+            (void)VPADControlMotor(VPAD_CHAN_0, pat, 16u);
+            g_rumble_level   = new_lvl;
+            g_last_rumble_ns = now;
+        } else if (abs_delta == 0 && elapsed >= RUMBLE_STEADY_NS) {
+            // Sustained same level: <= 7.8 Hz refresh
+            (void)VPADControlMotor(VPAD_CHAN_0, pat, 16u);
             g_last_rumble_ns = now;
         }
-    } else if (g_rumble_motor_on) {
-        VPADStopMotor(VPAD_CHAN_0);
-        if (g_pad.pro_connected && g_pad.pro_chan >= 0) {
-            WPADControlMotor((WPADChan)g_pad.pro_chan, FALSE);
-        }
-        g_rumble_motor_on = false;
-        g_last_rumble_duty = 0;
-        g_last_rumble_ns = now;
     }
+
+    // 2. Pro Controller (WPAD) edge-triggered 50 ms software PWM
+    bool pro_valid = (pro_chan >= 0 && pro_chan < 4);
+    if (g_pro_motor_chan >= 0 && (!pro_valid || g_pro_motor_chan != pro_chan)) {
+        // Pro disconnected or changed channel: ALWAYS stop old channel!
+        if (g_pro_motor_on) {
+            WPADControlMotor((WPADChan)g_pro_motor_chan, FALSE);
+        }
+        g_pro_motor_on     = false;
+        g_pro_motor_chan   = -1;
+        g_pro_pwm_active   = false;
+        g_pro_pwm_start_ns = 0ull;
+        __atomic_store_n(&g_pro_active_chan_atomic, -1, __ATOMIC_RELEASE);
+    }
+
+    if (pro_valid) {
+        if (WPADIsMotorEnabled() == FALSE) {
+            if (g_pro_motor_on && g_pro_motor_chan >= 0 && g_pro_motor_chan < 4) {
+                WPADControlMotor((WPADChan)g_pro_motor_chan, FALSE);
+            }
+            g_pro_motor_on     = false;
+            g_pro_motor_chan   = -1;
+            g_pro_pwm_active   = false;
+            g_pro_pwm_start_ns = 0ull;
+            __atomic_store_n(&g_pro_active_chan_atomic, -1, __ATOMIC_RELEASE);
+        } else {
+            if (!g_pro_pwm_active) {
+                g_pro_pwm_start_ns = now;
+                g_pro_pwm_active   = true;
+            }
+            uint64_t pro_elapsed = (now >= g_pro_pwm_start_ns) ? (now - g_pro_pwm_start_ns) : 0ull;
+            uint64_t step = pro_elapsed / RUMBLE_PRO_STEP_NS;
+            bool want_pro = false;
+            if (new_lvl >= 5) {
+                want_pro = true;
+            } else if (new_lvl >= 2) {
+                want_pro = ((step & 1ull) == 0ull);
+            } else {
+                // new_lvl == 1: 50 ms ON / 150 ms OFF
+                want_pro = ((step & 3ull) == 0ull);
+            }
+            g_pro_motor_chan = pro_chan;
+            if (want_pro != g_pro_motor_on) {
+                if (want_pro) {
+                    __atomic_store_n(&g_pro_active_chan_atomic, pro_chan, __ATOMIC_RELEASE);
+                    WPADControlMotor((WPADChan)pro_chan, TRUE);
+                    g_pro_motor_on = true;
+                } else {
+                    WPADControlMotor((WPADChan)pro_chan, FALSE);
+                    g_pro_motor_on = false;
+                    __atomic_store_n(&g_pro_active_chan_atomic, -1, __ATOMIC_RELEASE);
+                }
+            }
+        }
+    }
+#else
+    (void)pro_chan;
 #endif
 }
 
+// Called from wiiu_input_poll() AFTER releasing g_pad_lock and g_poll_lock.
+// Zero cost when idle (single atomic load); drives Pro 50 ms PWM edges,
+// Pro disconnect motor-stop, and sustained VPAD refreshes while active.
+static void wiiu_rumble_tick_from_poll(void) {
+    if (__atomic_load_n(&g_rumble_hw_active, __ATOMIC_ACQUIRE) == 0u) return;
+    if (!g_rumble_lock) return;
+    int32_t pro_chan = __atomic_load_n(&g_pro_chan_atomic, __ATOMIC_ACQUIRE);
+    wiiu_mutex_lock(g_rumble_lock);
+    apply_rumble_hw_locked(pro_chan);
+    wiiu_mutex_unlock(g_rumble_lock);
+}
+
+static void touch_step_locked(bool hw_down, int32_t tx, int32_t ty, uint64_t now_ns);
+static void touch_reset_locked(void);
+static void touch_step_from_pad(void);
+
 void wiiu_input_poll(void) {
+    if (!wiiu_platform_in_foreground()) return;
     ensure_pad_init();
 #ifdef __WIIU__
+    // Query bot touch override BEFORE acquiring g_poll_lock / g_pad_lock
+    // to preserve lock ordering (never nest g_pad_lock -> g_bot.lock).
+    bool bot_down = false;
+    int32_t bot_x = 0;
+    int32_t bot_y = 0;
+    acnh_bot_apply_touch(&bot_down, &bot_x, &bot_y);
+
     wiiu_mutex_lock(g_poll_lock);
 
     // 1. Poll Wii U GamePad (VPAD_CHAN_0), retaining prior state on NO_SAMPLES / BUSY
@@ -208,18 +423,31 @@ void wiiu_input_poll(void) {
         apply_stick_deadzone(vpad.leftStick.x, vpad.leftStick.y, &vp.lx, &vp.ly);
         apply_stick_deadzone(vpad.rightStick.x, vpad.rightStick.y, &vp.rx, &vp.ry);
 
-        // Calibrated GamePad touch screen -> Switch 1280x720 touch coordinates
-        if (vpad.tpNormal.touched && vpad.tpNormal.validity == VPAD_VALID) {
-            VPADTouchData cal;
-            memset(&cal, 0, sizeof cal);
-            VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &cal, &vpad.tpNormal);
-            vp.touch_down = true;
-            vp.touch_x = (int32_t)cal.x;
-            vp.touch_y = (int32_t)cal.y;
-            if (vp.touch_x < 0) vp.touch_x = 0;
-            if (vp.touch_x > 1279) vp.touch_x = 1279;
-            if (vp.touch_y < 0) vp.touch_y = 0;
-            if (vp.touch_y > 719) vp.touch_y = 719;
+        // Calibrated GamePad touch screen -> Switch 1280x720 touch coordinates.
+        // Use Cafe OS 1st-stage filtered sample (tpFiltered1) and hold last valid
+        // coords across transient resistive ADC invalid glitches (e.g. mid-tap or
+        // lift-off) so coordinates never jump outside a UI key rect or emit a
+        // spurious release.
+        const VPADTouchData *tp = &vpad.tpFiltered1;
+        if (tp->touched) {
+            if (tp->validity == VPAD_VALID) {
+                VPADTouchData cal;
+                memset(&cal, 0, sizeof cal);
+                VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &cal, tp);
+                vp.touch_down = true;
+                vp.touch_x = (int32_t)cal.x;
+                vp.touch_y = (int32_t)cal.y;
+                if (vp.touch_x < 0) vp.touch_x = 0;
+                if (vp.touch_x > 1279) vp.touch_x = 1279;
+                if (vp.touch_y < 0) vp.touch_y = 0;
+                if (vp.touch_y > 719) vp.touch_y = 719;
+            } else if (g_vpad_cache.touch_down) {
+                vp.touch_down = true;
+                vp.touch_x = g_vpad_cache.touch_x;
+                vp.touch_y = g_vpad_cache.touch_y;
+            }
+        } else {
+            vp.touch_down = false;
         }
 
         // GamePad 6-axis sensor (accelerometer + gyro + integrated angle)
@@ -353,25 +581,54 @@ void wiiu_input_poll(void) {
     }
 
     wiiu_mutex_lock(g_pad_lock);
-    g_pad = merged;
-    g_last_poll_ns = wiiu_time_ns();
-    apply_rumble_hw();
+    bool still_fg = wiiu_platform_in_foreground();
+    if (still_fg) {
+        g_pad = merged;
+        uint64_t poll_done_ns = wiiu_time_ns();
+        g_last_poll_ns = poll_done_ns;
+        touch_step_locked(bot_down ? true : merged.touch_down,
+                          bot_down ? bot_x : merged.touch_x,
+                          bot_down ? bot_y : merged.touch_y,
+                          poll_done_ns);
+    }
     wiiu_mutex_unlock(g_pad_lock);
 
+    if (!still_fg) {
+        memset(&g_vpad_cache, 0, sizeof g_vpad_cache);
+        g_vpad_cache.accel_y = -1.0f;
+        g_vpad_valid = false;
+        memset(&g_kpad_cache, 0, sizeof g_kpad_cache);
+        g_kpad_cache.pro_chan = -1;
+        g_kpad_valid = false;
+        g_last_kpad_scan_ns = 0ull;
+        wiiu_mutex_unlock(g_poll_lock);
+        return;
+    }
+
+    int32_t pro_chan = (merged.pro_connected && merged.pro_chan >= 0 && merged.pro_chan < 4)
+                     ? (int32_t)merged.pro_chan : -1;
+    __atomic_store_n(&g_pro_chan_atomic, pro_chan, __ATOMIC_RELEASE);
+
     wiiu_mutex_unlock(g_poll_lock);
+
+    // Drive Pro Controller 50 ms PWM edges / disconnect motor-stop outside g_pad_lock & g_poll_lock.
+    wiiu_rumble_tick_from_poll();
+#else
+    touch_step_from_pad();
 #endif
 }
 
-static void poll_if_stale(void) {
+static bool poll_if_stale(void) {
     ensure_pad_init();
     uint64_t now = wiiu_time_ns();
     wiiu_mutex_lock(g_pad_lock);
-    bool stale = (now - g_last_poll_ns >= 4000000ull);
+    bool stale = (now >= g_last_poll_ns && (now - g_last_poll_ns) >= 4000000ull);
     if (stale) g_last_poll_ns = now;
     wiiu_mutex_unlock(g_pad_lock);
     if (stale) {
         wiiu_input_poll();
     }
+    return stale;
 }
 
 uint64_t wiiu_input_buttons_now(void) {
@@ -387,49 +644,156 @@ uint64_t wiiu_input_buttons_now(void) {
 // ---- Vibration helpers (shared with hid IPC service)
 int wiiu_rumble_side(uint32_t h) {
     if ((h & ~1u) == 0x03000000u) return (int)(h & 1u);
-    if ((h & 0xFF00FF00u) == 0 && (h & 0xFFu) >= 1 && (h & 0xFFu) <= 5 && ((h >> 16) & 0xFFu) <= 1) {
-        return (int)((h >> 16) & 1u);
+    if ((h & 0xFF000000u) == 0u) {
+        uint32_t dev_type = h & 0xFFu;
+        uint32_t npad_id  = (h >> 8) & 0xFFu;
+        uint32_t side     = (h >> 16) & 0xFFu;
+        if (dev_type >= 1u && dev_type <= 7u &&
+            (npad_id <= 7u || npad_id == NPAD_ID_HANDHELD) &&
+            side <= 1u) {
+            return (int)side;
+        }
     }
     return -1;
 }
 
 void wiiu_rumble_send(uint32_t handle, const WiiuRumbleValue *val) {
+    if (!wiiu_platform_in_foreground() || !wiiu_platform_proc_running()) return;
     ensure_pad_init();
     int side = wiiu_rumble_side(handle);
     if (side < 0 || !val) return;
-    wiiu_mutex_lock(g_pad_lock);
-    if (g_rumble_allowed) {
-        g_rumble_vals[side] = *val;
-        apply_rumble_hw();
+    WiiuRumbleValue sanitized = sanitize_rumble_value(val);
+    int32_t pro_chan = __atomic_load_n(&g_pro_chan_atomic, __ATOMIC_ACQUIRE);
+    wiiu_mutex_lock(g_rumble_lock);
+    if (g_rumble_allowed && wiiu_platform_in_foreground() && wiiu_platform_proc_running()) {
+        g_rumble_vals[side] = sanitized;
+        apply_rumble_hw_locked(pro_chan);
     }
-    wiiu_mutex_unlock(g_pad_lock);
+    wiiu_mutex_unlock(g_rumble_lock);
 }
 
 WiiuRumbleValue wiiu_rumble_get(uint32_t handle) {
     WiiuRumbleValue v = {0.0f, 160.0f, 0.0f, 320.0f};
-    if (!g_pad_lock) return v;
+    if (!g_rumble_lock) return v;
     int side = wiiu_rumble_side(handle);
-    wiiu_mutex_lock(g_pad_lock);
-    if (side >= 0 && g_rumble_allowed) v = g_rumble_vals[side];
-    wiiu_mutex_unlock(g_pad_lock);
+    if (side < 0) return v;
+    wiiu_mutex_lock(g_rumble_lock);
+    if (g_rumble_allowed) v = g_rumble_vals[side];
+    wiiu_mutex_unlock(g_rumble_lock);
     return v;
 }
 
 void wiiu_rumble_permit(bool allowed) {
     ensure_pad_init();
-    wiiu_mutex_lock(g_pad_lock);
+    int32_t pro_chan = __atomic_load_n(&g_pro_chan_atomic, __ATOMIC_ACQUIRE);
+    wiiu_mutex_lock(g_rumble_lock);
     g_rumble_allowed = allowed;
-    if (!allowed) memset(g_rumble_vals, 0, sizeof g_rumble_vals);
-    apply_rumble_hw();
-    wiiu_mutex_unlock(g_pad_lock);
+    if (!allowed) rumble_reset_vals_locked();
+    apply_rumble_hw_locked(pro_chan);
+    wiiu_mutex_unlock(g_rumble_lock);
 }
 
 bool wiiu_rumble_permitted(void) {
-    if (!g_pad_lock) return true;
-    wiiu_mutex_lock(g_pad_lock);
+    if (!g_rumble_lock) return true;
+    wiiu_mutex_lock(g_rumble_lock);
     bool a = g_rumble_allowed;
-    wiiu_mutex_unlock(g_pad_lock);
+    wiiu_mutex_unlock(g_rumble_lock);
     return a;
+}
+
+static bool mutex_trylock_bounded(WiiuMutex *m, uint64_t timeout_ns) {
+    if (!m) return false;
+    if (wiiu_mutex_trylock(m)) return true;
+    uint64_t start = wiiu_time_ns();
+    for (int iter = 0; iter < 40; iter++) {
+        uint64_t now = wiiu_time_ns();
+        if (now >= start && (now - start) >= timeout_ns) return false;
+        wiiu_sleep_ns(1000000ull); // 1 ms
+        if (wiiu_mutex_trylock(m)) return true;
+    }
+    return false;
+}
+
+static void rumble_force_stop(void) {
+    // O(1) lock-free fast path when no rumble hardware is active
+    if (__atomic_load_n(&g_rumble_hw_active, __ATOMIC_ACQUIRE) == 0u) return;
+
+    bool locked = mutex_trylock_bounded(g_rumble_lock, RUMBLE_TRYLOCK_MAX_NS);
+    int32_t old_ch = -1;
+    if (locked) {
+        old_ch = (g_pro_motor_chan >= 0 && g_pro_motor_chan < 4)
+               ? g_pro_motor_chan
+               : __atomic_load_n(&g_pro_active_chan_atomic, __ATOMIC_ACQUIRE);
+        rumble_reset_vals_locked();
+        g_rumble_motor_on  = false;
+        g_rumble_level     = 0;
+        g_last_rumble_ns   = 0ull;
+        g_pro_motor_on     = false;
+        g_pro_motor_chan   = -1;
+        g_pro_pwm_active   = false;
+        g_pro_pwm_start_ns = 0ull;
+    } else {
+        old_ch = __atomic_load_n(&g_pro_active_chan_atomic, __ATOMIC_ACQUIRE);
+        if (old_ch < 0 || old_ch >= 4) {
+            int32_t cur_ch = __atomic_load_n(&g_pro_chan_atomic, __ATOMIC_ACQUIRE);
+            if (cur_ch >= 0 && cur_ch < 4) old_ch = cur_ch;
+        }
+    }
+
+#ifdef __WIIU__
+    VPADStopMotor(VPAD_CHAN_0);
+    if (old_ch >= 0 && old_ch < 4) {
+        WPADControlMotor((WPADChan)old_ch, FALSE);
+    }
+#else
+    (void)old_ch;
+#endif
+
+    __atomic_store_n(&g_pro_active_chan_atomic, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rumble_hw_active, 0u, __ATOMIC_RELEASE);
+
+    if (locked) {
+        wiiu_mutex_unlock(g_rumble_lock);
+    }
+}
+
+void wiiu_input_release_foreground(void) {
+    if (!g_poll_lock && !g_pad_lock) return;
+
+    // Preserve lock order (g_poll_lock -> g_pad_lock) with bounded trylocks so
+    // ProcUI foreground release never deadlocks against a concurrent hardware poll.
+    bool poll_locked = mutex_trylock_bounded(g_poll_lock, RUMBLE_TRYLOCK_MAX_NS);
+    if (poll_locked) {
+        memset(&g_vpad_cache, 0, sizeof g_vpad_cache);
+        g_vpad_cache.accel_y = -1.0f;
+        g_vpad_valid = false;
+        memset(&g_kpad_cache, 0, sizeof g_kpad_cache);
+        g_kpad_cache.pro_chan = -1;
+        g_kpad_valid = false;
+        g_last_kpad_scan_ns = 0ull;
+    }
+
+    bool pad_locked = mutex_trylock_bounded(g_pad_lock, RUMBLE_TRYLOCK_MAX_NS);
+    if (pad_locked) {
+        memset(&g_pad, 0, sizeof g_pad);
+        g_pad.accel_y  = -1.0f;
+        g_pad.pro_chan = -1;
+        g_last_poll_ns = 0ull;
+        touch_reset_locked();
+        wiiu_mutex_unlock(g_pad_lock);
+    }
+
+    if (poll_locked) {
+        wiiu_mutex_unlock(g_poll_lock);
+    }
+}
+
+void wiiu_rumble_release_foreground(void) {
+    rumble_force_stop();
+}
+
+void wiiu_rumble_shutdown(void) {
+    rumble_force_stop();
 }
 
 // ============================================================================
@@ -548,7 +912,7 @@ static void hle_hid_bind_style_event(Cpu *c) {
 //   0x0C: int32 reserved
 //   0x10 + i*0x28: TouchState {
 //     0x00: int64 delta_time_ns
-//     0x08: uint32 attributes
+//     0x08: uint32 attributes (1 = TouchAttribute::Start, 2 = TouchAttribute::End)
 //     0x0C: int32 finger_id
 //     0x10: int32 x (0..1279)
 //     0x14: int32 y (0..719)
@@ -557,55 +921,244 @@ static void hle_hid_bind_style_event(Cpu *c) {
 //     0x20: int32 rotation_angle
 //     0x24: int32 reserved
 //   }
-static bool     g_prev_touch_down;
-static uint32_t g_touch_finger_id;
+#define TOUCH_RING_CAP            16u
+#define TOUCH_STATES16_RECENT_NS  250000000ull // 250 ms: GetTouchScreenStates<16> active window
+#define TOUCH_REL_PENDING_MAX_NS  120000000ull // 120 ms: max hold waiting for UI to poll Start
 
-static void fill_touch_state(uint64_t out_ga, int max_touches) {
-    if (!out_ga || max_touches <= 0) return;
-    poll_if_stale();
-    g_zero(out_ga, (size_t)(0x10 + 0x28 * max_touches));
-    g_st64(out_ga + 0x00, (uint64_t)(++g_touch_sampling));
+typedef struct {
+    int64_t  sampling;
+    uint32_t attributes; // 0 = hold, 1 = TouchAttribute::Start, 2 = TouchAttribute::End
+    uint32_t finger_id;
+    int32_t  x;
+    int32_t  y;
+    bool     listed;
+} TouchRingEntry;
+
+// All touch ring state is guarded by g_pad_lock (no lwarx/stwcx., no __thread).
+static TouchRingEntry g_touch_ring[TOUCH_RING_CAP];
+static uint32_t       g_touch_ring_head;
+static uint32_t       g_touch_ring_count;
+static bool           g_touch_active;
+static bool           g_touch_ui_saw_down;
+static uint64_t       g_touch_ui_saw_ns;
+static bool           g_touch_rel_pending;
+static uint64_t       g_touch_rel_pending_ns;
+static uint64_t       g_last_states16_ns;
+static uint32_t       g_touch_finger_id;
+static int32_t        g_touch_last_x;
+static int32_t        g_touch_last_y;
+
+static void touch_ring_push_locked(bool listed, uint32_t attributes,
+                                   uint32_t finger_id, int32_t x, int32_t y) {
+    if (g_touch_ring_count == 0u) {
+        g_touch_ring_head = 0u;
+        g_touch_ring_count = 1u;
+    } else {
+        g_touch_ring_head = (g_touch_ring_head + 1u) % TOUCH_RING_CAP;
+        if (g_touch_ring_count < TOUCH_RING_CAP) {
+            g_touch_ring_count++;
+        }
+    }
+    TouchRingEntry *e = &g_touch_ring[g_touch_ring_head];
+    e->sampling   = ++g_touch_sampling;
+    e->listed     = listed;
+    e->attributes = attributes;
+    e->finger_id  = finger_id;
+    e->x          = x;
+    e->y          = y;
+}
+
+static void touch_reset_locked(void) {
+    if (g_touch_active) {
+        touch_ring_push_locked(true, 2u /* TouchAttribute::End */,
+                               g_touch_finger_id,
+                               g_touch_last_x, g_touch_last_y);
+        touch_ring_push_locked(false, 0u, 0u, 0, 0);
+    } else if (g_touch_ring_count > 0u && g_touch_ring[g_touch_ring_head].listed) {
+        touch_ring_push_locked(false, 0u, 0u, 0, 0);
+    }
+    g_touch_active         = false;
+    g_touch_rel_pending    = false;
+    g_touch_rel_pending_ns = 0ull;
+    g_touch_ui_saw_down    = false;
+    g_touch_ui_saw_ns      = 0ull;
+    g_last_states16_ns     = 0ull;
+}
+
+static void touch_step_locked(bool hw_down, int32_t tx, int32_t ty, uint64_t now_ns) {
+    if (!g_touch_active) {
+        if (hw_down) {
+            g_touch_active         = true;
+            g_touch_ui_saw_down    = false;
+            g_touch_rel_pending    = false;
+            g_touch_rel_pending_ns = 0ull;
+            g_touch_finger_id++;
+            g_touch_last_x         = tx;
+            g_touch_last_y         = ty;
+            touch_ring_push_locked(true, 1u /* TouchAttribute::Start */,
+                                   g_touch_finger_id, tx, ty);
+        } else {
+            // Push at most ONE idle sample after a listed sample (or on initial boot);
+            // never push duplicate idle samples so lag spikes never evict End from the 16-entry ring.
+            if (g_touch_ring_count == 0u || g_touch_ring[g_touch_ring_head].listed) {
+                touch_ring_push_locked(false, 0u, 0u, 0, 0);
+            }
+        }
+    } else {
+        if (hw_down && !g_touch_rel_pending) {
+            g_touch_last_x = tx;
+            g_touch_last_y = ty;
+            if (g_touch_ui_saw_down) {
+                touch_ring_push_locked(true, 0u /* Hold */,
+                                       g_touch_finger_id, tx, ty);
+            }
+        } else {
+            if (!g_touch_ui_saw_down) {
+                // Quick tap lifted before GetTouchScreenStates<16> observed Start.
+                // Hold Start at ring head ONLY while GetTouchScreenStates<16> is recently
+                // active (<250 ms) AND for at most 120 ms; otherwise emit End immediately so
+                // GetTouchScreenState<1> never stays permanently stuck at count == 1 after
+                // SwkbdPage/guiTouchManager closes.
+                bool states16_recent = (g_last_states16_ns != 0ull &&
+                                        now_ns >= g_last_states16_ns &&
+                                        (now_ns - g_last_states16_ns) < TOUCH_STATES16_RECENT_NS);
+                if (states16_recent) {
+                    if (!g_touch_rel_pending) {
+                        g_touch_rel_pending    = true;
+                        g_touch_rel_pending_ns = now_ns;
+                    }
+                    if (now_ns >= g_touch_rel_pending_ns &&
+                        (now_ns - g_touch_rel_pending_ns) < TOUCH_REL_PENDING_MAX_NS) {
+                        return;
+                    }
+                }
+                g_touch_active         = false;
+                g_touch_rel_pending    = false;
+                g_touch_rel_pending_ns = 0ull;
+                touch_ring_push_locked(true, 2u /* TouchAttribute::End */,
+                                       g_touch_finger_id,
+                                       g_touch_last_x, g_touch_last_y);
+            } else if (!g_touch_rel_pending ||
+                       (now_ns >= g_touch_ui_saw_ns &&
+                        (now_ns - g_touch_ui_saw_ns) >= 8000000ull)) {
+                g_touch_active         = false;
+                g_touch_rel_pending    = false;
+                g_touch_rel_pending_ns = 0ull;
+                touch_ring_push_locked(true, 2u /* TouchAttribute::End */,
+                                       g_touch_finger_id,
+                                       g_touch_last_x, g_touch_last_y);
+            }
+        }
+    }
+}
+
+static void touch_step_from_pad(void) {
+    ensure_pad_init();
+    bool bot_down = false;
+    int32_t bot_x = 0;
+    int32_t bot_y = 0;
+    acnh_bot_apply_touch(&bot_down, &bot_x, &bot_y);
 
     wiiu_mutex_lock(g_pad_lock);
-    bool down = g_pad.touch_down;
-    int32_t tx = g_pad.touch_x;
-    int32_t ty = g_pad.touch_y;
+    bool hw_down = bot_down ? true : g_pad.touch_down;
+    int32_t tx   = bot_down ? bot_x : g_pad.touch_x;
+    int32_t ty   = bot_down ? bot_y : g_pad.touch_y;
+    touch_step_locked(hw_down, tx, ty, wiiu_time_ns());
     wiiu_mutex_unlock(g_pad_lock);
-    acnh_bot_apply_touch(&down, &tx, &ty);
+}
 
-    uint32_t attrs = 0u;
-    if (down && !g_prev_touch_down) {
-        g_touch_finger_id++;
-        attrs = 1u; // TouchAttribute::Start
-    }
-    g_prev_touch_down = down;
-
-    if (down) {
+static void write_touch_screen_state(uint64_t out_ga, int max_touches, const TouchRingEntry *e) {
+    g_zero(out_ga, (size_t)(0x10 + 0x28 * max_touches));
+    g_st64(out_ga + 0x00, (uint64_t)e->sampling);
+    if (e->listed) {
         g_st32(out_ga + 0x08, 1u); // count = 1
         uint64_t t0 = out_ga + 0x10;
         g_st64(t0 + 0x00, 16666667ull);
-        g_st32(t0 + 0x08, attrs);  // attributes (TouchAttribute::Start on rising edge)
-        g_st32(t0 + 0x0C, g_touch_finger_id);
-        g_st32(t0 + 0x10, (uint32_t)tx);
-        g_st32(t0 + 0x14, (uint32_t)ty);
-        g_st32(t0 + 0x18, 24u);    // diameter_x
-        g_st32(t0 + 0x1C, 24u);    // diameter_y
-        g_st32(t0 + 0x20, 0u);     // rotation_angle
+        g_st32(t0 + 0x08, e->attributes);
+        g_st32(t0 + 0x0C, e->finger_id);
+        g_st32(t0 + 0x10, (uint32_t)e->x);
+        g_st32(t0 + 0x14, (uint32_t)e->y);
+        g_st32(t0 + 0x18, 24u); // diameter_x
+        g_st32(t0 + 0x1C, 24u); // diameter_y
+        g_st32(t0 + 0x20, 0u);  // rotation_angle
     }
 }
 
+// Pure reader of newest ring entry (struct size 0x38): never mutates touch
+// edge/latch state so GetTouchScreenState<1> cannot steal Start/End from
+// GetTouchScreenStates<16>.
 static void hle_hid_touch_state1(Cpu *c) {
-    fill_touch_state(c->x[0], 1);
+    uint64_t out_ga = c->x[0];
+    if (!out_ga) return;
+    ensure_pad_init();
+    TouchRingEntry newest;
+    bool have = false;
+    wiiu_mutex_lock(g_pad_lock);
+    if (g_touch_ring_count > 0u) {
+        newest = g_touch_ring[g_touch_ring_head];
+        have = true;
+    }
+    wiiu_mutex_unlock(g_pad_lock);
+    if (!have) {
+        g_zero(out_ga, 0x38);
+        return;
+    }
+    write_touch_screen_state(out_ga, 1, &newest);
 }
 
+// Horizon 16-entry TouchScreenState<16> reader (element stride 0x290), newest-first.
 static void hle_hid_touch_states16(Cpu *c) {
+    uint64_t out_ga = c->x[0];
     int32_t count = (int32_t)c->x[1];
-    if (count < 1 || !c->x[0]) {
+    if (count < 1 || !out_ga) {
         c->x[0] = 0;
         return;
     }
-    fill_touch_state(c->x[0], 16);
-    c->x[0] = 1;
+    ensure_pad_init();
+    wiiu_mutex_lock(g_pad_lock);
+    g_last_states16_ns = wiiu_time_ns();
+    wiiu_mutex_unlock(g_pad_lock);
+
+    bool polled = poll_if_stale();
+    if (!polled) {
+        bool need_step = acnh_bot_enabled();
+        if (!need_step) {
+            wiiu_mutex_lock(g_pad_lock);
+            uint64_t now_ns = wiiu_time_ns();
+            need_step = (g_touch_ring_count == 0u) ||
+                        (g_touch_active && g_touch_rel_pending && g_touch_ui_saw_down &&
+                         now_ns >= g_touch_ui_saw_ns &&
+                         (now_ns - g_touch_ui_saw_ns) >= 8000000ull);
+            wiiu_mutex_unlock(g_pad_lock);
+        }
+        if (need_step) {
+            touch_step_from_pad();
+        }
+    }
+
+    TouchRingEntry snap[TOUCH_RING_CAP];
+    uint32_t n = 0u;
+    wiiu_mutex_lock(g_pad_lock);
+    uint64_t now_ns = wiiu_time_ns();
+    g_last_states16_ns = now_ns;
+    if (g_touch_active && !g_touch_ui_saw_down) {
+        g_touch_ui_saw_down = true;
+        g_touch_ui_saw_ns = now_ns;
+    }
+    uint32_t avail = g_touch_ring_count;
+    uint32_t req = (uint32_t)count;
+    n = req < avail ? req : avail;
+    if (n > TOUCH_RING_CAP) n = TOUCH_RING_CAP;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t idx = (g_touch_ring_head + TOUCH_RING_CAP - i) % TOUCH_RING_CAP;
+        snap[i] = g_touch_ring[idx];
+    }
+    wiiu_mutex_unlock(g_pad_lock);
+
+    for (uint32_t i = 0u; i < n; i++) {
+        write_touch_screen_state(out_ga + (uint64_t)i * 0x290ull, 16, &snap[i]);
+    }
+    c->x[0] = (uint64_t)n;
 }
 
 static void hle_hid_keyboard_state(Cpu *c) {
@@ -686,10 +1239,11 @@ static void hle_hid_vibration_handles(Cpu *c) {
     uint64_t out_ga = c->x[0];
     int32_t max_n = (int32_t)c->x[1];
     uint32_t id = c->x[2] ? g_ld32(c->x[2]) : 0;
+    uint32_t dev_type = (id == NPAD_ID_HANDHELD) ? 4u : 3u;
     int32_t n = max_n < 2 ? max_n : 2;
     if (n < 0) n = 0;
     for (int32_t i = 0; out_ga && i < n; i++) {
-        g_st32(out_ga + (uint64_t)i * 4u, 3u | ((id & 0xFFu) << 8) | ((uint32_t)i << 16));
+        g_st32(out_ga + (uint64_t)i * 4u, dev_type | ((id & 0xFFu) << 8) | ((uint32_t)i << 16));
     }
     c->x[0] = (uint64_t)(uint32_t)n;
 }

@@ -13,6 +13,7 @@ three functions and all their inlined callees (0x02f46990, 0x02f469c0, 0x02f46b3
 0x0101c520, 0x0298b400, 0x0101c640), with only libm PLTs (sqrtf/sinf/acosf/tanf)
 and external/virtual callbacks hooked identically on both sides!
 """
+import os
 import ctypes
 import ctypes.util
 import math
@@ -40,10 +41,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -58,6 +56,7 @@ ARM64_RET_INSN = struct.pack("<I", 0xD65F03C0)
 
 ADDR_PHIVE_CHAIN      = 0x02f449b0
 ADDR_PHIVE_CONSTR2    = 0x02f49150
+ADDR_PHIVE_EVAL_DRV   = 0x02f49c30
 ADDR_ACTOR_SIGHT      = 0x01c8e620
 
 ADDR_DEBUG_DRAW       = 0x02f46610
@@ -143,7 +142,20 @@ HARNESS_C = r"""
 
 void hle_game_02f449b0(Cpu *c);
 void hle_game_02f49150(Cpu *c);
+void hle_game_02f49c30(Cpu *c);
 void hle_game_01c8e620(Cpu *c);
+#include "game_hot_hle.h"
+const GameHotHleEntry *game_hot_hle_t18_phive_entries(uint32_t *out_count);
+uint32_t test_t18_count(void) {
+    uint32_t n = 0;
+    (void)game_hot_hle_t18_phive_entries(&n);
+    return n;
+}
+uint32_t test_t18_pc(uint32_t i) {
+    uint32_t n = 0;
+    const GameHotHleEntry *e = game_hot_hle_t18_phive_entries(&n);
+    return (i < n) ? e[i].guest_pc : 0u;
+}
 
 uint8_t *g_guest_base = NULL;
 uint8_t *g_guest_arena = NULL;
@@ -182,10 +194,14 @@ def build_c_lib():
     subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(so_path))
     lib.test_set_guest_callback.argtypes = [GUEST_CALL_CB]
-    for fn_name in ("hle_game_02f449b0", "hle_game_02f49150", "hle_game_01c8e620"):
+    for fn_name in ("hle_game_02f449b0", "hle_game_02f49150", "hle_game_02f49c30", "hle_game_01c8e620"):
         fn = getattr(lib, fn_name)
         fn.argtypes = [ctypes.POINTER(Cpu)]
         fn.restype = None
+    lib.test_t18_count.argtypes = []
+    lib.test_t18_count.restype = ctypes.c_uint32
+    lib.test_t18_pc.argtypes = [ctypes.c_uint32]
+    lib.test_t18_pc.restype = ctypes.c_uint32
     return tmp, lib
 
 
@@ -299,6 +315,7 @@ class DiffHarness:
     def run_and_compare(self, guest_pc: int, c_fn_name: str, heap_init: bytes,
                         x_args: dict, q0_f32: float = 0.0,
                         check_ret_x0: bool = False,
+                        check_ret_s0: bool = False,
                         extra_uc_handlers=None, extra_c_handlers=None,
                         max_ulp: int = 0, label: str = ""):
         assert len(heap_init) <= HEAP_SIZE
@@ -347,6 +364,7 @@ class DiffHarness:
 
             self.mu.emu_start(guest_pc, RET_LR)
             uc_x0 = self.mu.reg_read(UC_ARM64_REG_X0)
+            uc_s0 = self.mu.reg_read(UC_ARM64_REG_Q0) & 0xFFFFFFFF
             uc_heap = bytes(self.mu.mem_read(HEAP_BASE, len(heap_init)))
 
             # --- 2. Run C HLE ---
@@ -370,6 +388,7 @@ class DiffHarness:
 
             getattr(self.lib, c_fn_name)(ctypes.byref(cpu))
             c_x0 = cpu.x[0]
+            c_s0 = struct.unpack_from("<I", bytes(cpu.v[0].b), 0)[0]
             c_heap = ctypes.string_at(ctypes.addressof(self.arena) + HEAP_BASE, len(heap_init))
 
             # --- 3. Verify callee-saved registers & SP/LR ---
@@ -387,6 +406,11 @@ class DiffHarness:
             if check_ret_x0:
                 assert (uc_x0 & 0xFFFFFFFF) == (c_x0 & 0xFFFFFFFF), (
                     f"[{label}] X0 mismatch: UC=0x{uc_x0:x} vs C=0x{c_x0:x}"
+                )
+            if check_ret_s0:
+                assert ulp_diff_u32(uc_s0, c_s0) <= max_ulp, (
+                    f"[{label}] S0 mismatch: UC=0x{uc_s0:08x} ({u32_to_f32(uc_s0)!r}) "
+                    f"vs C=0x{c_s0:08x} ({u32_to_f32(c_s0)!r})"
                 )
             assert self.uc_call_log == self.c_call_log, (
                 f"[{label}] Call log mismatch:\n  UC={self.uc_call_log}\n  C ={self.c_call_log}"
@@ -1100,14 +1124,143 @@ def test_01c8e620(dh: DiffHarness):
     print(f"  PASS: {total} / {total} cases (0 ULP, 0 RAM diffs!)")
 
 
+# ============================================================================
+# Test Suite 4: 0x02f49c30 (Exported Bone-Driver Curve Evaluator, Wave F)
+# ============================================================================
+
+def test_02f49c30(dh: DiffHarness):
+    print("Testing 0x02f49c30 (Phive Bone-Driver Curve Evaluator)...")
+    rng = random.Random(2404)
+    total = 0
+
+    def run_case(label: str, ch_type: int, cache_flags: int, curve_idx: int,
+                 drv_idx: int, hermite_mode: str, cache_val: float,
+                 oob_curve: bool = False, oob_drv: bool = False):
+        nonlocal total
+        hb = HeapBuilder()
+        self_va = hb.alloc(0x60)
+        res_va  = hb.alloc(0x200)
+
+        n_drv = 4
+        cache_va = hb.alloc(n_drv * 0x1c)
+        cflg_va  = hb.alloc(n_drv)
+        for i in range(n_drv):
+            for k in range(7):
+                hb.stf(cache_va + i * 0x1c + k * 4, cache_val + 0.1 * k)
+            hb.st8(cflg_va + i, cache_flags)
+
+        hb.st64(self_va + 0x10, res_va)
+        hb.st32(self_va + 0x40, 1 if oob_drv else n_drv)
+        hb.st64(self_va + 0x48, cache_va)
+        hb.st32(self_va + 0x50, 1 if oob_drv else n_drv)
+        hb.st64(self_va + 0x58, cflg_va)
+
+        n_curves = 4
+        curves_va = hb.alloc(n_curves * 0xa0)
+        hb.st32(res_va + 0x178, 1 if oob_curve else n_curves)
+        hb.st64(res_va + 0x180, curves_va)
+
+        for ci in range(n_curves):
+            cva = curves_va + ci * 0xa0
+            hb.st32s(cva + 0x48, drv_idx)
+            hb.st32(cva + 0x68, ch_type)
+            if hermite_mode == "zero":
+                keys_va = hb.alloc(0x28)
+                hb.st32s(cva + 0x88, 0)
+                hb.st32s(cva + 0x90, 0)
+                hb.st64(cva + 0x98, keys_va)
+            else:
+                n_keys = 1 if hermite_mode == "one" else 4
+                keys_va = hb.alloc(n_keys * 0x28)
+                hb.st32s(cva + 0x88, n_keys)
+                hb.st32s(cva + 0x90, n_keys)
+                hb.st64(cva + 0x98, keys_va)
+                t_cur = -2.0 if hermite_mode != "before" else 5.0
+                if hermite_mode == "after":
+                    t_cur = -8.0
+                for ki in range(n_keys):
+                    kva = keys_va + ki * 0x28
+                    hb.stf(kva + 0x00, t_cur)
+                    hb.stf(kva + 0x04, rng.uniform(-1.5, 1.5))
+                    hb.stf(kva + 0x18, rng.uniform(-1.0, 1.0))
+                    hb.stf(kva + 0x1c, rng.uniform(-1.0, 1.0))
+                    hb.stf(kva + 0x20, rng.uniform(-1.0, 1.0))
+                    hb.stf(kva + 0x24, rng.uniform(-1.0, 1.0))
+                    if hermite_mode == "dup" and ki == 1:
+                        pass
+                    else:
+                        t_cur += rng.uniform(0.4, 1.2)
+
+        def uc_miss0(mu):
+            s = mu.reg_read(UC_ARM64_REG_X0)
+            d = mu.reg_read(UC_ARM64_REG_X1) & 0xFFFFFFFF
+            dh.uc_call_log.append(("miss0", s, d))
+            off = d * 0x1c if d < (1 if oob_drv else n_drv) else 0
+            mu.mem_write(cache_va + off, struct.pack("<7f", 0.25, -0.35, 0.55, 0.1, -0.2, 0.3, 0.0))
+            mu.mem_write(cflg_va + (d if d < (1 if oob_drv else n_drv) else 0), bytes([cache_flags | 1]))
+
+        def c_miss0(cpu):
+            s = cpu.x[0]
+            d = cpu.x[1] & 0xFFFFFFFF
+            dh.c_call_log.append(("miss0", s, d))
+            off = d * 0x1c if d < (1 if oob_drv else n_drv) else 0
+            bs = struct.pack("<7f", 0.25, -0.35, 0.55, 0.1, -0.2, 0.3, 0.0)
+            ctypes.memmove(ctypes.addressof(dh.arena) + cache_va + off, bs, len(bs))
+            f_off = d if d < (1 if oob_drv else n_drv) else 0
+            dh.arena[cflg_va + f_off] = cache_flags | 1
+
+        def uc_miss1(mu):
+            s = mu.reg_read(UC_ARM64_REG_X0)
+            d = mu.reg_read(UC_ARM64_REG_X1) & 0xFFFFFFFF
+            dh.uc_call_log.append(("miss1", s, d))
+            off = d * 0x1c if d < (1 if oob_drv else n_drv) else 0
+            mu.mem_write(cache_va + off, struct.pack("<7f", 0.1, 0.2, 0.3, -0.45, 0.65, -0.15, 0.0))
+            mu.mem_write(cflg_va + (d if d < (1 if oob_drv else n_drv) else 0), bytes([cache_flags | 2]))
+
+        def c_miss1(cpu):
+            s = cpu.x[0]
+            d = cpu.x[1] & 0xFFFFFFFF
+            dh.c_call_log.append(("miss1", s, d))
+            off = d * 0x1c if d < (1 if oob_drv else n_drv) else 0
+            bs = struct.pack("<7f", 0.1, 0.2, 0.3, -0.45, 0.65, -0.15, 0.0)
+            ctypes.memmove(ctypes.addressof(dh.arena) + cache_va + off, bs, len(bs))
+            f_off = d if d < (1 if oob_drv else n_drv) else 0
+            dh.arena[cflg_va + f_off] = cache_flags | 2
+
+        dh.run_and_compare(
+            ADDR_PHIVE_EVAL_DRV, "hle_game_02f49c30", bytes(hb.buf),
+            {0: self_va, 1: curve_idx},
+            check_ret_s0=True,
+            extra_uc_handlers={ADDR_CACHE_MISS_0: uc_miss0, ADDR_CACHE_MISS_1: uc_miss1},
+            extra_c_handlers={ADDR_CACHE_MISS_0: c_miss0, ADDR_CACHE_MISS_1: c_miss1},
+            max_ulp=0, label=label,
+        )
+        total += 1
+
+    # All ch_types 0..6, cache hit/miss, all hermite modes, OOB fallback, NaN input
+    for ct in range(7):
+        for cf in (0, 1, 2, 3):
+            run_case(f"drv_ct{ct}_cf{cf}", ct, cf, ct % 4, ct % 4, "mid", rng.uniform(-1.5, 1.5))
+    for hm in ("zero", "one", "before", "after", "dup", "mid"):
+        run_case(f"drv_hm_{hm}", 1, 3, 2, 1, hm, 0.3)
+    run_case("drv_nan_input", 0, 3, 0, 0, "mid", float("nan"))
+    run_case("drv_oob_curve", 2, 3, 9, 1, "mid", 0.2, oob_curve=True)
+    run_case("drv_oob_drv",   4, 0, 1, 9, "mid", -0.4, oob_drv=True)
+    print(f"  PASS: {total} / {total} cases (0 ULP, 0 RAM diffs!)")
+
+
 def main():
     nso_path = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     assert nso_path.exists(), f"main NSO not found at {nso_path}"
     tmp, lib = build_c_lib()
     try:
+        cnt = lib.test_t18_count()
+        pcs = [lib.test_t18_pc(i) for i in range(cnt)]
+        assert pcs == [0x02f449b0, 0x02f49150, 0x02f49c30, 0x01c8e620], f"Unexpected t18 table: {[hex(p) for p in pcs]}"
         dh = DiffHarness(nso_path, lib)
         test_02f449b0(dh)
         test_02f49150(dh)
+        test_02f49c30(dh)
         test_01c8e620(dh)
         print("ALL TIER-18 PHIVE & SIGHT HLE TESTS PASSED 100% (0 ULP, 0 RAM DIFFS)!")
     finally:

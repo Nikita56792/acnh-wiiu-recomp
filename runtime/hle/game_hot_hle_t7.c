@@ -10,6 +10,7 @@
 #endif
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -22,11 +23,44 @@
 #include "game_hot_hle_t9.h"
 #include "game_hot_hle_t11.h"
 #include "game_hot_hle_t12_mdl.h"
+#include "wiiu_platform.h"
 extern void hle_sead_cs_lock(Cpu *c);
 extern void hle_sead_cs_unlock(Cpu *c);
+__attribute__((weak)) bool acnh_perf_dense_island_active(void) { return false; }
+__attribute__((weak)) bool acnh_perf_is_cam_cut_cooldown(void) { return false; }
+__attribute__((weak)) uint32_t acnh_perf_get_frame_count32(void) { return 0u; }
+__attribute__((weak)) void hle_game_02ab84e0(Cpu *c) {
+    c->pc = 0x02ab84e0ull;
+    rt_dispatch(c);
+}
+__attribute__((weak)) void hle_game_0149aab0(Cpu *c) {
+    c->pc = 0x0149aab0ull;
+    rt_dispatch(c);
+}
+__attribute__((weak)) void hle_game_0103fef0(Cpu *c) {
+    c->pc = 0x0103fef0ull;
+    rt_dispatch(c);
+}
+__attribute__((weak)) void hle_game_01761420(Cpu *c) {
+    c->pc = 0x01761420ull;
+    rt_dispatch(c);
+}
+// Wave O Eng 5: direct weak fallback for t40_render_jq.c EmitParticle HLE
+__attribute__((weak)) void hle_game_028d75e0(Cpu *c) {
+    c->pc = 0x028d75e0ull;
+    rt_dispatch(c);
+}
 #else
+#ifndef ACNH_HOT
+#define ACNH_HOT
+#endif
 void guest_call(Cpu *c, uint64_t addr);
 #endif
+
+// Wave M forward declarations (exported unconditionally; registered in table below)
+void hle_game_014944a0(Cpu *c);
+void hle_game_014a8880(Cpu *c);
+void hle_game_01059400(Cpu *c);
 
 // ============================================================================
 // Common endian-safe & ARM64-exact scalar helpers (32-bit compact guest VA)
@@ -34,15 +68,15 @@ void guest_call(Cpu *c, uint64_t addr);
 
 static inline uint8_t  m_ld8(const uint8_t *m, uint32_t a)  { return le_ld8(m + a); }
 static inline uint16_t m_ld16(const uint8_t *m, uint32_t a) { return le_ld16(m + a); }
-static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32(m + a); }
-static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64(m + a); }
-static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32(m + a); }
+static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32_off(m, a); }
+static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64_off(m, a); }
+static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32_off(m, a); }
 static inline float    m_ldf32(const uint8_t *m, uint32_t a){ return le_ldf32(m + a); }
 
 static inline void m_st8(uint8_t *m, uint32_t a, uint8_t v)   { le_st8(m + a, v); }
 static inline void m_st16(uint8_t *m, uint32_t a, uint16_t v) { le_st16(m + a, v); }
-static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32(m + a, v); }
-static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64(m + a, v); }
+static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32_off(m, a, v); }
+static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64_off(m, a, v); }
 static inline void m_stf32(uint8_t *m, uint32_t a, float v)   { le_stf32(m + a, v); }
 
 static inline uint32_t f32_to_u32(float f) {
@@ -127,16 +161,6 @@ static inline float arm_fnmul_f32(float a, float b) {
 // Exact AArch64 FNEG: bitwise sign flip (even on NaN)
 static inline float arm_fneg_f32(float a) {
     return u32_to_f32(f32_to_u32(a) ^ 0x80000000u);
-}
-
-// Exact AArch64 popcount32 (inlined 0x0298b590 SWAR, zero libgcc helpers on PPC32)
-static inline uint32_t arm_popcount32(uint32_t x) {
-    x = x - ((x >> 1) & 0x55555555u);
-    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
-    x = (x + (x >> 4)) & 0x0f0f0f0fu;
-    x = x + (x >> 8);
-    x = x + (x >> 16);
-    return x & 0x3fu;
 }
 
 // Prevent GCC/Clang from merging sinf+cosf into sincosf or folding across fp-contract
@@ -289,16 +313,18 @@ static inline void v4_mls(float acc[4], const float a[4], const float b[4]) {
 #ifdef __WIIU__
     double va0, va1, vb0, vb1, vc0, vc1, vr0, vr1;
     __asm__ volatile(
-        "psq_l    %[va0], 0(%[a]), 0, 0\n\t"
-        "psq_l    %[va1], 8(%[a]), 0, 0\n\t"
-        "psq_l    %[vb0], 0(%[b]), 0, 0\n\t"
-        "psq_l    %[vb1], 8(%[b]), 0, 0\n\t"
-        "psq_l    %[vc0], 0(%[acc]), 0, 0\n\t"
-        "psq_l    %[vc1], 8(%[acc]), 0, 0\n\t"
-        "ps_nmsub %[vr0], %[va0], %[vb0], %[vc0]\n\t"
-        "ps_nmsub %[vr1], %[va1], %[vb1], %[vc1]\n\t"
-        "psq_st   %[vr0], 0(%[acc]), 0, 0\n\t"
-        "psq_st   %[vr1], 8(%[acc]), 0, 0"
+        "psq_l   %[va0], 0(%[a]), 0, 0\n\t"
+        "psq_l   %[va1], 8(%[a]), 0, 0\n\t"
+        "psq_l   %[vb0], 0(%[b]), 0, 0\n\t"
+        "psq_l   %[vb1], 8(%[b]), 0, 0\n\t"
+        "psq_l   %[vc0], 0(%[acc]), 0, 0\n\t"
+        "psq_l   %[vc1], 8(%[acc]), 0, 0\n\t"
+        "ps_neg  %[va0], %[va0]\n\t"
+        "ps_neg  %[va1], %[va1]\n\t"
+        "ps_madd %[vr0], %[va0], %[vb0], %[vc0]\n\t"
+        "ps_madd %[vr1], %[va1], %[vb1], %[vc1]\n\t"
+        "psq_st  %[vr0], 0(%[acc]), 0, 0\n\t"
+        "psq_st  %[vr1], 8(%[acc]), 0, 0"
         : [va0] "=&f"(va0), [va1] "=&f"(va1), [vb0] "=&f"(vb0), [vb1] "=&f"(vb1),
           [vc0] "=&f"(vc0), [vc1] "=&f"(vc1), [vr0] "=&f"(vr0), [vr1] "=&f"(vr1),
           "+m"(*(float (*)[4])acc)
@@ -412,11 +438,132 @@ static inline void helper_0152b3a0_copy_tile(uint8_t *m, uint32_t dst_va, uint32
     m_st64(m, dst_va,       vt);
 }
 
+#ifndef GAME_HOT_HLE_STANDALONE
+// Wave Q5: Binary-exact native C inline of 0x014ac570 (23 insns: 288x256 tile bitset set/clear).
+static inline void t7_inline_014ac570(uint8_t *m, uint32_t bitset_va, uint32_t tile_va, uint32_t val) {
+    uint32_t tx  = m_ld32(m, tile_va + 8u);
+    uint32_t tz  = m_ld32(m, tile_va + 12u);
+    uint32_t idx = tz * 0x120u + tx;
+    if (__builtin_expect((idx >> 13) <= 8u && tx <= 0x11fu && tz <= 0xffu && idx != 0xffffffffu, 1)) {
+        uint32_t w_va = bitset_va + ((idx >> 5) << 2);
+        uint32_t bit  = 1u << (idx & 31u);
+        uint32_t w    = m_ld32(m, w_va);
+        m_st32(m, w_va, (val & 1u) ? (w | bit) : (w & ~bit));
+    }
+}
+
+static inline int t7_va_ok(uint64_t va, uint64_t len) {
+#if !defined(GAME_HOT_HLE_STANDALONE) && defined(ACNH_RT_HAS_GUEST_VA_OK)
+    return (len <= 0xFFFFFFFFull) ? guest_va_ok(va, (uint32_t)len) : 0;
+#elif defined(GUEST_LO) && defined(GUEST_HI)
+    return (va >= GUEST_LO && len <= GUEST_HI && va <= GUEST_HI - len &&
+            (g_guest_arena_size == 0u || (va - GUEST_LO) + len <= (uint64_t)g_guest_arena_size));
+#else
+    return (va >= 0x01000000ull && len <= 0x37800000ull && va <= 0x37800000ull - len);
+#endif
+}
+
+static inline int t7_ev_active(const uint8_t *m) {
+    if (!t7_va_ok(0x042d3d98ull, 8ull)) return 0;
+    uint64_t efm_slot = m_ld64(m, 0x042d3d98u);
+    if (!t7_va_ok(efm_slot, 8ull)) return 0;
+    uint64_t efm = m_ld64(m, (uint32_t)efm_slot);
+    if (!t7_va_ok(efm, 0x1da8ull)) return 0;
+    return (m_ld64(m, (uint32_t)efm + 0x1da0u) != 0ull) ? 1 : 0;
+}
+
+static inline int t7_read_cam_pos(const uint8_t *m, float *out_px, float *out_pz,
+                                  float *out_tx, float *out_tz) {
+    if (!t7_va_ok(0x042e8158ull, 8ull)) return 0;
+    uint64_t got_va = m_ld64(m, 0x042e8158u);
+    if (!t7_va_ok(got_va, 8ull)) return 0;
+    uint64_t renderer = m_ld64(m, (uint32_t)got_va);
+    if (!t7_va_ok(renderer, 0x30ull) || m_ld32(m, (uint32_t)renderer + 0x20u) == 0u) return 0;
+    uint64_t layer_arr = m_ld64(m, (uint32_t)renderer + 0x28u);
+    if (!t7_va_ok(layer_arr, 8ull)) return 0;
+    uint64_t layer0 = m_ld64(m, (uint32_t)layer_arr);
+    if (!t7_va_ok(layer0, 0x80ull)) return 0;
+    uint64_t cam = m_ld64(m, (uint32_t)layer0 + 0x78u);
+    if (!t7_va_ok(cam, 0x50ull)) return 0;
+
+    uint32_t c32 = (uint32_t)cam;
+    float px = m_ldf32(m, c32 + 0x38u);
+    float pz = m_ldf32(m, c32 + 0x40u);
+    float tx = m_ldf32(m, c32 + 0x44u);
+    float tz = m_ldf32(m, c32 + 0x4cu);
+
+    if (t7_va_ok(0x042d0780ull, 8ull)) {
+        uint64_t ms = m_ld64(m, 0x042d0780u);
+        if (t7_va_ok(ms, 8ull)) {
+            uint64_t mgr = m_ld64(m, (uint32_t)ms);
+            if (t7_va_ok(mgr, 0x80ull)) {
+                uint64_t wc = m_ld64(m, (uint32_t)mgr + 0x78u);
+                if (t7_va_ok(wc, 0x40ull) && m_ldf32(m, (uint32_t)wc + 0x3cu) != 0.0f) {
+                    float z_off = m_ldf32(m, (uint32_t)wc + 0x38u);
+                    if (isfinite(z_off)) {
+                        pz -= z_off;
+                        tz -= z_off;
+                    }
+                }
+            }
+        }
+    }
+    if (!isfinite(px) || !isfinite(pz) || !isfinite(tx) || !isfinite(tz)) return 0;
+    *out_px = px;
+    *out_pz = pz;
+    *out_tx = tx;
+    *out_tz = tz;
+    return 1;
+}
+
+// Wave Q6 + Wave Q8 Rank 2.4 + Wave Q12: 2-slot shared FieldObjMgr P3 spatial-hysteresis
+// tile-bounds + active-entry cache (indexed by [x19+0x174] & 1 for both FieldObjMgr instances).
+// Logical `in_use` flag is guarded via wiiu_atomic_lock(59u) (0 lwarx in this TU, 0 lock held across guest calls!).
+typedef struct T7TileBoundsCache {
+    uint32_t x19;
+    uint32_t cnt;
+    uint32_t s8_bits;
+    float    ref_px, ref_pz, ref_tx, ref_tz;
+    uint16_t active_cnt;
+    uint16_t active_idx[0x3e8u];
+    uint8_t  had_action;
+    uint8_t  streak;
+    uint8_t  valid;
+    uint8_t  in_use;
+} T7TileBoundsCache;
+
+static T7TileBoundsCache s_t7_dc0_tile_cache[2];
+
+// Wave Q13 + Wave Q14 Rank 3: Check if FieldObj entry world (x, z) at [ent+0x28c, ent+0x2ac] is
+// > R units from Player (cam_tx, cam_tz already converted to true world space via -z_off in
+// t7_read_cam_pos). Returns false if camera unavailable or non-finite so near/unknown entries stay 30 Hz.
+static inline bool t7_entry_far_gt_sq(const uint8_t *m, uint32_t ent,
+                                      int cam_ok, float cam_tx, float cam_tz, float r_sq) {
+    if (!cam_ok) return false;
+    float wx = m_ldf32(m, ent + 0x28cu);
+    float wz = m_ldf32(m, ent + 0x2acu);
+    if (!isfinite(wx) || !isfinite(wz)) return false;
+    float dx = wx - cam_tx;
+    float dz = wz - cam_tz;
+    return (dx * dx + dz * dz) > r_sq;
+}
+
+static inline bool t7_entry_far_gt32(const uint8_t *m, uint32_t ent,
+                                     int cam_ok, float cam_tx, float cam_tz) {
+    return t7_entry_far_gt_sq(m, ent, cam_ok, cam_tx, cam_tz, 32.0f * 32.0f);
+}
+
+static inline bool t7_entry_far_gt44(const uint8_t *m, uint32_t ent,
+                                     int cam_ok, float cam_tx, float cam_tz) {
+    return t7_entry_far_gt_sq(m, ent, cam_ok, cam_tx, cam_tz, 44.0f * 44.0f);
+}
+#endif
+
 // ============================================================================
 // 1. 0x01493dc0: Field item/tile visibility & dirty-bitset manager (369 insns)
 // ============================================================================
 
-void hle_game_01493dc0(Cpu *c) {
+ACNH_HOT void hle_game_01493dc0(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x19 = (uint32_t)c->x[0];
 
@@ -425,11 +572,64 @@ void hle_game_01493dc0(Cpu *c) {
     c->sp = (uint64_t)sp_va;
 
     // Step 1: drain dirty bitset if *(x19 + 0x174) == 0
+#ifndef GAME_HOT_HLE_STANDALONE
+    bool any_dirty = false;
+#endif
     if (m_ld32(m, x19 + 0x174u) == 0u) {
         uint32_t bitset_a = m_ldp32(m, 0x042e22e8u);
-        uint32_t total    = 0u;
-        for (uint32_t i = 0u; i < 0x900u; i++) {
-            total += arm_popcount32(m_ld32(m, bitset_a + (i << 2)));
+#ifndef GAME_HOT_HLE_STANDALONE
+        // Wave N N4c + Wave Q5 + Wave Q9-2B: 4x-unrolled 32-byte zero-scan + inlined native C 0x014ac570!
+        const uint8_t *bs_ptr = m + bitset_a;
+        uint32_t bs_b         = 0u;
+        uint64_t tile_vt      = 0ull;
+        uint32_t tmp_tile     = sp_va + 0x30u;
+        for (uint32_t blk = 0u; blk < 0x480u; blk += 4u) {
+            const acnh_u64u *q = (const acnh_u64u *)(bs_ptr + (blk << 3));
+            if (__builtin_expect((q[0] | q[1] | q[2] | q[3]) == 0ull, 1)) {
+                continue;
+            }
+            any_dirty = true;
+            if (tile_vt == 0ull) {
+                bs_b    = m_ldp32(m, 0x042e22d8u);
+                tile_vt = m_ld64(m, 0x042e4368u) + 0x10ull;
+            }
+            for (uint32_t k = 0u; k < 4u; k++) {
+                uint32_t i   = blk + k;
+                uint32_t off = i << 3;
+                if (*(const acnh_u64u *)(bs_ptr + off) == 0ull) {
+                    continue;
+                }
+                uint64_t w64 = m_ld64(m, bitset_a + off);
+                uint32_t base_bit = i << 6;
+                while (w64 != 0ull) {
+                    uint32_t bit_idx = base_bit + (uint32_t)__builtin_ctzll(w64);
+                    w64 &= (w64 - 1ull);
+
+                    uint32_t tz = bit_idx / 0x120u;
+                    uint32_t tx = bit_idx - tz * 0x120u;
+                    m_st64(m, tmp_tile, tile_vt);
+                    m_st32(m, tmp_tile + 8u, tx);
+                    m_st32(m, tmp_tile + 12u, tz);
+
+                    c->x[0] = (uint64_t)tmp_tile;
+                    c->x[1] = (uint64_t)m_ld32(m, x19 + 0x230u);
+                    hle_game_014a8880(c);
+                    if ((uint32_t)c->x[0] == 0u) {
+                        t7_inline_014ac570(m, bs_b, tmp_tile, 1u);
+                    }
+
+                    t7_inline_014ac570(m, bitset_a, tmp_tile, 0u);
+                }
+            }
+        }
+#else
+        uint32_t total = 0u;
+        const uint8_t *bs_ptr = m + bitset_a;
+        for (uint32_t i = 0u; i < 0x480u; i++) {
+            uint64_t raw64 = *(const acnh_u64u *)(bs_ptr + (i << 3));
+            if (raw64 != 0ull) {
+                total += (uint32_t)__builtin_popcountll(raw64);
+            }
         }
         int32_t rem = (int32_t)total;
         if (rem >= 1) {
@@ -459,6 +659,7 @@ void hle_game_01493dc0(Cpu *c) {
                 rem--;
             } while (rem > 0);
         }
+#endif
     }
 
     // Step 2: static RTTI guard + vtable[0x10] type check on *(x19 + 0x60)
@@ -508,87 +709,387 @@ void hle_game_01493dc0(Cpu *c) {
     }
 
     // Step 4: pass 1 over entries [0 .. min(1000, *(x24 + 0x18)))
-    for (uint32_t i = 0u; i < 0x3e8u; i++) {
-        int32_t cnt = (int32_t)m_ld32(m, x24 + 0x18u);
-        if ((int32_t)i >= cnt) break;
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Wave Q6 + Wave Q8 Rank 2.4 + Wave Q12 + Wave Q13 + Wave Q14 Rank 3: 2-slot shared
+    // FieldObjMgr P3 spatial-hysteresis active-entry cache. On clean frames (!any_dirty &&
+    // within 14u Manhattan hysteresis of reference camera (ref_px, ref_pz, ref_tx, ref_tz) &&
+    // same s8 && same cnt && !cam_cut && streak < 30u [1 Hz full refresh]), Step 4 runs ONLY
+    // over the cached active drawable indices (with +12u expanded 44u must-30Hz inclusion radius!),
+    // Step 5 is skipped, and Step 6 clears bit 30 ONLY on those active indices!
+    float    cam_px = 0.0f, cam_pz = 0.0f, cam_tx = 0.0f, cam_tz = 0.0f;
+    int      cam_ok   = t7_read_cam_pos(m, &cam_px, &cam_pz, &cam_tx, &cam_tz);
+    uint32_t cur_cnt4 = m_ld32(m, x24 + 0x18u);
+    uint32_t s8_bits  = f32_to_u32(s8);
+    uint32_t tc_slot  = m_ld32(m, x19 + 0x174u) & 1u;
 
-        uint32_t ent = x19 + i * 0xe8u;
-        if (m_ld32(m, ent + 0x33cu) == 4u) continue;
+    wiiu_atomic_lock(59u);
+    bool got_tc = (s_t7_dc0_tile_cache[tc_slot].in_use == 0u);
+    if (got_tc) {
+        s_t7_dc0_tile_cache[tc_slot].in_use = 1u;
+    }
+    wiiu_atomic_unlock(59u);
+    T7TileBoundsCache *tc = got_tc ? &s_t7_dc0_tile_cache[tc_slot] : NULL;
 
-        uint32_t item_va = ent + 0x278u;
-        uint32_t arg3_va = sp_va + 0x30u;
-        m_st32(m, arg3_va, m_ld32(m, x19 + 0x230u));
-        c->x[0] = (uint64_t)item_va;
-        c->x[1] = (uint64_t)x20;
-        c->x[2] = 0ull;
-        c->x[3] = (uint64_t)arg3_va;
-        v_set32(&c->v[0], f32_to_u32(s8));
-        guest_call(c, 0x0149aab0ull);
+    bool use_fast_cache = false;
+    if (tc != NULL && cam_ok && !any_dirty &&
+        acnh_perf_dense_island_active() && !acnh_perf_is_cam_cut_cooldown() &&
+        tc->valid != 0u && tc->had_action == 0u &&
+        tc->x19 == x19 && tc->cnt == cur_cnt4 && tc->s8_bits == s8_bits &&
+        (fabsf(cam_px - tc->ref_px) + fabsf(cam_pz - tc->ref_pz) < 14.0f) &&
+        (fabsf(cam_tx - tc->ref_tx) + fabsf(cam_tz - tc->ref_tz) < 14.0f) &&
+        tc->streak < 30u) {
+        use_fast_cache = true;
+    }
 
-        uint32_t flg_va = ent + 0x348u;
-        uint64_t flg    = m_ld64(m, flg_va);
-        if (((uint32_t)c->x[0] & 1u) != 0u) {
-            uint64_t flg2 = flg | 0x80000000ull;
-            m_st64(m, flg_va, flg2);
-            if ((flg & 0x00200104ull) == 0ull) {
-                c->x[0] = (uint64_t)m_ldp32(m, 0x042e22d8u);
-                c->x[1] = (uint64_t)(ent + 0x2e8u);
-                c->x[2] = 1ull;
-                guest_call(c, 0x014ac570ull);
-                flg2 = m_ld64(m, flg_va);
+    bool     step4_had_action = false;
+    bool     fast_fallback    = false;
+    uint32_t step5_cand_cnt   = 0u;
+    uint16_t new_active_cnt   = 0u;
+    uint32_t cur_frame        = acnh_perf_get_frame_count32();
+    if (use_fast_cache) {
+        uint32_t n_act = (uint32_t)tc->active_cnt;
+        uint32_t lim4  = ((int32_t)cur_cnt4 <= 0) ? 0u
+                                                  : (((int32_t)cur_cnt4 < 0x3e8) ? cur_cnt4 : 0x3e8u);
+        for (uint32_t k = 0u; k < n_act; k++) {
+            uint16_t raw_idx   = tc->active_idx[k];
+            uint32_t i         = (uint32_t)(raw_idx & 0x7fffu);
+            bool     must_30hz = ((raw_idx & 0x8000u) != 0u);
+            if (i >= lim4) {
+                fast_fallback = true;
+                break;
             }
-            if ((flg2 & 0x80ull) != 0ull) {
-                c->x[0] = (uint64_t)x19;
-                c->x[1] = (uint64_t)item_va;
-                guest_call(c, 0x01494390ull);
+            uint32_t ent  = x19 + i * 0xe8u;
+            uint32_t kind = m_ld32(m, ent + 0x33cu);
+            if (kind == 4u) {
+                fast_fallback = true;
+                continue;
             }
-        } else {
-            uint64_t flg2 = flg & ~0x80000000ull;
-            m_st64(m, flg_va, flg2);
-            if ((flg & 0x80ull) != 0ull) {
-                uint32_t tx_i = m_ld32(m, ent + 0x2f0u);
-                uint32_t tz_i = m_ld32(m, ent + 0x2f4u);
-                for (uint32_t j = 0u; j < 0x3e8u; j++) {
-                    int32_t cnt2 = (int32_t)m_ld32(m, x24 + 0x18u);
-                    if ((int32_t)j >= cnt2) break;
-                    if (j == i) continue;
-                    uint32_t oth = x19 + j * 0xe8u;
-                    if (m_ld32(m, oth + 0x2f0u) == tx_i && m_ld32(m, oth + 0x2f4u) == tz_i) {
-                        uint32_t of_va = oth + 0x348u;
-                        m_st64(m, of_va, m_ld64(m, of_va) | 0x40000000ull);
+            uint32_t item_va = ent + 0x278u;
+            uint32_t flg_va  = ent + 0x348u;
+            uint64_t flg_pre = m_ld64(m, flg_va);
+            if ((flg_pre & 0x100ull) != 0ull) {
+                fast_fallback = true;
+            }
+            // Wave Q9-2B + Wave Q13: On clean frames (!any_dirty && within 8u cam hysteresis &&
+            // same cnt/s8), decimate previously off-screen/culled non-interacting entries > 32u
+            // from Player (bit 15 == 0, no action/timer flags 0x10080, no active fade counter —
+            // including distant culled actor-backed entries with bit 2!) to 15 Hz.
+            // NEVER throttle entries <= 32u from Player or any visible/fading/interacting entry!
+            if (!must_30hz && (((i + cur_frame) & 1u) != 0u)) {
+                if ((flg_pre & 0x10080ull) == 0ull &&
+                    !(kind == 0u && (flg_pre & 0x20000ull) != 0ull && m_ld8(m, ent + 0x354u) != 0u) &&
+                    t7_entry_far_gt32(m, ent, cam_ok, cam_tx, cam_tz)) {
+                    if ((flg_pre & 0x80000000ull) != 0ull) {
+                        m_st64(m, flg_va, flg_pre & ~0x80000000ull);
                     }
+                    continue;
                 }
-                flg2 = m_ld64(m, flg_va);
+                // Close (<= 32u) or flag/fade became active on an odd frame: promote so Step 6 clears bit 30!
+                tc->active_idx[k] = (uint16_t)(i | 0x8000u);
+                must_30hz = true;
             }
-            if ((flg2 & 0x10000ull) != 0ull) {
-                c->x[0] = (uint64_t)(ent + 0x2f8u);
-                guest_call(c, 0x014a4340ull);
-                if (((uint32_t)c->x[0] & 1u) != 0u) {
-                    int32_t q_cnt = (int32_t)m_ld32(m, x24 + 0x10u);
-                    int32_t q_cap = (int32_t)m_ld32(m, x24 + 8u);
-                    if (q_cnt < q_cap) {
-                        int32_t q_head = (int32_t)m_ld32(m, x24 + 12u);
-                        m_st32(m, x24 + 0x10u, (uint32_t)(q_cnt + 1));
-                        int32_t q_pos = q_head + q_cnt;
-                        if (q_pos >= q_cap) q_pos -= q_cap;
-                        uint32_t q_dst = m_ldp32(m, x24) + (uint32_t)(q_pos << 4);
-                        helper_0152b260_init_tile(m, q_dst);
-                        if (q_dst != 0u) {
-                            m_st32(m, q_dst + 8u,  m_ld32(m, ent + 0x2f0u));
-                            m_st32(m, q_dst + 12u, m_ld32(m, ent + 0x2f4u));
+            bool fast_zero = ((flg_pre & 0x80108ull) != 0ull);
+            if (!fast_zero && (flg_pre & 4ull) == 0ull) {
+                if (kind > 3u) {
+                    fast_zero = true;
+                } else if (kind == 0u &&
+                           (flg_pre & 0x20000ull) == 0ull &&
+                           (int8_t)m_ld8(m, ent + 0x358u) < 0 &&
+                           m_ld32(m, ent + 0x340u) == 0x19u) {
+                    fast_zero = true;
+                }
+            }
+            if (fast_zero) {
+                uint64_t flg_out = ((flg_pre & 0x100ull) == 0ull)
+                                       ? (flg_pre | 0x40000000ull)
+                                       : flg_pre;
+                flg_out &= ~0x80000000ull;
+                if (flg_out != flg_pre) {
+                    m_st64(m, flg_va, flg_out);
+                }
+                if ((flg_out & 0x10080ull) == 0ull) {
+                    continue;
+                }
+                c->x[0] = 0ull;
+            } else {
+                uint32_t arg3_va = sp_va + 0x30u;
+                m_st32(m, arg3_va, m_ld32(m, x19 + 0x230u));
+                c->x[0] = (uint64_t)item_va;
+                c->x[1] = (uint64_t)x20;
+                c->x[2] = 0ull;
+                c->x[3] = (uint64_t)arg3_va;
+                v_set32(&c->v[0], f32_to_u32(s8));
+                hle_game_0149aab0(c);
+            }
+
+            uint64_t flg = m_ld64(m, flg_va);
+            if (((uint32_t)c->x[0] & 1u) != 0u) {
+                if (!must_30hz) {
+                    tc->active_idx[k] = (uint16_t)(i | 0x8000u);
+                }
+                uint64_t flg2 = flg | 0x80000000ull;
+                m_st64(m, flg_va, flg2);
+                if ((flg & 0x00200104ull) == 0ull) {
+                    t7_inline_014ac570(m, m_ldp32(m, 0x042e22d8u), ent + 0x2e8u, 1u);
+                    flg2 = m_ld64(m, flg_va);
+                }
+                if ((flg2 & 0x80ull) != 0ull) {
+                    fast_fallback = true;
+                    c->x[0] = (uint64_t)x19;
+                    c->x[1] = (uint64_t)item_va;
+                    guest_call(c, 0x01494390ull);
+                }
+            } else {
+                uint64_t flg2 = flg & ~0x80000000ull;
+                if (flg2 != flg) {
+                    m_st64(m, flg_va, flg2);
+                }
+                if ((flg & 0x80ull) != 0ull) {
+                    fast_fallback = true;
+                    uint32_t tx_i = m_ld32(m, ent + 0x2f0u);
+                    uint32_t tz_i = m_ld32(m, ent + 0x2f4u);
+                    for (uint32_t j = 0u; j < lim4; j++) {
+                        if (j == i) continue;
+                        uint32_t oth = x19 + j * 0xe8u;
+                        if (m_ld32(m, oth + 0x2f0u) == tx_i && m_ld32(m, oth + 0x2f4u) == tz_i) {
+                            uint32_t of_va = oth + 0x348u;
+                            m_st64(m, of_va, m_ld64(m, of_va) | 0x40000000ull);
+                        }
+                    }
+                    flg2 = m_ld64(m, flg_va);
+                }
+                if ((flg2 & 0x10000ull) != 0ull) {
+                    c->x[0] = (uint64_t)(ent + 0x2f8u);
+                    guest_call(c, 0x014a4340ull);
+                    if (((uint32_t)c->x[0] & 1u) != 0u) {
+                        fast_fallback = true;
+                        int32_t q_cnt = (int32_t)m_ld32(m, x24 + 0x10u);
+                        int32_t q_cap = (int32_t)m_ld32(m, x24 + 8u);
+                        if (q_cnt < q_cap) {
+                            int32_t q_head = (int32_t)m_ld32(m, x24 + 12u);
+                            m_st32(m, x24 + 0x10u, (uint32_t)(q_cnt + 1));
+                            int32_t q_pos = q_head + q_cnt;
+                            if (q_pos >= q_cap) q_pos -= q_cap;
+                            uint32_t q_dst = m_ldp32(m, x24) + (uint32_t)(q_pos << 4);
+                            helper_0152b260_init_tile(m, q_dst);
+                            if (q_dst != 0u) {
+                                m_st32(m, q_dst + 8u,  m_ld32(m, ent + 0x2f0u));
+                                m_st32(m, q_dst + 12u, m_ld32(m, ent + 0x2f4u));
+                            }
                         }
                     }
                 }
             }
+            if (m_ld32(m, x24 + 0x18u) != cur_cnt4) {
+                fast_fallback = true;
+                int32_t cnt4 = (int32_t)m_ld32(m, x24 + 0x18u);
+                lim4 = (cnt4 <= 0) ? 0u : ((cnt4 < 0x3e8) ? (uint32_t)cnt4 : 0x3e8u);
+            }
+        }
+    } else
+#endif
+    {
+        int32_t cnt4 = (int32_t)m_ld32(m, x24 + 0x18u);
+        uint32_t lim4 = (cnt4 <= 0) ? 0u : ((cnt4 < 0x3e8) ? (uint32_t)cnt4 : 0x3e8u);
+        uint32_t ent = x19;
+        for (uint32_t i = 0u; i < lim4; i++, ent += 0xe8u) {
+            uint32_t kind = m_ld32(m, ent + 0x33cu);
+            if (kind == 4u) continue;
+
+            uint32_t item_va = ent + 0x278u;
+            uint32_t flg_va  = ent + 0x348u;
+#ifndef GAME_HOT_HLE_STANDALONE
+            // Wave M M4 + Wave N N4c + Wave Q8: Hoist all exact 0-side-effect early-outs of 0x0149aab0
+            // (w2 == 0): (flg64 & 0x80108) != 0, OR ((flg64 & 4) == 0 && (kind > 3 || (kind == 0 &&
+            // (flg64 & 0x20000) == 0 && slot_s < 0 && [item+0xc8] == 0x19))). Coalesce flag write,
+            // track step5_cand_cnt (entries lacking bit 30), and short-circuit when (flg_out & 0x10080) == 0!
+            uint64_t flg_pre = m_ld64(m, flg_va);
+            bool fast_zero = ((flg_pre & 0x80108ull) != 0ull);
+            if (!fast_zero && (flg_pre & 4ull) == 0ull) {
+                if (kind > 3u) {
+                    fast_zero = true;
+                } else if (kind == 0u &&
+                           (flg_pre & 0x20000ull) == 0ull &&
+                           (int8_t)m_ld8(m, ent + 0x358u) < 0 &&
+                           m_ld32(m, ent + 0x340u) == 0x19u) {
+                    fast_zero = true;
+                }
+            }
+            uint16_t act_slot = 0xffffu;
+            if (fast_zero) {
+                uint64_t flg_out = ((flg_pre & 0x100ull) == 0ull)
+                                       ? (flg_pre | 0x40000000ull)
+                                       : flg_pre;
+                flg_out &= ~0x80000000ull;
+                if (flg_out != flg_pre) {
+                    m_st64(m, flg_va, flg_out);
+                }
+                if ((flg_out & 0x40000000ull) == 0ull &&
+                    (m_ld8(m, ent + 0x357u) & 0x80u) == 0u) {
+                    step5_cand_cnt++;
+                }
+                if ((flg_out & 0x10080ull) == 0ull) {
+                    continue;
+                }
+                if (tc != NULL && new_active_cnt < 0x3e8u) {
+                    act_slot = new_active_cnt;
+                    tc->active_idx[new_active_cnt++] = (uint16_t)(i | 0x8000u);
+                }
+                c->x[0] = 0ull;
+            } else {
+                if (tc != NULL && new_active_cnt < 0x3e8u) {
+                    act_slot = new_active_cnt;
+                    tc->active_idx[new_active_cnt++] = (uint16_t)i;
+                }
+                // Wave Q13 + Wave Q14 Rank 3: On clean dense-Island full-scan frames too, throttle
+                // non-interacting previously-culled (> 44u = 32u + 12u inclusion radius from ref cam)
+                // entries to 15 Hz in hle_game_0149aab0! Never throttle entries <= 44u at build time!
+                if (!any_dirty && cam_ok &&
+                    acnh_perf_dense_island_active() && !acnh_perf_is_cam_cut_cooldown() &&
+                    (((i + cur_frame) & 1u) != 0u) &&
+                    (flg_pre & 0x80010180ull) == 0ull &&
+                    !(kind == 0u && (flg_pre & 0x20000ull) != 0ull && m_ld8(m, ent + 0x354u) != 0u) &&
+                    t7_entry_far_gt44(m, ent, cam_ok, cam_tx, cam_tz)) {
+                    if ((flg_pre & 0x40000000ull) == 0ull) {
+                        m_st64(m, flg_va, flg_pre | 0x40000000ull);
+                    }
+                    continue;
+                }
+                uint32_t arg3_va = sp_va + 0x30u;
+                m_st32(m, arg3_va, m_ld32(m, x19 + 0x230u));
+                c->x[0] = (uint64_t)item_va;
+                c->x[1] = (uint64_t)x20;
+                c->x[2] = 0ull;
+                c->x[3] = (uint64_t)arg3_va;
+                v_set32(&c->v[0], f32_to_u32(s8));
+                hle_game_0149aab0(c);
+            }
+#else
+            uint32_t arg3_va = sp_va + 0x30u;
+            m_st32(m, arg3_va, m_ld32(m, x19 + 0x230u));
+            c->x[0] = (uint64_t)item_va;
+            c->x[1] = (uint64_t)x20;
+            c->x[2] = 0ull;
+            c->x[3] = (uint64_t)arg3_va;
+            v_set32(&c->v[0], f32_to_u32(s8));
+            guest_call(c, 0x0149aab0ull);
+#endif
+
+            uint64_t flg    = m_ld64(m, flg_va);
+            if (((uint32_t)c->x[0] & 1u) != 0u) {
+#ifndef GAME_HOT_HLE_STANDALONE
+                if (act_slot != 0xffffu) {
+                    tc->active_idx[act_slot] = (uint16_t)(i | 0x8000u);
+                }
+#endif
+                uint64_t flg2 = flg | 0x80000000ull;
+                m_st64(m, flg_va, flg2);
+                if ((flg & 0x00200104ull) == 0ull) {
+#ifndef GAME_HOT_HLE_STANDALONE
+                    t7_inline_014ac570(m, m_ldp32(m, 0x042e22d8u), ent + 0x2e8u, 1u);
+#else
+                    c->x[0] = (uint64_t)m_ldp32(m, 0x042e22d8u);
+                    c->x[1] = (uint64_t)(ent + 0x2e8u);
+                    c->x[2] = 1ull;
+                    guest_call(c, 0x014ac570ull);
+#endif
+                    flg2 = m_ld64(m, flg_va);
+                }
+                if ((flg2 & 0x80ull) != 0ull) {
+#ifndef GAME_HOT_HLE_STANDALONE
+                    step4_had_action = true;
+#endif
+                    c->x[0] = (uint64_t)x19;
+                    c->x[1] = (uint64_t)item_va;
+                    guest_call(c, 0x01494390ull);
+                    cnt4 = (int32_t)m_ld32(m, x24 + 0x18u);
+                    lim4 = (cnt4 <= 0) ? 0u : ((cnt4 < 0x3e8) ? (uint32_t)cnt4 : 0x3e8u);
+                }
+#ifndef GAME_HOT_HLE_STANDALONE
+                if ((flg2 & 0x40000000ull) == 0ull && (m_ld8(m, ent + 0x357u) & 0x80u) == 0u) {
+                    step5_cand_cnt++;
+                }
+#endif
+            } else {
+                uint64_t flg2 = flg & ~0x80000000ull;
+                if (flg2 != flg) {
+                    m_st64(m, flg_va, flg2);
+                }
+                if ((flg & 0x80ull) != 0ull) {
+#ifndef GAME_HOT_HLE_STANDALONE
+                    step4_had_action = true;
+#endif
+                    uint32_t tx_i = m_ld32(m, ent + 0x2f0u);
+                    uint32_t tz_i = m_ld32(m, ent + 0x2f4u);
+                    for (uint32_t j = 0u; j < lim4; j++) {
+                        if (j == i) continue;
+                        uint32_t oth = x19 + j * 0xe8u;
+                        if (m_ld32(m, oth + 0x2f0u) == tx_i && m_ld32(m, oth + 0x2f4u) == tz_i) {
+                            uint32_t of_va = oth + 0x348u;
+                            m_st64(m, of_va, m_ld64(m, of_va) | 0x40000000ull);
+                        }
+                    }
+                    flg2 = m_ld64(m, flg_va);
+                }
+                if ((flg2 & 0x10000ull) != 0ull) {
+                    c->x[0] = (uint64_t)(ent + 0x2f8u);
+                    guest_call(c, 0x014a4340ull);
+                    if (((uint32_t)c->x[0] & 1u) != 0u) {
+#ifndef GAME_HOT_HLE_STANDALONE
+                        step4_had_action = true;
+#endif
+                        int32_t q_cnt = (int32_t)m_ld32(m, x24 + 0x10u);
+                        int32_t q_cap = (int32_t)m_ld32(m, x24 + 8u);
+                        if (q_cnt < q_cap) {
+                            int32_t q_head = (int32_t)m_ld32(m, x24 + 12u);
+                            m_st32(m, x24 + 0x10u, (uint32_t)(q_cnt + 1));
+                            int32_t q_pos = q_head + q_cnt;
+                            if (q_pos >= q_cap) q_pos -= q_cap;
+                            uint32_t q_dst = m_ldp32(m, x24) + (uint32_t)(q_pos << 4);
+                            helper_0152b260_init_tile(m, q_dst);
+                            if (q_dst != 0u) {
+                                m_st32(m, q_dst + 8u,  m_ld32(m, ent + 0x2f0u));
+                                m_st32(m, q_dst + 12u, m_ld32(m, ent + 0x2f4u));
+                            }
+                        }
+                    }
+                }
+#ifndef GAME_HOT_HLE_STANDALONE
+                if (act_slot != 0xffffu &&
+                    ((flg2 & 0x10080ull) != 0ull ||
+                     (kind == 0u && (flg2 & 0x20000ull) != 0ull && m_ld8(m, ent + 0x354u) != 0u) ||
+                     !t7_entry_far_gt44(m, ent, cam_ok, cam_tx, cam_tz))) {
+                    tc->active_idx[act_slot] = (uint16_t)(i | 0x8000u);
+                }
+                if ((flg2 & 0x40000000ull) == 0ull && (m_ld8(m, ent + 0x357u) & 0x80u) == 0u) {
+                    step5_cand_cnt++;
+                }
+#endif
+            }
+#ifdef GAME_HOT_HLE_STANDALONE
+            // Reload cnt4 in standalone mode in case test stub mutates x24+0x18
+            cnt4 = (int32_t)m_ld32(m, x24 + 0x18u);
+            lim4 = (cnt4 <= 0) ? 0u : ((cnt4 < 0x3e8) ? (uint32_t)cnt4 : 0x3e8u);
+#endif
         }
     }
 
     // Step 5: pass 2 over entries
-    for (uint32_t i = 0u; i < 0x3e8u; i++) {
+#ifndef GAME_HOT_HLE_STANDALONE
+    bool skip_step5 = (use_fast_cache && !fast_fallback);
+    if (skip_step5) {
+        tc->streak++;
+    }
+    bool step5_provably_empty = (!use_fast_cache && step5_cand_cnt == 0u &&
+                                 !step4_had_action && m_ld32(m, x24 + 0x18u) == cur_cnt4);
+    uint8_t step5_had_action = 0u;
+    if (!skip_step5) {
+        if (!step5_provably_empty) {
+#endif
+    for (uint32_t i = 0u, ent = x19; i < 0x3e8u; i++, ent += 0xe8u) {
         int32_t cnt = (int32_t)m_ld32(m, x24 + 0x18u);
         if ((int32_t)i >= cnt) break;
 
-        uint32_t ent = x19 + i * 0xe8u;
         if (m_ld32(m, ent + 0x33cu) == 4u) continue;
         if ((m_ld8(m, ent + 0x357u) & 0x80u) != 0u) continue;
         if ((m_ld8(m, ent + 0x34bu) & 0x40u) != 0u) continue;
@@ -598,7 +1099,11 @@ void hle_game_01493dc0(Cpu *c) {
         helper_0152b3a0_copy_tile(m, tmp30, tile_va);
         c->x[0] = (uint64_t)tmp30;
         c->x[1] = (uint64_t)m_ld32(m, x19 + 0x230u);
+#ifndef GAME_HOT_HLE_STANDALONE
+        hle_game_014a8880(c);
+#else
         guest_call(c, 0x014a8880ull);
+#endif
         uint32_t w21 = (uint32_t)c->x[0];
 
         if (w21 == 0u || (w21 == 2u && (m_ld32(m, ent + 0x348u) & 0x80000000u) != 0u)) {
@@ -608,13 +1113,18 @@ void hle_game_01493dc0(Cpu *c) {
             c->x[1] = (uint64_t)tmp10;
             c->x[2] = 0ull;
             c->x[3] = 0ull;
+#ifndef GAME_HOT_HLE_STANDALONE
+            step5_had_action = 1u;
+            hle_game_014944a0(c);
+#else
             guest_call(c, 0x014944a0ull);
+#endif
         } else {
             uint32_t tx_i = m_ld32(m, ent + 0x2f0u);
             uint32_t tz_i = m_ld32(m, ent + 0x2f4u);
-            for (uint32_t j = 0u; j < 0x3e8u; j++) {
-                int32_t cnt2 = (int32_t)m_ld32(m, x24 + 0x18u);
-                if ((int32_t)j >= cnt2) break;
+            int32_t  cnt2 = (int32_t)m_ld32(m, x24 + 0x18u);
+            uint32_t lim2 = (cnt2 <= 0) ? 0u : ((cnt2 < 0x3e8) ? (uint32_t)cnt2 : 0x3e8u);
+            for (uint32_t j = 0u; j < lim2; j++) {
                 uint32_t oth = x19 + j * 0xe8u;
                 if (j == i) {
                     uint32_t of_va = oth + 0x348u;
@@ -628,17 +1138,73 @@ void hle_game_01493dc0(Cpu *c) {
             }
         }
     }
-
-    // Step 6: clear bit 30 on all non-4 entries (subsumes redundant Loop A + Loop B)
-    for (uint32_t i = 0u; i < 0x3e8u; i++) {
-        int32_t cnt = (int32_t)m_ld32(m, x24 + 0x18u);
-        if ((int32_t)i >= cnt) break;
-        uint32_t ent = x19 + i * 0xe8u;
-        if (m_ld32(m, ent + 0x33cu) != 4u) {
-            uint32_t flg_va = ent + 0x348u;
-            m_st64(m, flg_va, m_ld64(m, flg_va) & ~0x40000000ull);
+#ifndef GAME_HOT_HLE_STANDALONE
+        } // !step5_provably_empty
+        if (tc != NULL) {
+            uint32_t post_cnt = m_ld32(m, x24 + 0x18u);
+            if (!use_fast_cache && cam_ok) {
+                tc->x19        = x19;
+                tc->cnt        = post_cnt;
+                tc->s8_bits    = s8_bits;
+                tc->ref_px     = cam_px;
+                tc->ref_pz     = cam_pz;
+                tc->ref_tx     = cam_tx;
+                tc->ref_tz     = cam_tz;
+                tc->active_cnt = new_active_cnt;
+                tc->had_action = (step4_had_action || step5_had_action != 0u || post_cnt != cur_cnt4)
+                                     ? 1u : 0u;
+                tc->streak     = 0u;
+                tc->valid      = 1u;
+            } else {
+                tc->valid = 0u;
+            }
         }
     }
+#endif
+
+    // Step 6: clear bit 30 on all non-4 entries (hoisted count, skip store when bit 30 is already 0)
+#ifndef GAME_HOT_HLE_STANDALONE
+    if (skip_step5) {
+        // Only the active_idx[] entries that ran this frame could have had bit 30 set during cached Step 4!
+        uint32_t n_act = (uint32_t)tc->active_cnt;
+        for (uint32_t k = 0u; k < n_act; k++) {
+            uint16_t raw_idx = tc->active_idx[k];
+            uint32_t i       = (uint32_t)(raw_idx & 0x7fffu);
+            if ((raw_idx & 0x8000u) == 0u && (((i + cur_frame) & 1u) != 0u)) {
+                continue;
+            }
+            uint32_t ent = x19 + i * 0xe8u;
+            if (m_ld32(m, ent + 0x33cu) != 4u) {
+                uint32_t flg_va = ent + 0x348u;
+                uint64_t f64    = m_ld64(m, flg_va);
+                if ((f64 & 0x40000000ull) != 0ull) {
+                    m_st64(m, flg_va, f64 & ~0x40000000ull);
+                }
+            }
+        }
+    } else
+#endif
+    {
+        int32_t cnt6 = (int32_t)m_ld32(m, x24 + 0x18u);
+        uint32_t lim6 = (cnt6 <= 0) ? 0u : ((cnt6 < 0x3e8) ? (uint32_t)cnt6 : 0x3e8u);
+        for (uint32_t i = 0u, ent = x19; i < lim6; i++, ent += 0xe8u) {
+            if (m_ld32(m, ent + 0x33cu) != 4u) {
+                uint32_t flg_va = ent + 0x348u;
+                uint64_t f64    = m_ld64(m, flg_va);
+                if ((f64 & 0x40000000ull) != 0ull) {
+                    m_st64(m, flg_va, f64 & ~0x40000000ull);
+                }
+            }
+        }
+    }
+
+#ifndef GAME_HOT_HLE_STANDALONE
+    if (tc != NULL) {
+        wiiu_atomic_lock(59u);
+        tc->in_use = 0u;
+        wiiu_atomic_unlock(59u);
+    }
+#endif
 
     c->sp = saved_sp;
 }
@@ -647,7 +1213,7 @@ void hle_game_01493dc0(Cpu *c) {
 // 2. 0x02b52790: VFX/Ptcl pass draw submission & 4x4 matrix transpose (275 insns)
 // ============================================================================
 
-void hle_game_02b52790(Cpu *c) {
+ACNH_HOT void hle_game_02b52790(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x19 = (uint32_t)c->x[0];
     if ((m_ld8(m, x19 + 0x39cu) & 2u) != 0u) return;
@@ -876,7 +1442,7 @@ static inline uint32_t helper_028cfd10(const uint8_t *m, uint32_t x19) {
     return ((int32_t)m_ld32(m, x19 + 0x2cu) <= 0) ? 1u : 0u;
 }
 
-void hle_game_028d7d70(Cpu *c) {
+ACNH_HOT void hle_game_028d7d70(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x22 = (uint32_t)c->x[0];
     uint32_t x19 = (uint32_t)c->x[1];
@@ -1200,7 +1766,11 @@ void hle_game_028d7d70(Cpu *c) {
                 c->x[4] = (uint64_t)(x19 + 1u);
                 c->x[5] = (uint64_t)x19;
                 v_set32(&c->v[0], f32_to_u32(s8));
+#ifndef GAME_HOT_HLE_STANDALONE
+                hle_game_028d75e0(c);
+#else
                 guest_call(c, 0x028d75e0ull);
+#endif
             }
         }
     }
@@ -1322,7 +1892,7 @@ void hle_game_028d7d70(Cpu *c) {
 // 4. 0x020bf820: World tile rotated grid projection (80 insns -> PURE LEAF!)
 // ============================================================================
 
-void hle_game_020bf820(Cpu *c) {
+ACNH_HOT void hle_game_020bf820(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x21 = (uint32_t)c->x[0];
     uint32_t x20 = (uint32_t)c->x[1];
@@ -1386,7 +1956,7 @@ void hle_game_020bf820(Cpu *c) {
 // 5. 0x015685d0: Field grid AABB/region converter (63 insns + 11 inlined -> PURE LEAF!)
 // ============================================================================
 
-void hle_game_015685d0(Cpu *c) {
+ACNH_HOT void hle_game_015685d0(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x20 = (uint32_t)c->x[0];
     uint32_t x19 = (uint32_t)c->x[1];
@@ -1420,7 +1990,7 @@ void hle_game_015685d0(Cpu *c) {
 // 6. 0x017610f0: Audio/resource pool free-list sweep & CS sync (79 insns)
 // ============================================================================
 
-void hle_game_017610f0(Cpu *c) {
+ACNH_HOT void hle_game_017610f0(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x19 = (uint32_t)c->x[0];
 
@@ -1537,7 +2107,7 @@ void hle_game_017610f0(Cpu *c) {
 // 7. 0x02b52cd0: VFX/Ptcl camera/view matrix & draw-state setup (171 insns, 52 FP/SIMD)
 // ============================================================================
 
-void hle_game_02b52cd0(Cpu *c) {
+ACNH_HOT void hle_game_02b52cd0(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x20 = (uint32_t)c->x[0];
     uint32_t x21 = (uint32_t)c->x[1];
@@ -1692,7 +2262,16 @@ static inline uint32_t helper_02ab8460(Cpu *c, uint32_t obj) {
     m_st8(m, obj + 0x281u, b9);
     if ((b81 & 4u) != 0u) {
         c->x[0] = (uint64_t)obj;
+#ifndef GAME_HOT_HLE_STANDALONE
+        {
+            uint64_t saved_lr = c->x[30];
+            c->x[30] = 0x02ab84c0ull;
+            hle_game_02ab84e0(c);
+            c->x[30] = saved_lr;
+        }
+#else
         guest_call(c, 0x02ab84e0ull);
+#endif
         b9 = (uint8_t)(m_ld8(m, obj + 0x281u) & 0xfbu);
         m_st8(m, obj + 0x281u, b9);
     }
@@ -1700,7 +2279,82 @@ static inline uint32_t helper_02ab8460(Cpu *c, uint32_t obj) {
     return 1u;
 }
 
-void hle_game_02af9640(Cpu *c) {
+static inline void t7_02af9640_proc_item0(Cpu *c, uint32_t x19, uint32_t cur_p,
+                                          uint32_t cnt_va, uint32_t *batch,
+                                          uint32_t *batch_n) {
+    uint8_t *m = c->mem;
+    uint32_t obj = m_ldp32(m, cur_p);
+    if ((helper_02ab8460(c, obj) & 1u) != 0u) {
+        int32_t n_shapes = (int32_t)m_ld32(m, obj + 0x30u);
+        if (n_shapes >= 1) {
+            for (uint32_t si = 0u; si < (uint32_t)n_shapes; si++) {
+                uint32_t shape_arr = m_ldp32(m, obj + 0x38u);
+                uint32_t node      = m_ldp32(m, shape_arr + (si << 3));
+                if ((m_ld8(m, node + 0x1eu) & 8u) != 0u) continue;
+
+                uint32_t head = 0u, tail = 0u;
+                uint32_t cur  = node;
+                do {
+                    if ((m_ld8(m, cur + 0x1eu) & 0x20u) != 0u) {
+                        if (tail == 0u) {
+                            head = cur;
+                        } else {
+                            m_st64(m, tail + 0x10u, (uint64_t)cur);
+                        }
+                        tail = cur;
+                    }
+                    cur = m_ldp32(m, cur + 8u);
+                } while (cur != 0u);
+
+                if (tail != 0u) {
+                    m_st64(m, tail + 0x10u, 0ull);
+                    m_st8(m, head + 0x1eu, (uint8_t)(m_ld8(m, head + 0x1eu) | 4u));
+                    uint32_t bn = (*batch_n)++;
+                    batch[bn] = head;
+                    if (__builtin_expect(bn + 1u == 256u, 0)) {
+                        int32_t  base  = (int32_t)m_atomic_fetch_add32(c, cnt_va, 256u);
+                        uint32_t q_arr = m_ldp32(m, x19 + 0x138u);
+                        for (uint32_t bi = 0u; bi < 256u; bi++) {
+                            m_st64(m, q_arr + (uint32_t)((base + (int32_t)bi) << 3), (uint64_t)batch[bi]);
+                        }
+                        *batch_n = 0u;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Wave Q13: Hoist invariant x19 loads (+0x140/+0x128/+0x144/+0x118) outside caller loop
+// and clear head+0x1e bit 2 once outside the do-while chain (0-ULP bit-exact!).
+static inline void t7_02af9640_proc_item1(Cpu *c, uint32_t cur_p, uint32_t core,
+                                          uint64_t x1_val, uint64_t x2_val,
+                                          uint64_t x3_val, uint64_t x4_val) {
+    uint8_t *m    = c->mem;
+    uint32_t head = m_ldp32(m, cur_p);
+    uint8_t  h1e  = m_ld8(m, head + 0x1eu);
+    if ((h1e & 4u) != 0u) {
+        m_st8(m, head + 0x1eu, (uint8_t)(h1e & 0xfbu));
+    }
+    uint32_t cur = head;
+    do {
+        c->x[0] = m_ld64(m, cur);
+        c->x[1] = x1_val;
+        c->x[2] = x2_val;
+        c->x[3] = x3_val;
+        c->x[4] = x4_val;
+        c->x[5] = (uint64_t)(cur + 0x20u);
+        c->x[6] = (uint64_t)core;
+#ifndef GAME_HOT_HLE_STANDALONE
+        hle_game_02b31460(c);
+#else
+        guest_call(c, 0x02b31460ull);
+#endif
+        cur = m_ldp32(m, cur + 0x10u);
+    } while (cur != 0u);
+}
+
+ACNH_HOT void hle_game_02af9640(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t x19 = (uint32_t)c->x[0];
     uint32_t w1  = (uint32_t)c->x[1];
@@ -1718,52 +2372,52 @@ void hle_game_02af9640(Cpu *c) {
         uint32_t cur_p  = arr + (uint32_t)((int32_t)st << 3);
         uint32_t end_p  = arr + (uint32_t)((int32_t)en << 3);
         uint32_t cnt_va = x19 + 0x130u;
-        int32_t  mod_i  = (int32_t)w21;
 
-        do {
-            int run_item = 1;
-            if (w20 != -1) {
-                int32_t rem = mod_i % 3;
-                mod_i++;
-                if (rem != w20) run_item = 0;
-            }
-            if (run_item) {
-                uint32_t obj = m_ldp32(m, cur_p);
-                if ((helper_02ab8460(c, obj) & 1u) != 0u) {
-                    int32_t n_shapes = (int32_t)m_ld32(m, obj + 0x30u);
-                    if (n_shapes >= 1) {
-                        for (uint32_t si = 0u; si < (uint32_t)n_shapes; si++) {
-                            uint32_t shape_arr = m_ldp32(m, obj + 0x38u);
-                            uint32_t node      = m_ldp32(m, shape_arr + (si << 3));
-                            if ((m_ld8(m, node + 0x1eu) & 8u) != 0u) continue;
+        // Batch per-shape draws into a single atomic fetch-add per job (or per 256 heads),
+        // eliminating cross-core ldx32/stx32 cacheline contention while preserving exact slot order.
+        uint32_t batch[256];
+        uint32_t batch_n = 0u;
 
-                            uint32_t head = 0u, tail = 0u;
-                            uint32_t cur  = node;
-                            do {
-                                if ((m_ld8(m, cur + 0x1eu) & 0x20u) != 0u) {
-                                    if (tail == 0u) {
-                                        head = cur;
-                                    } else {
-                                        m_st64(m, tail + 0x10u, (uint64_t)cur);
-                                    }
-                                    tail = cur;
-                                }
-                                cur = m_ldp32(m, cur + 8u);
-                            } while (cur != 0u);
-
-                            if (tail != 0u) {
-                                m_st64(m, tail + 0x10u, 0ull);
-                                int32_t  slot  = (int32_t)m_atomic_fetch_add32(c, cnt_va, 1u);
-                                uint32_t q_arr = m_ldp32(m, x19 + 0x138u);
-                                m_st64(m, q_arr + (uint32_t)(slot << 3), (uint64_t)head);
-                                m_st8(m, head + 0x1eu, (uint8_t)(m_ld8(m, head + 0x1eu) | 4u));
-                            }
-                        }
-                    }
+        // Fast stride-by-3 / stride-by-1 path: avoids per-element signed `% 3` and skips 2/3 of
+        // non-matching iterations with 100% bit-exact parity.
+        if (__builtin_expect(st == w21 && st < en && (int32_t)st >= 0 && (int32_t)en >= 0, 1)) {
+            if (w20 == -1) {
+                for (uint32_t idx = st; idx < en; idx++, cur_p += 8u) {
+                    t7_02af9640_proc_item0(c, x19, cur_p, cnt_va, batch, &batch_n);
+                }
+            } else if (w20 >= 0 && w20 <= 2) {
+                int32_t rem0  = (int32_t)st % 3;
+                int32_t delta = w20 - rem0;
+                if (delta < 0) delta += 3;
+                uint32_t idx = st + (uint32_t)delta;
+                cur_p = arr + (idx << 3);
+                for (; idx < en; idx += 3u, cur_p += 24u) {
+                    t7_02af9640_proc_item0(c, x19, cur_p, cnt_va, batch, &batch_n);
                 }
             }
-            cur_p += 8u;
-        } while (cur_p != end_p);
+        } else {
+            int32_t mod_i = (int32_t)w21;
+            do {
+                int run_item = 1;
+                if (w20 != -1) {
+                    int32_t rem = mod_i % 3;
+                    mod_i++;
+                    if (rem != w20) run_item = 0;
+                }
+                if (run_item) {
+                    t7_02af9640_proc_item0(c, x19, cur_p, cnt_va, batch, &batch_n);
+                }
+                cur_p += 8u;
+            } while (cur_p != end_p);
+        }
+
+        if (batch_n != 0u) {
+            int32_t  base  = (int32_t)m_atomic_fetch_add32(c, cnt_va, batch_n);
+            uint32_t q_arr = m_ldp32(m, x19 + 0x138u);
+            for (uint32_t bi = 0u; bi < batch_n; bi++) {
+                m_st64(m, q_arr + (uint32_t)((base + (int32_t)bi) << 3), (uint64_t)batch[bi]);
+            }
+        }
     } else if (w1 == 1u) {
         uint32_t core = helper_get_tls_core(c, m_ldp32(m, 0x042d2198u));
         uint32_t cnt  = m_ld32(m, x19 + 0x130u);
@@ -1774,38 +2428,261 @@ void hle_game_02af9640(Cpu *c) {
 
         uint32_t cur_p = arr + (uint32_t)((int32_t)st << 3);
         uint32_t end_p = arr + (uint32_t)((int32_t)en << 3);
-        int32_t  mod_i = (int32_t)w21;
 
-        do {
-            int run_item = 1;
-            if (w20 != -1) {
-                int32_t rem = mod_i % 3;
-                mod_i++;
-                if (rem != w20) run_item = 0;
+        // Wave Q13: Hoist the 4 invariant x19 loads outside the item loop (0-ULP bit-exact).
+        uint64_t x1_val = (uint64_t)m_ld32(m, x19 + 0x140u);
+        uint64_t x2_val = m_ld64(m, x19 + 0x128u);
+        uint64_t x3_val = (uint64_t)m_ld16(m, x19 + 0x144u);
+        uint64_t x4_val = m_ld64(m, x19 + 0x118u);
+
+        if (__builtin_expect(st == w21 && st < en && (int32_t)st >= 0 && (int32_t)en >= 0, 1)) {
+            if (w20 == -1) {
+                for (uint32_t idx = st; idx < en; idx++, cur_p += 8u) {
+                    t7_02af9640_proc_item1(c, cur_p, core, x1_val, x2_val, x3_val, x4_val);
+                }
+            } else if (w20 >= 0 && w20 <= 2) {
+                int32_t rem0  = (int32_t)st % 3;
+                int32_t delta = w20 - rem0;
+                if (delta < 0) delta += 3;
+                uint32_t idx = st + (uint32_t)delta;
+                cur_p = arr + (idx << 3);
+                for (; idx < en; idx += 3u, cur_p += 24u) {
+                    t7_02af9640_proc_item1(c, cur_p, core, x1_val, x2_val, x3_val, x4_val);
+                }
             }
-            if (run_item) {
-                uint32_t head = m_ldp32(m, cur_p);
-                uint32_t cur  = head;
-                do {
-                    m_st8(m, head + 0x1eu, (uint8_t)(m_ld8(m, head + 0x1eu) & 0xfbu));
-                    c->x[0] = m_ld64(m, cur);
-                    c->x[1] = (uint64_t)m_ld32(m, x19 + 0x140u);
-                    c->x[2] = m_ld64(m, x19 + 0x128u);
-                    c->x[3] = (uint64_t)m_ld16(m, x19 + 0x144u);
-                    c->x[4] = m_ld64(m, x19 + 0x118u);
-                    c->x[5] = (uint64_t)(cur + 0x20u);
-                    c->x[6] = (uint64_t)core;
-#ifndef GAME_HOT_HLE_STANDALONE
-                    hle_game_02b31460(c);
-#else
-                    guest_call(c, 0x02b31460ull);
-#endif
-                    cur = m_ldp32(m, cur + 0x10u);
-                } while (cur != 0u);
-            }
-            cur_p += 8u;
-        } while (cur_p != end_p);
+        } else {
+            int32_t mod_i = (int32_t)w21;
+            do {
+                int run_item = 1;
+                if (w20 != -1) {
+                    int32_t rem = mod_i % 3;
+                    mod_i++;
+                    if (rem != w20) run_item = 0;
+                }
+                if (run_item) {
+                    t7_02af9640_proc_item1(c, cur_p, core, x1_val, x2_val, x3_val, x4_val);
+                }
+                cur_p += 8u;
+            } while (cur_p != end_p);
+        }
     }
+}
+
+// ============================================================================
+// Wave M M4: FieldObjMgr P3 callees (0x014944a0, 0x014a8880, 0x01059400)
+// ============================================================================
+
+// 9. 0x014944a0 (71 insns): FieldObjMgr::tryTriggerTile
+//    Hoists 0x01494670's 3-load early-out (bit0 of +0xd1 & tile x/z match) and
+//    skips 1-insn `ret` destructor 0x0152b3e0.
+ACNH_HOT void hle_game_014944a0(Cpu *c) {
+    uint8_t *m   = c->mem;
+    uint32_t x22 = (uint32_t)c->x[0];
+    uint32_t x20 = (uint32_t)c->x[1];
+    uint32_t x19 = (uint32_t)c->x[2];
+
+    uint64_t saved_sp = c->sp;
+    uint32_t sp_va    = (uint32_t)(saved_sp - 0x60ull);
+    c->sp = (uint64_t)sp_va;
+
+    uint32_t x21      = m_ldp32(m, x22 + 0x60u);
+    uint32_t guard_va = m_ldp32(m, 0x042d24a8u);
+    if ((m_lda8(c, guard_va) & 1u) == 0u) {
+        c->x[0] = (uint64_t)guard_va;
+        guest_call(c, 0x0320e3e0ull);
+        if ((uint32_t)c->x[0] != 0u) {
+            uint64_t vt = m_ld64(m, 0x042d1908u) + 0x10ull;
+            m_st64(m, m_ldp32(m, 0x042d24b0u), vt);
+            c->x[0] = (uint64_t)guard_va;
+            guest_call(c, 0x0320e3f0ull);
+        }
+    }
+
+    if (x21 == 0u) {
+        c->x[0] = 0ull;
+        c->sp   = saved_sp;
+        return;
+    }
+
+    {
+        uint32_t vtbl = m_ldp32(m, x21);
+        uint64_t fn   = m_ld64(m, vtbl + 0x10u);
+        c->x[0] = (uint64_t)x21;
+        c->x[1] = (uint64_t)m_ldp32(m, 0x042d24b0u);
+        guest_call(c, fn);
+        if (((uint32_t)c->x[0] & 1u) == 0u) {
+            c->x[0] = 0ull;
+            c->sp   = saved_sp;
+            return;
+        }
+    }
+
+    uint32_t cnt_va = x22 + 0x38cd0u;
+    uint32_t ent    = x22 + 0x278u;
+    uint32_t w23    = 0u;
+
+    for (uint32_t i = 0u; i < 0x3e8u; i++, ent += 0xe8u) {
+        int32_t lim = (int32_t)m_ld32(m, cnt_va);
+        if ((int32_t)i >= lim) break;
+#ifndef GAME_HOT_HLE_STANDALONE
+        // Exact 3-load early-out hoisted from 0x01494670 (0x01494680..0x014946a8 -> 0x014946fc ret 0)
+        if ((m_ld8(m, ent + 0xd1u) & 1u) == 0u ||
+            m_ld32(m, ent + 0x78u) != m_ld32(m, x20 + 8u) ||
+            m_ld32(m, ent + 0x7cu) != m_ld32(m, x20 + 0xcu)) {
+            continue;
+        }
+#endif
+        helper_0152b3a0_copy_tile(m, sp_va, x20);
+        c->x[0] = (uint64_t)ent;
+        c->x[1] = (uint64_t)x21;
+        c->x[2] = (uint64_t)sp_va;
+        c->x[3] = (uint64_t)x19;
+        guest_call(c, 0x01494670ull);
+        w23 |= (uint32_t)c->x[0];
+        // 0x0152b3e0 is a 1-insn `ret` destructor (no-op)
+    }
+
+    c->x[0] = (uint64_t)(w23 & 1u);
+    c->sp   = saved_sp;
+}
+
+// 10. 0x014a8880 (129 insns): FieldObjSubMgr::queryTileVisibilityState
+//     Direct weak C call to 0x0103fef0 and skips 1-insn `ret` 0x01040040.
+ACNH_HOT void hle_game_014a8880(Cpu *c) {
+    uint8_t *m   = c->mem;
+    uint32_t x20 = (uint32_t)c->x[0];
+    uint32_t w1  = (uint32_t)c->x[1];
+
+    uint64_t saved_sp = c->sp;
+    uint32_t sp_va    = (uint32_t)(saved_sp - 0x50ull);
+    c->sp = (uint64_t)sp_va;
+
+    m_st32(m, sp_va + 0x28u, w1);
+
+    c->x[0] = (uint64_t)(sp_va + 0x18u);
+    c->x[1] = (uint64_t)m_ldp32(m, 0x042e2240u);
+    c->x[2] = (uint64_t)(sp_va + 0x28u);
+    c->x[3] = 0ull;
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_0103fef0(c);
+#else
+    guest_call(c, 0x0103fef0ull);
+#endif
+
+    uint32_t x19 = m_ldp32(m, sp_va + 0x18u);
+    if (x19 != 0u) {
+        uint32_t g1 = m_ldp32(m, 0x042e2248u);
+        if ((m_lda8(c, g1) & 1u) == 0u) {
+            c->x[0] = (uint64_t)g1;
+            guest_call(c, 0x0320e3e0ull);
+            if ((uint32_t)c->x[0] != 0u) {
+                uint64_t rvt = m_ld64(m, 0x042d1620u) + 0x10ull;
+                m_st64(m, m_ldp32(m, 0x042e2250u), rvt);
+                c->x[0] = (uint64_t)g1;
+                guest_call(c, 0x0320e3f0ull);
+            }
+        }
+        uint32_t vtbl = m_ldp32(m, x19);
+        uint64_t rfn  = m_ld64(m, vtbl + 0x20u);
+        c->x[0] = (uint64_t)x19;
+        c->x[1] = (uint64_t)m_ldp32(m, 0x042e2250u);
+        guest_call(c, rfn);
+        if (((uint32_t)c->x[0] & 1u) == 0u) {
+            m_st8(m, sp_va + 0x22u, 0u);
+        }
+    }
+
+    uint32_t res = 2u;
+    if (m_ld8(m, sp_va + 0x22u) != 0u) {
+        uint32_t submgr = m_ldp32(m, sp_va + 0x18u);
+        if (submgr != 0u && m_ld8(m, sp_va + 0x20u) != 0u) {
+            int32_t cnt = (int32_t)m_ld32(m, submgr + 0x18e08u);
+            if (cnt >= 1) {
+                uint32_t tx  = m_ld32(m, x20 + 8u);
+                uint32_t tz  = m_ld32(m, x20 + 0xcu);
+                uint32_t cur = submgr + 0x280u;
+                for (int32_t i = 0; i < cnt; i++, cur += 0x50u) {
+                    if (m_ld32(m, cur + 0x10u) == tx &&
+                        m_ld32(m, cur + 0x14u) == tz &&
+                        (m_ld8(m, cur + 0x42u) & 0x80u) != 0u) {
+                        if ((m_ld8(m, cur + 0x3cu) & 0x10u) != 0u) {
+                            res = 2u;
+                            break;
+                        }
+                        if (m_ld32(m, cur + 0x34u) == 0u) {
+                            c->x[0] = (uint64_t)(sp_va + 8u);
+                            c->x[1] = (uint64_t)cur;
+                            c->x[2] = (uint64_t)(sp_va + 0x28u);
+                            c->x[3] = 0ull;
+#ifndef GAME_HOT_HLE_STANDALONE
+                            hle_game_0103fef0(c);
+#else
+                            guest_call(c, 0x0103fef0ull);
+#endif
+                            uint32_t act = m_ldp32(m, sp_va + 8u);
+                            if (act != 0u) {
+                                uint32_t g2 = m_ldp32(m, 0x042d1610u);
+                                if ((m_lda8(c, g2) & 1u) == 0u) {
+                                    c->x[0] = (uint64_t)g2;
+                                    guest_call(c, 0x0320e3e0ull);
+                                    if ((uint32_t)c->x[0] != 0u) {
+                                        uint64_t rvt = m_ld64(m, 0x042d0520u) + 0x10ull;
+                                        m_st64(m, m_ldp32(m, 0x042d1618u), rvt);
+                                        c->x[0] = (uint64_t)g2;
+                                        guest_call(c, 0x0320e3f0ull);
+                                    }
+                                }
+                                uint32_t avt = m_ldp32(m, act);
+                                uint64_t afn = m_ld64(m, avt + 0x20u);
+                                c->x[0] = (uint64_t)act;
+                                c->x[1] = (uint64_t)m_ldp32(m, 0x042d1618u);
+                                guest_call(c, afn);
+                                if (((uint32_t)c->x[0] & 1u) == 0u) {
+                                    m_st8(m, sp_va + 0x12u, 0u);
+                                }
+                            }
+                            res = 2u;
+                            if (m_ld8(m, sp_va + 0x12u) != 0u) {
+                                uint32_t a2 = m_ldp32(m, sp_va + 8u);
+                                if (a2 != 0u && m_ld8(m, sp_va + 0x10u) != 0u) {
+                                    uint32_t p60 = m_ldp32(m, a2 + 0x60u);
+                                    if (p60 != 0u) {
+                                        res = (~(m_ld32(m, p60 + 0x8f8u) >> 9)) & 1u;
+                                    }
+                                }
+                            }
+                            // 0x01040040(sp+8) is a 1-insn `ret` no-op
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 0x01040040(sp+0x18) is a 1-insn `ret` no-op
+    c->x[0] = (uint64_t)res;
+    c->sp   = saved_sp;
+}
+
+// 11. 0x01059400 (28 insns): ModelDraw::submitWithDefaultScene -> tail-call 0x01761420
+//     Inlines 0x01795640(*[0x042d0780], 0) (pure 2-load offset +0x138).
+ACNH_HOT void hle_game_01059400(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t sys = m_ldp32(m, m_ldp32(m, 0x042d0780u));
+    uint32_t p58 = m_ldp32(m, sys + 0x58u);
+    uint32_t scn = (p58 != 0u) ? (p58 + 0x138u) : 0u;
+
+    uint64_t w19 = c->x[5] & 1ull;
+    c->x[0] = c->x[0] + 0x948ull;
+    // c->x[1..4] unchanged
+    c->x[5] = (uint64_t)scn;
+    c->x[6] = w19;
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_01761420(c);
+#else
+    guest_call(c, 0x01761420ull);
+#endif
 }
 
 // ============================================================================
@@ -1821,6 +2698,11 @@ static const GameHotHleEntry g_game_hot_hle_t7_table[] = {
     { 0x017610f0u, hle_game_017610f0, "game_017610f0" }, // Audio/resource pool free-list sweep & CS sync
     { 0x02b52cd0u, hle_game_02b52cd0, "game_02b52cd0" }, // VFX/Ptcl camera/view matrix & draw-state setup
     { 0x02af9640u, hle_game_02af9640, "game_02af9640" }, // Model/draw-list culling & atomic draw-queue builder
+#if !defined(GAME_HOT_HLE_STANDALONE) || defined(GAME_HOT_HLE_TEST_WAVE_M)
+    { 0x014944a0u, hle_game_014944a0, "game_014944a0" }, // Wave M: FieldObjMgr::tryTriggerTile
+    { 0x014a8880u, hle_game_014a8880, "game_014a8880" }, // Wave M: FieldObjSubMgr::queryTileVisibilityState
+    { 0x01059400u, hle_game_01059400, "game_01059400" }, // Wave M: ModelDraw::submitWithDefaultScene
+#endif
 };
 
 const GameHotHleEntry *game_hot_hle_t7_entries(uint32_t *out_count) {

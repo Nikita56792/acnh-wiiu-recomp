@@ -7,6 +7,7 @@ Compiles runtime/hle/game_hot_hle_t8.c on the host (using real runtime/include/c
 guest_mem.h) and runs Unicorn UC_ARCH_ARM64 directly on the actual ACNH v1.0.0 `main` NSO bytes
 across 100+ randomized + targeted edge-case inputs for EVERY Tier-8 HLE function.
 """
+import os
 import ctypes
 import math
 import random
@@ -30,10 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
-DEFAULT_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+DEFAULT_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -911,6 +909,21 @@ def test_01172740(h: Harness, rng: random.Random) -> int:
     oob_ret = [0]
     h.register_stub(0x0118ba40, lambda uc: uc.reg_write(UC_ARM64_REG_X0, oob_ret[0]),
                     lambda cpu: cpu.x.__setitem__(0, oob_ret[0]))
+    def _sqrtf_uc(uc):
+        q0 = uc.reg_read(UC_ARM64_REG_V0)
+        x = struct.unpack("<f", struct.pack("<I", q0 & 0xFFFFFFFF))[0]
+        r = math.sqrt(x) if (not math.isnan(x) and x >= 0.0) else float("nan")
+        uc.reg_write(UC_ARM64_REG_V0, struct.unpack("<I", struct.pack("<f", r))[0])
+    def _sqrtf_c(cpu):
+        raw = bytes(cpu.v[0].b[:4])
+        x = struct.unpack("<f", raw)[0]
+        r = math.sqrt(x) if (not math.isnan(x) and x >= 0.0) else float("nan")
+        b = struct.pack("<f", r)
+        for k in range(4):
+            cpu.v[0].b[k] = b[k]
+        for k in range(4, 16):
+            cpu.v[0].b[k] = 0
+    h.register_stub(0x0320e570, _sqrtf_uc, _sqrtf_c)
 
     try:
         for i in range(n):
@@ -942,6 +955,48 @@ def test_01172740(h: Harness, rng: random.Random) -> int:
                 check_v0=True,
                 mem_regions=[(mout, 4)],
             )
+
+        # W2.2 flat-tile early-out edge cases: flat finite, +0.0/-0.0, mixed ±0.0,
+        # subnormal, +/-inf, NaN, and non-5.0 cell_sz across all 4 quadrants.
+        h.write_u64_both(fld + 0x58, 0)
+        flat_cases = [
+            (0.0, 0.0, 0.0),
+            (-0.0, -0.0, -0.0),
+            (-0.0, 0.0, -0.0),
+            (0.0, -0.0, 0.0),
+            (12.5, 12.5, 12.5),
+            (-42.75, -42.75, -42.75),
+            (struct.unpack("<f", struct.pack("<I", 0x00000001))[0],) * 3,
+            (struct.unpack("<f", struct.pack("<I", 0x80000001))[0],) * 3,
+            (float("inf"), float("inf"), float("inf")),
+            (float("-inf"), float("-inf"), float("-inf")),
+            (float("nan"), float("nan"), float("nan")),
+        ]
+        quad_pts = [(12.5, 10.5), (10.5, 12.5), (14.5, 12.5), (12.5, 14.5)]
+        for csz, ch in [(5.0, 2.5), (7.0, 3.5)]:
+            h.write_f32_both(fld + 0x20, csz)
+            h.write_f32_both(fld + 0x24, ch)
+            for y0, y1, y2 in flat_cases:
+                cva = base + (2 * gw + 2) * 0x34
+                for q in range(4):
+                    h.write_f32_both(cva + q * 0x0c + 0, y0)
+                    h.write_f32_both(cva + q * 0x0c + 4, y1)
+                    h.write_f32_both(cva + q * 0x0c + 8, y2)
+                    h.write_u8_both(cva + 0x30 + q, q + 1)
+                for px, pz in quad_pts:
+                    h.write_f32_both(pos + 0x0, px)
+                    h.write_f32_both(pos + 0x4, 0.0)
+                    h.write_f32_both(pos + 0x8, pz)
+                    h.write_u32_both(mout, 0xCAFEBABE)
+                    h.run_both(
+                        0x01172740,
+                        regs={0: fld, 1: pos, 2: mout, 3: 0},
+                        check_v0=True,
+                        mem_regions=[(mout, 4)],
+                    )
+                    n += 1
+        h.write_f32_both(fld + 0x20, 5.0)
+        h.write_f32_both(fld + 0x24, 2.5)
     finally:
         h.clear_stubs()
     return n
@@ -959,6 +1014,8 @@ PERF_HARNESS_C = r"""
 #include "acnh_perf_hooks.h"
 
 void acnh_perf_gate_cloth_instance(Cpu *c);
+
+bool g_gx2_is_real_wiiu = true;
 
 static uint32_t g_sim_calls = 0;
 static uint32_t g_eval_calls = 0;
@@ -1006,29 +1063,31 @@ def test_perf_cloth_stagger_and_instance_gate(tmpdir: Path):
     mem = (ctypes.c_uint8 * 0x20000)()
     mp = ctypes.addressof(mem)
 
-    # 1. Airport (draws=80, cpu=34ms -> cadence=3, staggered across 3 distinct x1 instances)
+    # 1. Airport (draws=80, cpu=34ms): Havok leaf operators do not own the simulation dt, so
+    #    acnh_perf_gate_havok_cloth MUST execute every call at full rate (never dropping unscaled
+    #    steps; only the Phive manager gate may decimate) while preserving x[0] == 0.
     lib.acnh_perf_init()
     lib.mock_reset_counts()
     for f in range(1, 25):
         lib.acnh_perf_on_frame_end(f, 80, 34_000_000)
     lib.mock_reset_counts()
     per_frame_runs = []
-    for f in range(25, 37):  # 12 frames = 4 full cycles of cadence 3
+    for f in range(25, 37):  # 12 frames x 3 instances
         lib.acnh_perf_on_frame_end(f, 80, 34_000_000)
         before = lib.mock_get_sim_calls()
         for inst_i in range(3):
             c = Cpu(); c.mem = mp
             c.x[0] = 0xDEADBEEF
-            c.x[1] = 0x10000 + inst_i * 0x40  # (x1 >> 6) = 0, 1, 2 mod 3 -> exactly 1/frame!
+            c.x[1] = 0x10000 + inst_i * 0x40
             lib.acnh_perf_gate_havok_cloth(ctypes.byref(c))
             assert c.x[0] == 0
         per_frame_runs.append(lib.mock_get_sim_calls() - before)
-    assert all(r == 1 for r in per_frame_runs), f"Airport stagger failed: {per_frame_runs}"
+    assert all(r == 3 for r in per_frame_runs), f"Airport cloth leaf lost calls: {per_frame_runs}"
 
-    # 2. Dense Island (draws=900, cpu=36ms -> cadence=4, staggered across 4 distinct instances)
+    # 2. Dense Island (draws=900, cpu=36ms): leaf operator MUST still run every call at full rate!
     lib.mock_reset_counts()
     per_frame_runs.clear()
-    for f in range(37, 53):  # 16 frames = 4 full cycles of cadence 4
+    for f in range(37, 53):  # 16 frames x 4 instances
         lib.acnh_perf_on_frame_end(f, 900, 36_000_000)
         before = lib.mock_get_sim_calls()
         for inst_i in range(4):
@@ -1038,11 +1097,11 @@ def test_perf_cloth_stagger_and_instance_gate(tmpdir: Path):
             lib.acnh_perf_gate_havok_cloth(ctypes.byref(c))
             assert c.x[0] == 0
         per_frame_runs.append(lib.mock_get_sim_calls() - before)
-    assert all(r == 1 for r in per_frame_runs), f"Island stagger failed: {per_frame_runs}"
+    assert all(r == 4 for r in per_frame_runs), f"Island cloth leaf lost calls: {per_frame_runs}"
 
     # 3. 0x0311d710 ClothInstance operator gate:
-    #    - Newly spawned instance MUST run frame 0 unthrottled!
-    #    - Subsequent frames stagger at cadence=4 AND always zero *err_ptr!
+    #    - Must NEVER discard unscaled leaf eval calls (first frame AND all subsequent frames)
+    #      and must always zero *err_ptr!
     lib.mock_reset_counts()
     setup_va = 0x8000
     inst_ptr = 0x8080
@@ -1060,7 +1119,7 @@ def test_perf_cloth_stagger_and_instance_gate(tmpdir: Path):
         assert struct.unpack_from("<I", mem, err_va)[0] == 0
     assert lib.mock_get_eval_calls() == 4, f"First-frame guarantee violated: {lib.mock_get_eval_calls()}"
 
-    # Next 12 frames (3 full cycles of cadence 4): exactly 1 instance runs per frame, *err_ptr always zeroed!
+    # Next 12 frames: all 4 instances run every frame and *err_ptr is always zeroed!
     lib.mock_reset_counts()
     for f in range(54, 66):
         lib.acnh_perf_on_frame_end(f, 900, 36_000_000)
@@ -1070,10 +1129,10 @@ def test_perf_cloth_stagger_and_instance_gate(tmpdir: Path):
             struct.pack_into("<I", mem, err_va, 0xBAD0F00D)
             c = Cpu(); c.mem = mp; c.x[0] = setup_va
             lib.acnh_perf_gate_cloth_instance(ctypes.byref(c))
-            assert struct.unpack_from("<I", mem, err_va)[0] == 0, "Skipped 0x0311d710 failed to zero err_code!"
-        assert lib.mock_get_eval_calls() - before == 1, f"ClothInstance stagger failed on f={f}"
+            assert struct.unpack_from("<I", mem, err_va)[0] == 0, "0x0311d710 failed to zero err_code!"
+        assert lib.mock_get_eval_calls() - before == 4, f"ClothInstance leaf lost calls on f={f}"
 
-    print("[PASS] Perf hooks: staggered Havok cloth (Airport c=3, Island c=4) + 0x0311d710 ClothInstance gate")
+    print("[PASS] Perf hooks: full-rate Havok cloth leaf conservation (0x0311eda0 + 0x0311d710)")
 
 
 def test_t3_inlined_0295a1d0(h: Harness, rng: random.Random) -> int:

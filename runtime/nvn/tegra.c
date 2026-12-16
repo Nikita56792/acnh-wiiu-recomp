@@ -132,6 +132,67 @@ void tegra_deswizzle(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb,
     copy_surface(src, dst, wb, hb, d, bpb, bh_log2, bd_log2, true);
 }
 
+void tegra_deswizzle_strided(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb, uint32_t d,
+                             uint32_t bpb, uint32_t bh_log2, uint32_t bd_log2,
+                             size_t dst_row_stride, size_t dst_slice_stride) {
+    if (!src || !dst || wb == 0u || hb == 0u || d == 0u || bpb == 0u) return;
+    if (bh_log2 > 5u) bh_log2 = 5u;
+    if (bd_log2 > 5u) bd_log2 = 5u;
+    uint32_t row_bytes   = wb * bpb;
+    size_t   row_stride  = dst_row_stride ? dst_row_stride : (size_t)row_bytes;
+    size_t   slice_stride = dst_slice_stride ? dst_slice_stride : (row_stride * (size_t)hb);
+    uint32_t copy_bytes  = ((size_t)row_bytes <= row_stride) ? row_bytes : (uint32_t)row_stride;
+    uint32_t width_gobs  = (row_bytes + 63u) / 64u;
+    uint32_t gob_rows    = 8u << bh_log2;
+    uint64_t blocks_rows = (hb + gob_rows - 1u) / gob_rows;
+    for (uint32_t z = 0u; z < d; z++) {
+        uint8_t *slice_dst = dst + (size_t)z * slice_stride;
+        for (uint32_t y = 0u; y < hb; y++) {
+            uint8_t *lin_dst = slice_dst + (size_t)y * row_stride;
+            for (uint32_t x = 0u; x < copy_bytes; x += 16u) {
+                uint32_t n = (copy_bytes - x < 16u) ? (copy_bytes - x) : 16u;
+                uint64_t o = gob_offset(x, y, z, width_gobs, bh_log2, bd_log2, blocks_rows);
+                memcpy(lin_dst + x, src + o, n);
+            }
+        }
+    }
+}
+
+void tegra_deswizzle_region(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb,
+                            uint32_t bpb, uint32_t bh_log2, uint32_t bd_log2,
+                            uint32_t x0, uint32_t y0, uint32_t z0,
+                            uint32_t rw, uint32_t rh, uint32_t rd,
+                            size_t dst_row_stride) {
+    if (!src || !dst || wb == 0u || hb == 0u || bpb == 0u || rw == 0u || rh == 0u || rd == 0u) return;
+    if (x0 >= wb || y0 >= hb) return;
+    if (bh_log2 > 5u) bh_log2 = 5u;
+    if (bd_log2 > 5u) bd_log2 = 5u;
+    uint32_t cw = (rw > wb - x0) ? (wb - x0) : rw;
+    uint32_t ch = (rh > hb - y0) ? (hb - y0) : rh;
+    uint32_t width_gobs  = (wb * bpb + 63u) / 64u;
+    uint32_t gob_rows    = 8u << bh_log2;
+    uint64_t blocks_rows = (hb + gob_rows - 1u) / gob_rows;
+    uint32_t row_bytes   = cw * bpb;
+    size_t   row_stride  = dst_row_stride ? dst_row_stride : ((size_t)rw * (size_t)bpb);
+    uint32_t copy_bytes  = ((size_t)row_bytes <= row_stride) ? row_bytes : (uint32_t)row_stride;
+    uint32_t xb          = x0 * bpb;
+    for (uint32_t z = 0u; z < rd; z++) {
+        uint8_t *slice_dst = dst + ((size_t)z * (size_t)rh) * row_stride;
+        for (uint32_t y = 0u; y < ch; y++) {
+            uint8_t *lin = slice_dst + (size_t)y * row_stride;
+            for (uint32_t x = 0u; x < copy_bytes;) {
+                uint32_t col = xb + x;
+                uint32_t n   = 16u - (col & 15u);
+                if (n > copy_bytes - x) n = copy_bytes - x;
+                memcpy(lin + x,
+                       src + gob_offset(col, y0 + y, z0 + z, width_gobs, bh_log2, bd_log2, blocks_rows),
+                       n);
+                x += n;
+            }
+        }
+    }
+}
+
 void tegra_swizzle(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb, uint32_t d,
                    uint32_t bpb, uint32_t bh_log2, uint32_t bd_log2) {
     copy_surface(src, dst, wb, hb, d, bpb, bh_log2, bd_log2, false);

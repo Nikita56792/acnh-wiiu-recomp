@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "guest_mem.h"
 #include "kernel.h"
 #include "simd.h"
 
@@ -837,7 +838,7 @@ static inline void ppc_stage4_le(uint32_t *dst, const uint8_t *src, uint32_t xor
             "lwbrx %[t], %[s], %[o]\n\t"
             "stw   %[t], 12(%[d])"
             : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
-            : [s]"b"(src), [d]"b"(dst), "m"(*(const uint32_t (*)[4])src)
+            : [s]"b"(src), [d]"b"(dst), "m"(*(const char (*)[16])src)
         );
     } else {
         __asm__ (
@@ -857,7 +858,7 @@ static inline void ppc_stage4_le(uint32_t *dst, const uint8_t *src, uint32_t xor
             "xor   %[t], %[t], %[x]\n\t"
             "stw   %[t], 12(%[d])"
             : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
-            : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const uint32_t (*)[4])src)
+            : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const char (*)[16])src)
         );
     }
 }
@@ -872,7 +873,7 @@ static inline void ppc_stage2_le(uint32_t *dst, const uint8_t *src, uint32_t xor
             "lwbrx %[t], %[s], %[o]\n\t"
             "stw   %[t], 4(%[d])"
             : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
-            : [s]"b"(src), [d]"b"(dst), "m"(*(const uint32_t (*)[2])src)
+            : [s]"b"(src), [d]"b"(dst), "m"(*(const char (*)[8])src)
         );
     } else {
         __asm__ (
@@ -884,7 +885,7 @@ static inline void ppc_stage2_le(uint32_t *dst, const uint8_t *src, uint32_t xor
             "xor   %[t], %[t], %[x]\n\t"
             "stw   %[t], 4(%[d])"
             : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
-            : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const uint32_t (*)[2])src)
+            : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const char (*)[8])src)
         );
     }
 }
@@ -2568,7 +2569,7 @@ void sl_ldr(Cpu *c, int Q, int sz, int selem, int t, uint64_t ea) {
 // Compact out-of-line 64-bit GPR load / store / pair helpers for PPC32 code size
 // ============================================================================
 
-void g_ld64_r(Cpu *c, int rt, uint32_t ea) {
+ACNH_HOT void g_ld64_r(Cpu *c, int rt, uint32_t ea) {
     // Only literal ever read from skipped main .text (0x01000000..0x031FFFFF):
     if (__builtin_expect(ea == 0x029bc7d0u, 0)) {
         if (rt != 31) c->x[rt] = 0x0414243441222110ull;
@@ -2721,7 +2722,7 @@ ACNH_HOT void g_ld64_u(Cpu *c, uint32_t desc) {
         if (rt != 31u) c->x[rt] = 0ull;
         return;
     }
-    uint64_t v = le_ld64(c->mem + ea);
+    uint64_t v = le_ld64_off(c->mem, ea);
     if (__builtin_expect(rt != 31u, 1)) c->x[rt] = v;
 }
 
@@ -2732,7 +2733,7 @@ ACNH_HOT void g_st64_u(Cpu *c, uint32_t desc) {
         simd_oob_report(c, 0x108u, ea);
         return;
     }
-    le_st64(c->mem + ea, rt == 31u ? 0ull : c->x[rt]);
+    le_st64_off(c->mem, ea, rt == 31u ? 0ull : c->x[rt]);
 }
 
 ACNH_HOT void g_ld32_u(Cpu *c, uint32_t desc) {
@@ -2743,7 +2744,7 @@ ACNH_HOT void g_ld32_u(Cpu *c, uint32_t desc) {
         if (rt != 31u) c->x[rt] = 0ull;
         return;
     }
-    uint32_t v = le_ld32(c->mem + ea);
+    uint32_t v = le_ld32_off(c->mem, ea);
     if (__builtin_expect(rt != 31u, 1)) c->x[rt] = (uint64_t)v;
 }
 
@@ -2754,10 +2755,10 @@ ACNH_HOT void g_st32_u(Cpu *c, uint32_t desc) {
         simd_oob_report(c, 0x104u, ea);
         return;
     }
-    le_st32(c->mem + ea, rt == 31u ? 0u : (uint32_t)c->x[rt]);
+    le_st32_off(c->mem, ea, rt == 31u ? 0u : (uint32_t)c->x[rt]);
 }
 
-void g_ld16_u(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_ld16_u(Cpu *c, uint32_t desc) {
     uint32_t rt = desc & 31u, rn = (desc >> 5) & 31u, imm = desc >> 10;
     uint32_t ea = g_base32(c, rn) + (imm << 1);
     if (__builtin_expect(!simd_ea_ok(ea, 2u), 0)) {
@@ -2769,7 +2770,7 @@ void g_ld16_u(Cpu *c, uint32_t desc) {
     if (__builtin_expect(rt != 31u, 1)) c->x[rt] = (uint64_t)v;
 }
 
-void g_st16_u(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_st16_u(Cpu *c, uint32_t desc) {
     uint32_t rt = desc & 31u, rn = (desc >> 5) & 31u, imm = desc >> 10;
     uint32_t ea = g_base32(c, rn) + (imm << 1);
     if (__builtin_expect(!simd_ea_ok(ea, 2u), 0)) {
@@ -2779,7 +2780,7 @@ void g_st16_u(Cpu *c, uint32_t desc) {
     le_st16(c->mem + ea, rt == 31u ? 0u : (uint16_t)c->x[rt]);
 }
 
-void g_ld8_u(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_ld8_u(Cpu *c, uint32_t desc) {
     uint32_t rt = desc & 31u, rn = (desc >> 5) & 31u, imm = desc >> 10;
     uint32_t ea = g_base32(c, rn) + imm;
     if (__builtin_expect(!simd_ea_ok(ea, 1u), 0)) {
@@ -2791,7 +2792,7 @@ void g_ld8_u(Cpu *c, uint32_t desc) {
     if (__builtin_expect(rt != 31u, 1)) c->x[rt] = (uint64_t)v;
 }
 
-void g_st8_u(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_st8_u(Cpu *c, uint32_t desc) {
     uint32_t rt = desc & 31u, rn = (desc >> 5) & 31u, imm = desc >> 10;
     uint32_t ea = g_base32(c, rn) + imm;
     if (__builtin_expect(!simd_ea_ok(ea, 1u), 0)) {
@@ -2913,7 +2914,7 @@ ACNH_HOT void g_stp64_d(Cpu *c, uint32_t desc) {
     }
 }
 
-void g_ldp32_d(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_ldp32_d(Cpu *c, uint32_t desc) {
     uint32_t rt = desc & 31u, rt2 = (desc >> 5) & 31u, rn = (desc >> 10) & 31u;
     uint32_t mode = (desc >> 15) & 3u, sw = (desc >> 24) & 1u;
     uint32_t off = (uint32_t)(g_sext7(desc >> 17) << 2);
@@ -2936,7 +2937,7 @@ void g_ldp32_d(Cpu *c, uint32_t desc) {
     if (rt2 != 31u) c->x[rt2] = b;
 }
 
-void g_stp32_d(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_stp32_d(Cpu *c, uint32_t desc) {
     uint32_t rt = desc & 31u, rt2 = (desc >> 5) & 31u, rn = (desc >> 10) & 31u, mode = (desc >> 15) & 3u;
     uint32_t off = (uint32_t)(g_sext7(desc >> 17) << 2);
     uint32_t base = g_base32(c, rn);
@@ -2996,7 +2997,7 @@ ACNH_HOT void g_addsub_rs(Cpu *c, uint32_t desc) {
     }
 }
 
-void g_addi64(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_addi64(Cpu *c, uint32_t desc) {
     uint32_t rd = desc & 31u, rn = (desc >> 5) & 31u;
     uint32_t opc = (desc >> 10) & 1u, sh = (desc >> 11) & 1u;
     uint64_t imm = (uint64_t)(((desc >> 12) & 0xFFFu) << (sh ? 12 : 0));
@@ -3004,7 +3005,7 @@ void g_addi64(Cpu *c, uint32_t desc) {
     g_set_base(c, rd, opc ? (a - imm) : (a + imm));
 }
 
-void g_mov64(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_mov64(Cpu *c, uint32_t desc) {
     uint32_t rd = desc & 31u, rm = (desc >> 5) & 31u;
     if (__builtin_expect(rd != 31u, 1)) c->x[rd] = (rm == 31u) ? 0ull : c->x[rm];
 }
@@ -3024,7 +3025,7 @@ static inline int g_cond_eval(const Cpu *c, uint32_t cond) {
     return (cond & 1u) ? !r : r;
 }
 
-void g_csel(Cpu *c, uint32_t desc) {
+ACNH_HOT void g_csel(Cpu *c, uint32_t desc) {
     uint32_t rd = desc & 31u, rn = (desc >> 5) & 31u, rm = (desc >> 10) & 31u;
     uint32_t cond = (desc >> 15) & 15u, sf = (desc >> 19) & 1u;
     uint32_t op = (desc >> 20) & 1u, o2 = (desc >> 21) & 3u;
@@ -3276,26 +3277,19 @@ ACNH_HOT void rt_call(Cpu *c, uint32_t target, uint32_t lr) {
     TAIL_CALL(rt_dispatch_fast(c, target));
 }
 
+// Pure 2-way inline dcache-first indirect call/branch helpers (zero Bloom / zero mullw / zero stack frame).
+// Cold misses tail-call rt_dispatch_miss -> acnh.rpx:dispatch_slow (single dcache probe total!),
+// which resolves all 18 NSO-verified tiny leaves to compact `.text.hot` GuestFns and caches them in dcache.
 ACNH_HOT void rt_blr(Cpu *c, int rn, uint32_t lr) {
     c->x[30] = (uint64_t)lr;
     uint64_t tgt = (rn == 31) ? 0ull : c->x[rn];
-    uint32_t lo = (uint32_t)tgt;
-    uint32_t hi = (uint32_t)(tgt >> 32);
-    if (__builtin_expect(hi == 0u, 1)) {
-        if (__builtin_expect(lo == 0x010019c0u, 0)) {
-            return;
-        }
-        if (__builtin_expect((lo - 0x0102cfd0u) <= 0x00023dc0u, 0)) {
-            if (lo == 0x01037a50u || lo == 0x01050110u ||
-                lo == 0x01050d90u || lo == 0x0102cfd0u) {
-                c->x[0] += 0x24ull;
-                return;
-            }
-        }
-        c->pc = tgt;
-        TAIL_CALL(rt_dispatch_fast(c, lo));
+    if (__builtin_expect((uint32_t)tgt == 0x010019c0u && (uint32_t)(tgt >> 32) == 0u, 0)) {
+        return;
     }
     c->pc = tgt;
+    if (__builtin_expect((uint32_t)(tgt >> 32) == 0u, 1)) {
+        TAIL_CALL(rt_dispatch_fast(c, (uint32_t)tgt));
+    }
     TAIL_CALL(rt_dispatch_miss(c));
 }
 
@@ -3306,6 +3300,9 @@ ACNH_HOT void rt_tail(Cpu *c, uint32_t target) {
 
 ACNH_HOT void rt_br(Cpu *c, int rn) {
     uint64_t tgt = (rn == 31) ? 0ull : c->x[rn];
+    if (__builtin_expect((uint32_t)tgt == 0x010019c0u && (uint32_t)(tgt >> 32) == 0u, 0)) {
+        return;
+    }
     c->pc = tgt;
     if (__builtin_expect((uint32_t)(tgt >> 32) == 0u, 1)) {
         TAIL_CALL(rt_dispatch_fast(c, (uint32_t)tgt));

@@ -295,53 +295,6 @@ static void pctl_root_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
     }
 }
 
-#define NFP_DEVICE_NOT_FOUND MAKE_RESULT(115, 64)
-static int g_nfp_state;
-static int g_nfp_dev_state;
-static uint32_t g_nfp_evs[3];
-
-static void nfp_iuser_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
-    (void)s;
-    switch (req->cmd) {
-    case 0: g_nfp_state = 1; g_nfp_dev_state = 0; break;
-    case 1: g_nfp_state = 0; g_nfp_dev_state = 0; break;
-    case 2: { // ListDevices -> 1 reader (no tag present)
-        HleIpcBuf *b = ipc_out_buf(req, 0);
-        uint32_t n = 0;
-        if (b && b->addr && b->size >= 8) {
-            g_zero(b->addr, 8);
-            n = 1;
-        }
-        ipc_out_u32(resp, 0, n);
-        break;
-    }
-    case 3: g_nfp_dev_state = 1; break;
-    case 4: g_nfp_dev_state = 0; break;
-    case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
-    case 13: case 14: case 15: case 16: case 24:
-        resp->result = NFP_DEVICE_NOT_FOUND;
-        break;
-    case 17: case 18: case 23: {
-        int idx = (req->cmd == 17) ? 0 : (req->cmd == 18 ? 1 : 2);
-        if (!g_nfp_evs[idx]) g_nfp_evs[idx] = hle_event_create(false);
-        resp->copy_handles[resp->ncopy++] = g_nfp_evs[idx];
-        break;
-    }
-    case 19: ipc_out_u32(resp, 0, (uint32_t)g_nfp_state); break;
-    case 20: ipc_out_u32(resp, 0, (uint32_t)g_nfp_dev_state); break;
-    case 21: ipc_out_u32(resp, 0, 0x20u); break; // Handheld NpadId
-    case 22: ipc_out_u32(resp, 0, 0xD8u); break;
-    default: ipc_resp_size(resp, 0x10); break;
-    }
-}
-
-static void nfp_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
-    (void)s;
-    if (req->cmd == 0) {
-        hle_ipc_return_object(resp, hle_service_new("nfp:IUser", nfp_iuser_handler, NULL));
-    }
-}
-
 void svc_net_stubs_register(void) {
     hle_register_ipc_service("nifm:u",   nifm_root_handler);
     hle_register_ipc_service("nifm:a",   nifm_root_handler);
@@ -361,13 +314,13 @@ void svc_net_stubs_register(void) {
     hle_register_ipc_service("pctl:s",   pctl_root_handler);
     hle_register_ipc_service("pctl:a",   pctl_root_handler);
     hle_register_ipc_service("pctl:r",   pctl_root_handler);
-    hle_register_ipc_service("nfp:user", nfp_user_handler);
 }
 
 void services_register_all(void) {
     svc_fs_register();
     svc_audio_register();
     svc_time_acc_am_register();
+    svc_nfc_register();
     svc_net_stubs_register();
     LOG("[services] registered %d Horizon OS services\n", g_nservices);
 }

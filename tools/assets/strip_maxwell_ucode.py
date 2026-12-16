@@ -506,25 +506,26 @@ def rebuild_romfs_index(romfs_dir: Path, out_index: Path) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    repo_root = Path(__file__).resolve().parents[2]
     ap.add_argument(
         "--orig-romfs",
         type=Path,
-        default=Path("../game/decrypted/bd68bf29c8500e9c88ca844e1a6f77e8/1"),
+        default=Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs",
     )
     ap.add_argument(
         "--wiiu-romfs",
         type=Path,
-        default=Path("build/romfs_wiiu"),
+        default=repo_root / "build/romfs_wiiu",
     )
     ap.add_argument(
         "--title-romfs",
         type=Path,
-        default=Path("build/title/content/romfs"),
+        default=repo_root / "build/title/content/romfs",
     )
     ap.add_argument(
         "--title-index",
         type=Path,
-        default=Path("build/title/content/romfs_index.bin"),
+        default=repo_root / "build/title/content/romfs_index.bin",
     )
     args = ap.parse_args()
 

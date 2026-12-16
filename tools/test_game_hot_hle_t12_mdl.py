@@ -12,6 +12,7 @@
       8. 0x0294fa50: ResAnimCurve::EvalFloat (0 stubs! ALL 3 FindFrame x ALL 9 float evaluators!)
       9. 0x0294fb80: ResAnimCurve::EvalInt   (0 stubs! ALL 3 FindFrame x ALL 8 int/bool evaluators!)
 """
+import os
 import ctypes
 import math
 import random
@@ -35,10 +36,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -487,11 +485,15 @@ def test_02ab7f90(h: Harness, n_cases: int = 100):
     vt_a     = HEAP_BASE + 0x2000
     vt_b     = HEAP_BASE + 0x2400
     vt_noop  = HEAP_BASE + 0x2800
+    vt_noop2 = HEAP_BASE + 0x2C00
+    vt_noop3 = HEAP_BASE + 0x3000
 
-    h.zero_both(HEAP_BASE + 0x1000, 0x2000)
+    h.zero_both(HEAP_BASE + 0x1000, 0x2800)
     h.write_u64_both(vt_a + 0x260, fn_a)
     h.write_u64_both(vt_b + 0x260, fn_b)
-    h.write_u64_both(vt_noop + 0x260, 0x010019c0)  # real ARM64 `ret` in main!
+    h.write_u64_both(vt_noop  + 0x260, 0x010019c0)  # real ARM64 `ret` in main!
+    h.write_u64_both(vt_noop2 + 0x260, 0x01792660)  # real ARM64 `ret` in main!
+    h.write_u64_both(vt_noop3 + 0x260, 0x02b4e5b0)  # real ARM64 `ret` in main!
 
     for tc in range(n_cases):
         cnt = 0 if tc == 0 else rng.randint(1, 10)
@@ -500,7 +502,7 @@ def test_02ab7f90(h: Harness, n_cases: int = 100):
         for i in range(cnt):
             slot = slots_va + i * 8
             obj  = objs_va + i * 16
-            vt   = rng.choice([vt_a, vt_b, vt_noop])
+            vt   = rng.choice([vt_a, vt_b, vt_noop, vt_noop2, vt_noop3])
             h.write_u64_both(arr_va + i * 8, slot)
             h.write_u64_both(slot, obj)
             h.write_u64_both(obj, vt)
@@ -511,7 +513,7 @@ def test_02ab7f90(h: Harness, n_cases: int = 100):
             check_logs=True,
             label=f"02ab7f90 tc={tc}",
         )
-    print(f"  [PASS] 0x02ab7f90 (gsys::Model::calc + 0x010019c0 no-op skip): {n_cases}/{n_cases} exact")
+    print(f"  [PASS] 0x02ab7f90 (gsys::Model::calc + static ret-stub skip): {n_cases}/{n_cases} exact")
 
 
 # ============================================================================
@@ -976,10 +978,12 @@ def test_02b31460(h: Harness, n_cases: int = 128):
         state["tc"] = tc
         state["view_va"] = view_va
 
-        # Set up ModelUnit + vtables
+        # Set up ModelUnit + vtables (exercise all verified static 1-insn ret stubs too)
         h.write_u64_both(this_vt + 0x218, vt218_stub)
-        h.write_u64_both(this_vt + 0x290, 0x010019c0 if (tc % 5 == 0) else vt290_fn)
-        h.write_u64_both(this_vt + 0x298, 0x010019c0 if (tc % 6 == 0) else vt298_fn)
+        ret_290_stubs = (0x010019c0, 0x017926c0, 0x02b4e5b0)
+        ret_298_stubs = (0x010019c0, 0x017926d0, 0x02b4e5b0)
+        h.write_u64_both(this_vt + 0x290, ret_290_stubs[(tc // 5) % 3] if (tc % 5 == 0) else vt290_fn)
+        h.write_u64_both(this_vt + 0x298, ret_298_stubs[(tc // 6) % 3] if (tc % 6 == 0) else vt298_fn)
         h.write_u64_both(cb80_vt + 0x00, cb80_v00)
         h.write_u64_both(cb80_vt + 0x10, cb80_v10)
         h.write_u64_both(cb78_vt + 0x00, cb78_v00)
@@ -1327,6 +1331,505 @@ def test_0294fb80_full_inline(h: Harness, n_cases: int = 360):
     print(f"  [PASS] 0x0294fb80 (ResAnimCurve::EvalInt FULL INLINE, 0 stubs, 0 guest_calls): {n_cases}/{n_cases} bit-exact")
 
 
+def test_tbl2_batch_flush_gt32(h: Harness):
+    """Wave L: Verify per-ModelUnit 32-item stack batching mid-loop flush + tail flush
+    matches Unicorn 0-ULP bit-for-bit across n_shapes = 31, 32, 33, 40, 65."""
+    for fn_addr, idx in [(0x02b30310, 0), (0x02b30fc0, 3)]:
+        rng = random.Random(fn_addr ^ 0x5741564C)
+        h.clear_stubs()
+
+        vt218_stub = STUB_BASE + 0x340
+        vt18_stub  = STUB_BASE + 0x350
+        vt60_stub  = STUB_BASE + 0x360
+
+        def mk_218(is_uc):
+            def fn(obj):
+                x0 = obj.reg_read(UC_ARM64_REG_X0) if is_uc else int(obj.x[0])
+                (h.uc_log if is_uc else h.c_log).append(("vt218", x0))
+                if is_uc: obj.reg_write(UC_ARM64_REG_X0, 2)
+                else:     obj.x[0] = 2
+            return fn
+
+        def mk_18(is_uc):
+            def fn(obj):
+                x0 = obj.reg_read(UC_ARM64_REG_X0) if is_uc else int(obj.x[0])
+                (h.uc_log if is_uc else h.c_log).append(("vt18", x0))
+                ret = (x0 >> 6) & 3
+                if is_uc: obj.reg_write(UC_ARM64_REG_X0, ret)
+                else:     obj.x[0] = ret
+            return fn
+
+        def mk_60(is_uc):
+            def fn(obj):
+                if is_uc:
+                    obj.reg_write(UC_ARM64_REG_X0, 1)
+                else:
+                    obj.x[0] = 1
+            return fn
+
+        def mk_2b34f80(is_uc):
+            def fn(obj):
+                if is_uc:
+                    a3 = obj.reg_read(UC_ARM64_REG_X3)
+                    mv = struct.unpack("<I", bytes(obj.mem_read(a3, 4)))[0]
+                    obj.reg_write(UC_ARM64_REG_X0, mv)
+                else:
+                    a3 = int(obj.x[3])
+                    mv = struct.unpack("<I", h.read_c(a3, 4))[0]
+                    obj.x[0] = mv
+            return fn
+
+        h.register_stub(vt218_stub, mk_218(True), mk_218(False), is_main_fn=False)
+        h.register_stub(vt18_stub,  mk_18(True),  mk_18(False),  is_main_fn=False)
+        h.register_stub(vt60_stub,  mk_60(True),  mk_60(False),  is_main_fn=False)
+        h.register_stub(0x02b34f80, mk_2b34f80(True), mk_2b34f80(False), is_main_fn=True)
+
+        base       = HEAP_BASE + 0x20000
+        this_va    = base + 0x0000
+        this_vt    = base + 0x0100
+        shapes_arr = base + 0x0400  # up to 70 x 8 = 0x230
+        shapes_buf = base + 0x0700  # up to 70 x 0x40 = 0x1180
+        shape_vt   = base + 0x1900
+        flags_arr  = base + 0x1A00  # 150 x 0xc = 0x708
+        vslot_tbl  = base + 0x2200
+        m50_arr    = base + 0x2400  # 70 x 0xc = 0x348
+        draw_items = base + 0x2800  # 70 x 0x48 = 0x13b0
+        entries_va = base + 0x4000
+        views_buf  = base + 0x4200  # 2 views x 0x400
+        q_arrays   = base + 0x5000  # 2 views x 7 queues x 0x280 = 0x2300
+        scene_va   = base + 0x8000  # needs +0x5618
+
+        for n_shapes in [31, 32, 33, 40, 65]:
+            h.zero_both(base, 0xE000)
+            h.write_u64_both(this_vt + 0x218, vt218_stub)
+            h.write_u64_both(shape_vt + 0x18, vt18_stub)
+            h.write_u64_both(shape_vt + 0x60, vt60_stub)
+            h.write_u64_both(this_va + 0x00, this_vt)
+            h.write_u64_both(this_va + 0x08, shapes_arr)
+            h.write_u64_both(this_va + 0x40, flags_arr)
+            h.write_u64_both(this_va + 0x48, vslot_tbl)
+            h.write_u64_both(this_va + 0x50, m50_arr)
+            h.write_u8_both(this_va + 0xaf, 1)
+            h.write_u16_both(this_va + 0xb6, n_shapes)
+            h.write_u64_both(scene_va + 0x5618, 0xCAFE0000 | n_shapes)
+
+            for si in range(n_shapes):
+                sh = shapes_buf + si * 0x40
+                h.write_u64_both(shapes_arr + si * 8, sh)
+                h.write_u64_both(sh + 0x00, shape_vt)
+                h.write_u32_both(sh + 0x10, 0x1000 + si)
+                h.write_u16_both(sh + 0x14, si)
+                h.write_u16_both(sh + 0x16, si)
+                h.write_u8_both(sh + 0x18, si & 0xFF)
+                h.write_u32_both(m50_arr + si * 0xc, 0x400000 if (si & 1) else 0)
+
+            for fi in range(n_shapes * 2 + 2):
+                fe = flags_arr + fi * 0xc
+                # Hit ALL queues heavily (Pass A, B1[0], B1[1], B2[0], B2[1], B3[0], B3[1])
+                f0 = 0x0D if (fi % 5 != 4) else (0x0A if (fi & 1) else 0x02)
+                h.write_u16_both(fe + 0, f0)
+                h.write_u8_both(fe + 4, 0x21)
+                h.write_u32_both(fe + 8, 0x0F0F0000 | fi)
+
+            vw  = views_buf
+            ent = entries_va
+            h.write_u16_both(vw + 0, 0)
+            q_offs = [0x288, 0x208, 0x248, 0x2c8, 0x308, 0x350, 0x390]
+            for qi, qoff in enumerate(q_offs):
+                h.write_u64_both(vw + qoff, q_arrays + qi * 0x280)
+                h.write_u32_both(vw + qoff + 0x0c, 2)  # non-zero initial slot offset
+            h.write_u64_both(vslot_tbl, draw_items)
+            h.write_f32_both(ent + 0x00, 12.5)
+            h.write_u8_both(ent + 0x08, 0xFF)
+            h.write_u32_both(ent + 0x0c, 0x0A)  # bit_af(2) | 8
+            h.write_u32_both(ent + 0x14, 0x11000000)
+            h.write_u32_both(ent + 0x18, 3)
+            h.write_u32_both(ent + 0x1c, 0xFFFFFFFF)
+            h.write_u64_both(ent + 0x20, vw)
+            h.write_u8_both(ent + 0x28, 1)
+            h.write_u64_both(entries_va + 0x30 + 0x20, 0)
+
+            h.run_both(
+                fn_addr,
+                regs={0: this_va, 1: entries_va, 2: scene_va, 3: 1},
+                mem_regions=[(draw_items, 0x1400), (views_buf, 0x400), (q_arrays, 0x1200)],
+                check_logs=True,
+                label=f"tbl2[{idx}] batch_gt32 n_shapes={n_shapes}",
+            )
+    print("  [PASS] Wave L tbl2 batch-flush (>32 shapes: 31,32,33,40,65 across tbl2[0]/tbl2[3]): 10/10 0-ULP exact")
+
+
+def test_wave_q6_g3_subshape_cull(tmpdir: Path) -> int:
+    """Wave Q6 G3: Non-standalone hle_tbl2_unified distant multi-subshape fruit/blossom/twig culling.
+    Verifies static ModelUnitNW:
+      - Shadow pass (Pass A): sr < 3.5f at nz >= 35.0f clears DepthShadow bits 0x2F (preserving ZPrePass bit 4 = 0x10!),
+        while sr >= 3.5f, nz < 35.0f, sr >= 5.5f trunks/canopies, and skinned actors (this+0x10 != 0) are untouched.
+      - Main pass (Pass B1/B2): sr < 2.5f at nz >= 52.0f culls sub-3px sub-shapes,
+        while sr >= 2.5f, nz < 52.0f, sr >= 5.5f trunks/canopies, and skinned actors are untouched.
+    """
+    t12_wrap = f"""
+#include "rt.h"
+#undef ACNH_HOT
+#define ACNH_HOT
+#include "{ROOT / 'runtime' / 'hle' / 'game_hot_hle_t12_mdl.c'}"
+"""
+    q6_harness = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "cpu.h"
+#include "guest_mem.h"
+#include "game_hot_hle_t12_mdl.h"
+
+uint8_t *g_guest_base = NULL;
+uint8_t *g_guest_arena = NULL;
+size_t   g_guest_arena_size = 0;
+volatile uint32_t g_audren_active = 0u;
+
+static int      g_mock_shd_en     = 1;
+static uint32_t g_mock_pgov       = 3u;
+static int      g_mock_cam_cut    = 0;
+static int      g_mock_dense      = 0;
+static uint32_t g_mock_epoch      = 1u;
+static int      g_mock_shd_off    = 0;
+static float    g_mock_cam_dist   = -1.0f;
+
+void mock_q6_set_flags(int shd_en, uint32_t pgov, int cam_cut) {
+    g_mock_shd_en  = shd_en;
+    g_mock_pgov    = pgov;
+    g_mock_cam_cut = cam_cut;
+}
+
+void mock_q17_set_flags(int dense, uint32_t epoch, int shd_off) {
+    g_mock_dense   = dense;
+    g_mock_epoch   = epoch;
+    g_mock_shd_off = shd_off;
+}
+
+void mock_set_cam_dist(float d) {
+    g_mock_cam_dist = d;
+}
+
+bool acnh_perf_shadow_preeval_will_skip(void) { return false; }
+bool acnh_perf_is_shadow_skipped(void) { return false; }
+bool acnh_perf_shadow_small_caster_enabled(void) { return g_mock_shd_en != 0; }
+bool acnh_perf_should_cull_shadow_texel(float spr, float casc_width, float map_res, uint32_t cascade_idx) {
+    (void)spr; (void)casc_width; (void)map_res; (void)cascade_idx;
+    return false;
+}
+void acnh_perf_note_shadow_l1_texel_culled(void) {}
+uint32_t acnh_perf_cpu_gov_level(void) { return g_mock_pgov; }
+uint32_t acnh_perf_prop_gov_level(void) { return g_mock_pgov; }
+bool acnh_perf_dense_island_active(void) { return g_mock_dense != 0; }
+bool acnh_perf_is_cam_cut_cooldown(void) { return g_mock_cam_cut != 0; }
+uint32_t acnh_perf_get_scene_epoch(void) { return g_mock_epoch; }
+bool acnh_perf_depth_shadow_clean_off_active(void) { return g_mock_shd_off != 0; }
+float acnh_perf_get_cam_dist(void) { return g_mock_cam_dist; }
+
+void rt_dispatch(Cpu *c) {
+    // Only shape vtbl+0x18 (mdl_shape_get_18) is reached when using fn218=0x02adaa40 fast path.
+    c->x[0] = 1ull;
+}
+
+void hle_override(uint64_t guest_addr, void (*fn)(Cpu *), const char *name) {
+    (void)guest_addr; (void)fn; (void)name;
+}
+uint64_t ldx32(Cpu *c, uint64_t addr) {
+    uint32_t v = 0u;
+    memcpy(&v, c->mem + (uint32_t)addr, 4u);
+    return (uint64_t)v;
+}
+uint32_t stx32(Cpu *c, uint64_t addr, uint64_t val) {
+    uint32_t v = (uint32_t)val;
+    memcpy(c->mem + (uint32_t)addr, &v, 4u);
+    return 0u;
+}
+
+int test_invoke_tbl2_0(Cpu *c) {
+    uint32_t n = 0;
+    const GameHotHleEntry *e = game_hot_hle_t12_mdl_entries(&n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (e[i].guest_pc == 0x02b30310u) {
+            g_guest_base = c->mem;
+            e[i].fn(c);
+            return 1;
+        }
+    }
+    return 0;
+}
+"""
+    wc = tmpdir / "t12_q6_g3_wrap.c"
+    wc.write_text(t12_wrap)
+    hc = tmpdir / "harness_q6_g3.c"
+    hc.write_text(q6_harness)
+    so = tmpdir / "libt12_mdl_q6_g3.dylib"
+    cmd = [
+        "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        f"-I{ROOT / 'runtime' / 'include'}",
+        f"-I{ROOT / 'runtime' / 'hle'}",
+        str(wc), str(hc),
+        "-lm", "-o", str(so),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Q6 G3 host compile failed:\n{res.stdout}\n{res.stderr}")
+    qlib = ctypes.CDLL(str(so))
+    qlib.mock_q6_set_flags.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
+    qlib.mock_q17_set_flags.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_int]
+    qlib.mock_set_cam_dist.argtypes = [ctypes.c_float]
+    qlib.test_invoke_tbl2_0.argtypes = [ctypes.POINTER(Cpu)]
+    qlib.test_invoke_tbl2_0.restype = ctypes.c_int
+
+    mem = (ctypes.c_uint8 * ARENA_SIZE)()
+    mem_ptr = ctypes.addressof(mem)
+
+    def wr8(va, v):  mem[va] = v & 0xFF
+    def wr16(va, v): struct.pack_into("<H", mem, va, v & 0xFFFF)
+    def wr32(va, v): struct.pack_into("<I", mem, va, v & 0xFFFFFFFF)
+    def wr64(va, v): struct.pack_into("<Q", mem, va, v & 0xFFFFFFFFFFFFFFFF)
+    def wrf32(va, v): struct.pack_into("<f", mem, va, v)
+    def rd32(va): return struct.unpack_from("<I", mem, va)[0]
+
+    base       = HEAP_BASE + 0x20000
+    this_va    = base + 0x0000
+    this_vt    = base + 0x4400
+    shapes_arr = base + 0x0400
+    shapes_buf = base + 0x0600
+    shape_vt   = base + 0x0800
+    flags_arr  = base + 0x0900
+    vslot_tbl  = base + 0x0B00
+    m50_arr    = base + 0x0C00
+    draw_items = base + 0x0E00
+    entries_va = base + 0x1400
+    view_va    = base + 0x1600
+    frust_va   = base + 0x1C00
+    q_arrays   = base + 0x2000
+    sph_va     = base + 0x3000
+    nw_arr     = base + 0x3100  # 4 x 0x70
+    sub_sphs   = base + 0x3400  # 4 x 0x20
+    scene_va   = base + 0x4000
+
+    def run_case(nz: float, sub_radii: list[float], model_r: float = 8.5,
+                 skinned: bool = False, shd_en: int = 1, pgov: int = 3, cam_cut: int = 0,
+                 dense: int = 0, epoch: int = 1, shd_off: int = 0,
+                 res_name: str | None = None, e08_val: int = 0x3F,
+                 return_b1_masks: bool = False):
+        ctypes.memset(mem_ptr + base, 0, 0x6000)
+        qlib.mock_q6_set_flags(shd_en, pgov, cam_cut)
+        qlib.mock_q17_set_flags(dense, epoch, shd_off)
+
+        n_sh = len(sub_radii)
+        wr64(this_vt + 0x218, 0x02adaa40)  # fn218_fast = 1 (ModelUnitNW!)
+        wr64(shape_vt + 0x18, STUB_BASE + 0x100)
+        wr64(this_va + 0x00, this_vt)
+        wr64(this_va + 0x08, shapes_arr)
+        wr64(this_va + 0x10, (base + 0x5000) if skinned else 0)
+        wr64(this_va + 0x38, sph_va)
+        wr64(this_va + 0x40, flags_arr)
+        wr64(this_va + 0x48, vslot_tbl)
+        wr64(this_va + 0x50, m50_arr)
+        wr8(this_va + 0xaf, 0)
+        wr16(this_va + 0xb6, n_sh)
+        wr8(this_va + 0xf0, 1)  # w0_218_fast = 1 -> flag_idx = shape_16 * 1 + 0
+        wr64(this_va + 0x118, nw_arr)
+        if res_name is not None:
+            res_mdl_va = base + 0x5200
+            p_name_va  = base + 0x5300
+            wr64(this_va + 0xd8, res_mdl_va)
+            wr64(res_mdl_va + 0x08, p_name_va)
+            nb = res_name.encode("ascii")
+            wr16(p_name_va, len(nb))
+            for bi, ch in enumerate(nb):
+                wr8(p_name_va + 2 + bi, ch)
+
+        # Whole-model sphere (e.g. tree canopy+trunk r=8.5 >= 5.5 -> whole model NEVER culled!)
+        wrf32(sph_va + 0, 0.0); wrf32(sph_va + 4, 0.0); wrf32(sph_va + 8, -nz); wrf32(sph_va + 12, model_r)
+
+        # Frustum at view+0x18 (identity view, z=-nz -> dist_at_sq = (nz - 25)^2)
+        wr64(view_va + 0x18, frust_va)
+        wrf32(frust_va + 0x00, 1.0); wrf32(frust_va + 0x14, 1.0); wrf32(frust_va + 0x28, 1.0)
+
+        # View slot 0: draw_items ptr at +0, camera-space sphere z = -nz at +0x50
+        wr64(vslot_tbl + 0x00, draw_items)
+        wrf32(vslot_tbl + 0x50, -nz)
+
+        # View queues
+        wr16(view_va + 0, 0)  # view_idx == 0
+        q_offs = [0x288, 0x208, 0x248, 0x2c8, 0x308, 0x350, 0x390]
+        for qi, qoff in enumerate(q_offs):
+            wr64(view_va + qoff, q_arrays + qi * 0x100)
+            wr32(view_va + qoff + 0x0c, 0)
+
+        for si, sr in enumerate(sub_radii):
+            sh = shapes_buf + si * 0x40
+            wr64(shapes_arr + si * 8, sh)
+            wr64(sh + 0x00, shape_vt)
+            wr32(sh + 0x10, 0x100 + si)
+            wr16(sh + 0x14, si)
+            wr16(sh + 0x16, si)
+            wr8(sh + 0x18, 0x20 + si)
+            # Flag entry: f0 = 0x0D (B1 + B2, q_idx=0), b4 = 0x3F (C0..C3 + ZPrePass bit4 + Shadow bit5)
+            fe = flags_arr + si * 0x0c
+            wr16(fe + 0, 0x0D)
+            wr8(fe + 4, 0x3F)
+            wr32(fe + 8, 0x0F0F0000 | si)
+            # Sub-shape NW bounding sphere at nw_arr + si*0x70 -> +0x38 -> ssph+0x10
+            sobj = nw_arr + si * 0x70
+            ssph = sub_sphs + si * 0x20
+            wr64(sobj + 0x38, ssph)
+            wrf32(ssph + 0x00, 0.0); wrf32(ssph + 0x04, 0.0); wrf32(ssph + 0x08, -nz)
+            wrf32(ssph + 0x10, sr)
+
+        # ViewEntry[0] + terminator
+        wrf32(entries_va + 0x00, nz)
+        wr8(entries_va + 0x08, e08_val)  # cascades 0..3 + ZPrePass bit4 + Shadow bit5
+        wr32(entries_va + 0x0c, 0x09)  # bit_af(1) | 8
+        wr32(entries_va + 0x14, 0x01000000)
+        wr32(entries_va + 0x18, 1)
+        wr32(entries_va + 0x1c, 0xFFFFFFFF)
+        wr64(entries_va + 0x20, view_va)
+        wr8(entries_va + 0x28, 1)
+        wr64(entries_va + 0x30 + 0x20, 0)
+
+        c = Cpu()
+        c.mem = mem_ptr
+        c.sp = STACK_BASE + STACK_SIZE - 0x200
+        c.x[0] = this_va; c.x[1] = entries_va; c.x[2] = scene_va; c.x[3] = 0
+        assert qlib.test_invoke_tbl2_0(ctypes.byref(c)) == 1
+
+        # Read Pass A (queue 0 = view+0x288) item masks & Pass B1 (queue 1 = view+0x208) item count
+        pa_cnt = rd32(view_va + 0x288 + 0x0c)
+        pa_masks = []
+        for idx in range(pa_cnt):
+            item_va = rd32(q_arrays + 0 * 0x100 + idx * 8)
+            pa_masks.append(rd32(item_va + 0x08))
+        b1_cnt = rd32(view_va + 0x208 + 0x0c)
+        b2_cnt = rd32(view_va + 0x350 + 0x0c)
+        if return_b1_masks:
+            b1_masks = []
+            for idx in range(b1_cnt):
+                item_va = rd32(q_arrays + 1 * 0x100 + idx * 8)
+                b1_masks.append(rd32(item_va + 0x08))
+            return pa_masks, b1_cnt, b2_cnt, b1_masks
+        return pa_masks, b1_cnt, b2_cnt
+
+    checks = 0
+    # 1) Wave Q9 Cut R1-D3: Foreground tree at nz=36u (dist_at=11u <= 18u shield) keeps Main B1+B2 intact (3/3),
+    #    while shadow pass (>=28u, <5.4f) trims canopy(3.6) & fruit(2.2) -> [0x3F, 0x10, 0x10]!
+    pa, b1, b2 = run_case(nz=36.0, sub_radii=[6.0, 3.6, 2.2])
+    assert pa == [0x3F, 0x10, 0x10], f"nz=36 Pass A expected [0x3F, 0x10, 0x10], got {[hex(x) for x in pa]}"
+    assert b1 == 3 and b2 == 3, f"nz=36 (dist_at=11u <= 18u foreground shield) Main Pass expected 3/3, got {b1}/{b2}"
+    # Beyond 18u foreground shield (nz=44u -> dist_at=19u > 18u): Main B1 (<3.8f @ >=32u) & B2 (<5.5f @ >=28u) trim!
+    # Wave Q9: when ZPrePass is also cut, pass_a drops trimmed sub-shapes entirely -> pa44=[0x3F], b1=1, b2=1!
+    pa44, b1_44, b2_44 = run_case(nz=44.0, sub_radii=[6.0, 3.6, 2.2])
+    assert pa44 in ([0x3F], [0x3F, 0x10, 0x10]) and b1_44 == 1 and b2_44 == 1, f"nz=44 Main Pass mismatch: {pa44}, {b1_44}/{b2_44}"
+    checks += 2
+
+    # 2) Close tree at nz=11u (< 12u): fruit sr=2.2 keeps FULL shadow 0x3F & Main B1+B2!
+    pa, b1, b2 = run_case(nz=11.0, sub_radii=[6.0, 2.2])
+    assert pa == [0x3F, 0x3F] and b1 == 2 and b2 == 2, f"nz=11 close tree must keep all sub-shapes: {pa}, {b1}/{b2}"
+    checks += 2
+
+    # 3) Distant tree at nz=53u (dist_at=28u > 18u): trunk sr=6.0, large branch sr=5.5, medium sr=2.6, blossom sr=2.0
+    #    Shadow pass (>=28u, <5.4f) & ZPrePass/Main pass trim medium(2.6) & blossom(2.0) -> [0x3F, 0x3F], b1=2, b2=2!
+    pa, b1, b2 = run_case(nz=53.0, sub_radii=[6.0, 5.5, 2.6, 2.0])
+    assert pa in ([0x3F, 0x3F], [0x3F, 0x3F, 0x10, 0x10]), f"nz=53 Pass A mismatch: {[hex(x) for x in pa]}"
+    assert b1 == 2 and b2 == 2, f"nz=53 Main Pass expected 2/2, got {b1}/{b2}"
+    checks += 2
+
+    # 4) Main pass boundary: nz=25u (dist_at=0u <= 5u Player look_at shield) keeps full shadow [0x3F, 0x3F] & Main B1=2;
+    #    nz=31u (dist_at=6u > 5u shadow shield, <= 18u Main shield) trims shadow sr=2.0 -> [0x3F, 0x10] while Main B1 keeps 2!
+    pa, b1, b2 = run_case(nz=25.0, sub_radii=[6.0, 2.0])
+    assert pa == [0x3F, 0x3F] and b1 == 2, f"nz=25 Player look_at shield mismatch: pa={[hex(x) for x in pa]} b1={b1}"
+    pa31, b1_31, b2_31 = run_case(nz=31.0, sub_radii=[6.0, 2.0])
+    assert pa31 == [0x3F, 0x10] and b1_31 == 2, f"nz=31 boundary mismatch: pa={[hex(x) for x in pa31]} b1={b1_31}"
+    checks += 2
+
+    # 5) Skinned actor shield (this+0x10 != 0) at nz=60u with tiny sub-shape sr=1.5: NEVER culled in Shadow or Main!
+    pa, b1, b2 = run_case(nz=60.0, sub_radii=[6.0, 1.5], skinned=True)
+    assert pa == [0x3F, 0x3F] and b1 == 2 and b2 == 2, f"Skinned actor must NEVER cull: pa={pa}, b1={b1}"
+    checks += 2
+
+    # 6) Cam-cut cooldown or interior (shd_en=0, pgov=0) disables G3 completely!
+    pa, b1, b2 = run_case(nz=60.0, sub_radii=[6.0, 1.5], shd_en=0, pgov=0)
+    assert pa == [0x3F, 0x3F] and b1 == 2 and b2 == 2, f"Interior/disabled must NOT cull: pa={pa}, b1={b1}"
+    pa2, b1_2, b2_2 = run_case(nz=60.0, sub_radii=[6.0, 1.5], shd_en=1, pgov=3, cam_cut=1)
+    assert b1_2 == 2 and b2_2 == 2, f"cam_cut must disable main-pass G3 cull, got {b1_2}/{b2_2}"
+    checks += 2
+
+    # 7) Wave Q17: Clean DepthShadow OFF (Pass A strips ONLY 0x2F, preserves ZPrePass 0x10 & Main Color!)
+    pa_off, b1_off, b2_off = run_case(nz=11.0, sub_radii=[6.0, 2.2], dense=1, shd_off=1, e08_val=0x2F)
+    assert pa_off == [] and b1_off == 2 and b2_off == 2, f"Clean DepthShadow OFF (0x2F) failed: pa={pa_off} b1={b1_off}"
+    pa_zp, b1_zp, b2_zp = run_case(nz=11.0, sub_radii=[6.0, 2.2], dense=1, shd_off=1, e08_val=0x3F)
+    assert pa_zp == [0x10, 0x10] and b1_zp == 2 and b2_zp == 2, f"Clean DepthShadow OFF (0x3F) must keep ZPrePass 0x10: pa={pa_zp}"
+    checks += 2
+
+    # 8) Wave Q17: Parallel Sky-Only PlanarRefl bit-27 strip + 256-entry res_mdl cache & invalidation!
+    #    - Static & instanced non-sky mr < 100 -> bit 0x08000000 stripped!
+    #    - Sky/ParkVR OR mr >= 100 -> bit 0x08000000 preserved!
+    #    - Same res_mdl/p_name overwritten to SkyDome (and bumped epoch) -> cache invalidates cleanly!
+    _, _, _, b1m_prop = run_case(nz=11.0, sub_radii=[6.0], model_r=8.5, dense=1, epoch=1,
+                                 res_name="FtrChair_00", return_b1_masks=True)
+    assert (b1m_prop[0] & 0x08000000) == 0, f"Static non-sky must strip bit 27: {hex(b1m_prop[0])}"
+    _, _, _, b1m_inst = run_case(nz=11.0, sub_radii=[6.0], model_r=8.5, skinned=True, dense=1, epoch=1,
+                                 res_name="TreeBroad_01", return_b1_masks=True)
+    assert (b1m_inst[0] & 0x08000000) == 0, f"Instanced non-sky must strip bit 27: {hex(b1m_inst[0])}"
+    _, _, _, b1m_sky = run_case(nz=11.0, sub_radii=[6.0], model_r=8.5, dense=1, epoch=1,
+                                res_name="ParkVR_m", return_b1_masks=True)
+    assert (b1m_sky[0] & 0x08000000) != 0, f"ParkVR sky dome must keep bit 27: {hex(b1m_sky[0])}"
+    _, _, _, b1m_big = run_case(nz=11.0, sub_radii=[6.0], model_r=120.0, dense=1, epoch=2,
+                                res_name="HorizonDome", return_b1_masks=True)
+    assert (b1m_big[0] & 0x08000000) != 0, f"mr >= 100 sky dome must keep bit 27: {hex(b1m_big[0])}"
+    checks += 4
+
+    # 9) Wave T Fix 3: Shield ground drops (UnitIcon*) & hand-held tools (Tool*) from distance culling!
+    #    At nz=75u (live_cd=25u -> dist_at=50u > 45u, sp_d2=2500 > 2025) with small model_r=2.0:
+    #      - Generic static small prop ("FtrChair_00") IS culled (pa=[], b1=0, b2=0).
+    #      - Any ResModel name containing "UnitIcon" or "Tool" is classified as is_actor=1
+    #        and NEVER culled in Pass A (shadow) or Pass B (main color/decal/xlu), on both
+    #        cache miss and cache hit!
+    qlib.mock_set_cam_dist(25.0)
+    pa_ftr, b1_ftr, b2_ftr = run_case(nz=75.0, sub_radii=[2.0], model_r=2.0, dense=1, pgov=3,
+                                      epoch=10, res_name="FtrChair_00")
+    assert pa_ftr == [] and b1_ftr == 0 and b2_ftr == 0, (
+        f"Distant small static prop FtrChair_00 should cull: pa={pa_ftr} b1={b1_ftr} b2={b2_ftr}"
+    )
+    checks += 1
+    shielded_names = [
+        "UnitIconBranch",
+        "UnitIconFruitApple",
+        "UnitIconShell",
+        "UnitIconMessageBottle",
+        "ToolNet",
+        "ToolShovel",
+        "ToolWateringCan",
+        "ToolMap",
+        "ItemUnitIconDIY",
+        "PlToolFishingrod",
+    ]
+    for si_n, sname in enumerate(shielded_names):
+        ep = 20 + si_n
+        # Cache miss
+        pa_s, b1_s, b2_s = run_case(nz=75.0, sub_radii=[2.0], model_r=2.0, dense=1, pgov=3,
+                                    epoch=ep, res_name=sname)
+        assert pa_s == [0x3F] and b1_s == 1 and b2_s == 1, (
+            f"Wave T Fix 3 FAILED (miss) for {sname}: pa={[hex(x) for x in pa_s]} b1={b1_s} b2={b2_s}"
+        )
+        # Cache hit (same res_mdl, p_name, epoch, name_head)
+        pa_h, b1_h, b2_h = run_case(nz=75.0, sub_radii=[2.0], model_r=2.0, dense=1, pgov=3,
+                                    epoch=ep, res_name=sname)
+        assert pa_h == [0x3F] and b1_h == 1 and b2_h == 1, (
+            f"Wave T Fix 3 FAILED (cache hit) for {sname}: pa={[hex(x) for x in pa_h]} b1={b1_h} b2={b2_h}"
+        )
+        checks += 2
+    qlib.mock_set_cam_dist(-1.0)
+
+    print(f"  [PASS] Wave Q6 G3 + Wave Q17 + Wave T Fix 3 (UnitIcon*/Tool* shield): {checks}/{checks} PASSED")
+    return checks
+
+
 def main():
     if len(sys.argv) > 1:
         main_nso = Path(sys.argv[1])
@@ -1351,12 +1854,14 @@ def main():
         test_tbl2_one(h, 0x02b30720, 1, 100)
         test_tbl2_one(h, 0x02b30b60, 2, 100)
         test_tbl2_one(h, 0x02b30fc0, 3, 100)
+        test_tbl2_batch_flush_gt32(h)
         test_02b31460(h, 128)
         test_0294fa50_full_inline(h, 360)
         test_0294fb80_full_inline(h, 360)
+        q6_checks = test_wave_q6_g3_subshape_cull(Path(td))
 
-    total = 120 + 100 + 400 + 128 + 360 + 360
-    print(f"\nALL 9 WAVE-17 TARGETS PASSED {total}/{total} 0-ULP BIT-EXACT UNICORN TESTS!")
+    total = 120 + 100 + 400 + 10 + 128 + 360 + 360 + q6_checks
+    print(f"\nALL 10 WAVE-17 + WAVE-L + WAVE-Q6 TARGETS PASSED {total}/{total} TESTS!")
 
 
 if __name__ == "__main__":

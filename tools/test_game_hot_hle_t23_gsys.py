@@ -15,6 +15,7 @@ Every inlined leaf helper (0x02a20f60, 0x02a25050, 0x02a25090, 0x02af9a70, 0x02a
 ARM64 instructions inside Unicorn while C runs the inlined code, proving 0-ULP bit-exact
 equivalence across every register, every call trace argument/payload, and every mutated byte.
 """
+import os
 import ctypes
 import math
 import random
@@ -43,10 +44,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -1575,6 +1573,372 @@ def test_02af1670(runner: DiffRunner):
     print(f"  [PASS] 0x02af1670 gsys::ModelScene::drawViewPasses ({cases} cases)")
 
 
+def _make_aff_fixture(mb: MemBuilder, rng: random.Random, tc: int):
+    """Build shared (obj, ctx, view, gbuf, cfg, db8_cell, global_writes) for 0x02afef70..0x02afffa0."""
+    obj = mb.alloc(0x1600)
+    cfg = mb.alloc(0x1b00)
+    mb.w64(obj + 8, cfg)
+    ctx = mb.alloc(0x100)
+    view = mb.alloc(0x440)
+
+    cap = 3
+    vid = (tc % cap) if tc != 1 else 7  # tc==1 tests out-of-bounds vid fallback to arr[0]
+    mb.w8(view + 8, vid)
+    mb.w8(view + 0x3c8, rng.randint(0, 255))
+    mb.w8(view + 0x3c9, 2 if (tc % 2 == 0) else 0)
+    cam = mb.alloc(0xe00)
+    mb.w8(cam + 0xd49, 1 if (tc % 3 != 0) else 0)
+    mb.w64(view + 0x3d0, cam)
+
+    # Saved texture slots [view + slot*8 + 0x178] for 0x02ade820 (slots 4, 5, 7, 16, 22)
+    for sl in (4, 5, 7, 16, 22):
+        mb.w64(view + sl * 8 + 0x178, (0x77000000 + sl * 0x100 + tc) if ((tc + sl) & 1) else 0)
+        mb.w64(view + sl * 8 + 0x20, 0x11110000 + sl)
+
+    # Draw-list array [view + 0x3e8] (2 slots x 0x40 bytes)
+    if tc == 0:
+        mb.w64(view + 0x3e8, 0)  # NULL list array edge case (safe when 02b08c20 short-circuits)
+    else:
+        dl = mb.alloc(0x100)
+        mb.w64(view + 0x3e8, dl)
+        for sidx in (0, 1):
+            ent = dl + sidx * 0x40
+            mb.w32(ent + 0x1c, rng.getrandbits(16) | (0x1860 if tc < 8 else 0))
+            mb.w32(ent + 0x3c, 0 if (tc % 5 == 0) else (1 + (tc & 3)))
+
+    p248 = mb.alloc(0x40)
+    ent_arr = mb.alloc(cap * 0x2558)
+    mb.w32(p248 + 8, cap)
+    mb.w64(p248 + 0x10, ent_arr)
+    mb.w64(obj + 0x248, p248)
+
+    gbufs = []
+    for i in range(cap):
+        e = ent_arr + i * 0x2558
+        gbuf = mb.alloc(0x1d00)
+        gbufs.append(gbuf)
+        mb.w64(e + 0x2110, gbuf)
+        mb.w32(e + 8, rng.getrandbits(16))
+        mb.w8(gbuf + 9, 2 if (tc % 2 == 0) else 0)
+        mb.w32(gbuf + 0xc, 0x100 + tc * 7 + i)
+        mb.w32(gbuf + 0x14e4, 0x200 + tc * 11 + i)
+        mb.w32(gbuf + 0x14e8, 0x300 + tc * 13 + i)
+        mb.w32(gbuf + 0x14ec, 0x400 + tc * 17 + i)
+        mb.w32(gbuf + 0x14f0, 0x500 + tc * 19 + i)
+
+    mb.w8(obj + 0x14c0, rng.randint(0, 255))
+    mb.w8(obj + 0x14c2, rng.randint(0, 255))
+    mb.w32(obj + 0x14c8, 0 if (tc % 4 == 0) else (1 + (tc & 3)))
+
+    for off in (0x570, 0x5b0, 0x5d0, 0x6d0, 0x6f0, 0x7d0, 0x1060, 0x1100, 0x1960):
+        mb.w8(cfg + off, 1 if (rng.randint(0, 1) == 1) else 0)
+
+    db8 = mb.alloc(0x400)
+    db8_sub = mb.alloc(0x80)
+    mb.w8(db8_sub + 0x59, 1 if tc % 2 == 0 else 0)
+    mb.w64(db8 + 0x18, db8_sub)
+    db8_cell = mb.alloc(0x10)
+    mb.w64(db8_cell, db8 if tc % 5 != 0 else 0)
+
+    global_writes = {
+        0x042e7db8: struct.pack("<Q", db8_cell),
+        0x042d0668: struct.pack("<Q", 0x03B10000),
+        0x0431a9e0: struct.pack("<Q", 0x03B20000),
+    }
+    return obj, ctx, view, cfg, global_writes
+
+
+def _stub_adea80(pc, xs, sb, sp, rmem, wmem, trace):
+    arg_struct = rmem(xs[2], 0x50)
+    trace.append(("02adea80", xs[0], xs[1], xs[2], arg_struct.hex()))
+    return 0
+
+
+def _stub_ad3e10(pc, xs, sb, sp, rmem, wmem, trace):
+    s_bytes = rmem(xs[2], 16)
+    trace.append(("02ad3e10", xs[0], xs[1], xs[2], xs[3], s_bytes.hex()))
+    return 0
+
+
+def _stub_b08c70(pc, xs, sb, sp, rmem, wmem, trace):
+    sp0 = struct.unpack("<I", rmem(sp, 4))[0]
+    sp8 = struct.unpack("<I", rmem(sp + 8, 4))[0]
+    x4v = struct.unpack("<I", rmem(xs[4], 4))[0]
+    x2s = rmem(xs[2], 16)
+    trace.append(("02b08c70", tuple(xs[:8]), sp0, sp8, x4v, x2s.hex()))
+    return 0
+
+
+def test_02aff_subpasses(runner: DiffRunner):
+    rng = random.Random(23008)
+    total = 0
+
+    # 1. 0x02afef70: drawZPrePass (returns w0, covers all 8 flag combos + random)
+    for tc in range(16):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        mb.w8(cfg + 0x570, 0 if tc == 0 else 1)
+        mb.w8(view + 0x3c8, (0x00 if tc == 1 else 0x10) | (0x40 if (tc & 1) else 0x00))
+        mb.w8(cfg + 0x5b0, 1 if ((tc >> 1) & 1) else 0)
+        mb.w8(cfg + 0x1100, 1 if ((tc >> 2) & 1) else 0)
+        stubs = {0x02adea80: _stub_adea80, 0x029c3660: rec_stub(2, 0)}
+        runner.run_case(f"02afef70_tc{tc}", 0x02afef70, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, check_x0=True, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02afef70 gsys::ModelScene::drawZPrePass (16 cases)")
+
+    # 2. 0x02aff100: isZPrePassEnabled (pure 0-call leaf)
+    for tc in range(8):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        mb.w8(cfg + 0x570, tc & 1)
+        mb.w8(view + 0x3c8, ((tc >> 1) & 1) << 4 | (rng.randint(0, 255) & ~0x10))
+        runner.run_case(f"02aff100_tc{tc}", 0x02aff100, mb, {},
+                        init_x={0: obj, 1: view}, check_x0=True, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff100 gsys::ModelScene::isZPrePassEnabled (8 cases)")
+
+    # 3. 0x02aff120: drawGBufferOpa
+    for tc in range(12):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        mb.w8(cfg + 0x6f0, tc & 1)
+        mb.w8(view + 0x3c8, (0x40 if ((tc >> 1) & 1) else 0) | 0x11)
+        stubs = {0x02adea80: _stub_adea80, 0x029c3660: rec_stub(2, 0)}
+        runner.run_case(f"02aff120_tc{tc}", 0x02aff120, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff120 gsys::ModelScene::drawGBufferOpa (12 cases)")
+
+    # 4. 0x02aff240: drawGBufferXluSeal
+    for tc in range(8):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02ad39e0: rec_stub(3, 0), 0x02adea80: _stub_adea80}
+        runner.run_case(f"02aff240_tc{tc}", 0x02aff240, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff240 gsys::ModelScene::drawGBufferXluSeal (8 cases)")
+
+    # 5. 0x02aff320: drawGBufferDecal (Priority 1 SMP!)
+    for tc in range(16):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc)
+        if tc > 0:
+            dl = struct.unpack("<Q", mb.writes[view + 0x3e8])[0]
+            mb.w32(dl + 0x3c, 1 if (tc % 3 != 0) else 0)
+            mb.w32(dl + 0x1c, 0x20 if (tc & 1) else 0x00)
+        mb.w8(obj + 0x14c0, 0x10 if ((tc >> 1) & 1) else 0x00)
+        stubs = {
+            0x02ad39e0: rec_stub(3, 0),
+            0x02b08d40: rec_stub(7, 0),
+            0x029d13b0: rec_stub(2, 0),
+            0x02b46850: rec_stub(5, 0),
+            0x02ad3e10: _stub_ad3e10,
+            0x02adea80: _stub_adea80,
+        }
+        runner.run_case(f"02aff320_tc{tc}", 0x02aff320, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff320 gsys::ModelScene::drawGBufferDecal (16 cases)")
+
+    # 6. 0x02aff540: drawGBufferXlu
+    for tc in range(12):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc)
+        if tc > 0:
+            dl = struct.unpack("<Q", mb.writes[view + 0x3e8])[0]
+            mb.w32(dl + 0x40 + 0x3c, 1 if (tc % 3 != 0) else 0)
+            mb.w32(dl + 0x40 + 0x1c, 0x40 if (tc & 1) else 0x00)
+        stubs = {
+            0x02ad3db0: rec_stub(1, 0),
+            0x02ad39e0: rec_stub(3, 0),
+            0x02adea80: _stub_adea80,
+        }
+        runner.run_case(f"02aff540_tc{tc}", 0x02aff540, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff540 gsys::ModelScene::drawGBufferXlu (12 cases)")
+
+    # 7. 0x02aff650: resolveGBufferLighting
+    for tc in range(16):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        obj46f = mb.alloc(0x500)
+        mb.w64(obj46f + 8, cfg)
+        mb.w64(obj46f + 0x440, mb.alloc(0x20) if (tc & 1) else 0)
+        mb.w8(cfg + 0x5d0, 1 if ((tc >> 1) & 1) else 0)
+        mb.w8(cfg + 0x1960, 1 if ((tc >> 2) & 1) else 0)
+        mb.w8(obj + 0x14c0, ((tc & 7) << 4))
+        stubs = {
+            0x02ad3f30: rec_stub(3, 0),
+            0x029d13b0: rec_stub(2, 0),
+            0x02b46850: rec_stub(5, 0),
+            0x02b46180: rec_stub(6, 0),
+            0x02ad41b0: rec_stub(4, 0),
+            0x02ad39e0: rec_stub(3, 0),
+            0x02b52cd0: rec_stub(5, 0),
+            0x02b08d40: rec_stub(7, 0),
+        }
+        runner.run_case(f"02aff650_tc{tc}", 0x02aff650, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view, 3: obj46f}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff650 gsys::ModelScene::resolveGBufferLighting (16 cases)")
+
+    # 8. 0x02aff870: drawPostGBufferXlu (Priority 1 SMP!)
+    for tc in range(12):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {
+            0x02ad39e0: rec_stub(3, 0),
+            0x02adea80: _stub_adea80,
+            0x02b46000: rec_stub(4, 0),
+            0x029a6140: rec_stub(2, 0),
+            0x029a9880: rec_stub(2, 0),
+            0x029a9960: rec_stub(3, 0),
+        }
+        runner.run_case(f"02aff870_tc{tc}", 0x02aff870, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view, 3: 0xDEAD0000}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff870 gsys::ModelScene::drawPostGBufferXlu (12 cases)")
+
+    # 9. 0x02aff9b0: finishGBufferPass
+    for tc in range(8):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        mb.w8(obj + 0x14c2, 8 if (tc & 1) else 0)
+        stubs = {0x02ad53b0: rec_stub(4, 0), 0x02ad45a0: rec_stub(2, 0)}
+        runner.run_case(f"02aff9b0_tc{tc}", 0x02aff9b0, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02aff9b0 gsys::ModelScene::finishGBufferPass (8 cases)")
+
+    # 10. 0x02affa20: drawForwardPass (Priority 1 SMP!)
+    for tc in range(12):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc)
+        if tc > 0:
+            dl = struct.unpack("<Q", mb.writes[view + 0x3e8])[0]
+            mb.w32(dl + 0x40 + 0x3c, 1 if (tc % 3 != 0) else 0)
+            mb.w32(dl + 0x40 + 0x1c, 0x20 if (tc & 1) else 0x00)
+        mb.w8(cfg + 0x7d0, 1 if ((tc >> 1) & 1) else 0)
+        stubs = {0x02ad39e0: rec_stub(3, 0), 0x02adea80: _stub_adea80}
+        runner.run_case(f"02affa20_tc{tc}", 0x02affa20, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view, 3: 0}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affa20 gsys::ModelScene::drawForwardPass (12 cases)")
+
+    # 11. 0x02affb30: finishForwardPass
+    for tc in range(8):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        mb.w8(obj + 0x14c2, 4 if (tc & 1) else 0)
+        stubs = {
+            0x02ad46d0: rec_stub(3, 0),
+            0x02ad51c0: rec_stub(4, 0),
+            0x02affbc0: rec_stub(3, 0),
+        }
+        runner.run_case(f"02affb30_tc{tc}", 0x02affb30, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affb30 gsys::ModelScene::finishForwardPass (8 cases)")
+
+    # 12. 0x02affbc0: bindMainColorTarget (all 4 bit0/bit11 combos + cfg[0x1060]==0)
+    for tc in range(12):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        mb.w8(cfg + 0x1060, 0 if tc == 0 else 1)
+        p248 = struct.unpack("<Q", mb.writes[obj + 0x248])[0]
+        ent_arr = struct.unpack("<Q", mb.writes[p248 + 0x10])[0]
+        for i in range(3):
+            mb.w32(ent_arr + i * 0x2558 + 8, ((tc & 1) << 0) | (((tc >> 1) & 1) << 11))
+        stubs = {
+            0x02b47050: rec_stub(3, 0),
+            0x02b46040: rec_stub(3, 0),
+            0x02adf330: rec_stub(2, 0),
+        }
+        runner.run_case(f"02affbc0_tc{tc}", 0x02affbc0, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affbc0 gsys::ModelScene::bindMainColorTarget (12 cases)")
+
+    # 13. 0x02affcb0: beginXluShadowPass
+    for tc in range(6):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02ad4d70: rec_stub(4, 0)}
+        runner.run_case(f"02affcb0_tc{tc}", 0x02affcb0, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affcb0 gsys::ModelScene::beginXluShadowPass (6 cases)")
+
+    # 14. 0x02affd10: isXluShadowReady (pure 0-call leaf)
+    for tc in range(12):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc)
+        mb.w8(cfg + 0x6d0, 0 if tc == 1 else 1)
+        mb.w32(obj + 0x14c8, 0 if tc == 2 else (0xFFFFFFFF if tc == 3 else 2))
+        if tc > 0:
+            dl = struct.unpack("<Q", mb.writes[view + 0x3e8])[0]
+            mb.w32(dl + 0x40 + 0x3c, 0 if tc == 4 else 1)
+            mb.w32(dl + 0x40 + 0x1c, 0x1000 if (tc & 1) else 0x0800)
+        runner.run_case(f"02affd10_tc{tc}", 0x02affd10, mb, {},
+                        init_x={0: obj, 1: view}, check_x0=True, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affd10 gsys::ModelScene::isXluShadowReady (12 cases)")
+
+    # 15. 0x02affdd0: drawXluShadowPass
+    for tc in range(6):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02b08c70: _stub_b08c70}
+        runner.run_case(f"02affdd0_tc{tc}", 0x02affdd0, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affdd0 gsys::ModelScene::drawXluShadowPass (6 cases)")
+
+    # 16. 0x02affe40: endXluShadowPass
+    for tc in range(6):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02ad4e30: rec_stub(3, 0)}
+        runner.run_case(f"02affe40_tc{tc}", 0x02affe40, mb, stubs,
+                        init_x={0: obj, 1: ctx, 2: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affe40 gsys::ModelScene::endXluShadowPass (6 cases)")
+
+    # 17. 0x02affec0: releaseGBufferTextures
+    for tc in range(8):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02ad4ee0: rec_stub(2, 0)}
+        runner.run_case(f"02affec0_tc{tc}", 0x02affec0, mb, stubs,
+                        init_x={0: obj, 1: view, 2: 0}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02affec0 gsys::ModelScene::releaseGBufferTextures (8 cases)")
+
+    # 18. 0x02afff80: endViewFlags
+    for tc in range(6):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02b47050: rec_stub(3, 0)}
+        runner.run_case(f"02afff80_tc{tc}", 0x02afff80, mb, stubs,
+                        init_x={0: obj, 1: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02afff80 gsys::ModelScene::endViewFlags (6 cases)")
+
+    # 19. 0x02afffa0: beginViewMatPrep
+    for tc in range(6):
+        mb = MemBuilder()
+        obj, ctx, view, cfg, gw = _make_aff_fixture(mb, rng, tc + 1)
+        stubs = {0x02b47050: rec_stub(3, 0), 0x02ad4f70: rec_stub(1, 0)}
+        runner.run_case(f"02afffa0_tc{tc}", 0x02afffa0, mb, stubs,
+                        init_x={0: obj, 1: view}, global_writes=gw)
+        total += 1
+    print("  [PASS] 0x02afffa0 gsys::ModelScene::beginViewMatPrep (6 cases)")
+    return total
+
+
 def main():
     nso_path = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     if not nso_path.exists():
@@ -1586,6 +1950,11 @@ def main():
         expected_pcs = [
             0x02ab78e0, 0x02ab7990, 0x02ab7c60,
             0x02b4e5c0, 0x02af2670, 0x02aef0e0, 0x02af1670,
+            0x02afef70, 0x02aff100, 0x02aff120, 0x02aff240,
+            0x02aff320, 0x02aff540, 0x02aff650, 0x02aff870,
+            0x02aff9b0, 0x02affa20, 0x02affb30, 0x02affbc0,
+            0x02affcb0, 0x02affd10, 0x02affdd0, 0x02affe40,
+            0x02affec0, 0x02afff80, 0x02afffa0,
         ]
         n = lib.test_entry_count()
         got_pcs = [lib.test_entry_pc(i) for i in range(n)]
@@ -1601,8 +1970,9 @@ def main():
         test_02af2670(runner)
         test_02aef0e0(runner)
         test_02af1670(runner)
+        aff_cases = test_02aff_subpasses(runner)
 
-    print("\nALL 7 T23 GSYS HLE FUNCTIONS PASSED 100% 0-ULP UNICORN DIFFERENTIAL VERIFICATION (214 cases)!")
+    print(f"\nALL {n} T23 GSYS HLE FUNCTIONS PASSED 100% 0-ULP UNICORN DIFFERENTIAL VERIFICATION ({214 + aff_cases} cases)!")
 
 
 if __name__ == "__main__":

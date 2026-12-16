@@ -158,6 +158,20 @@ static void ui_trace_register(void) {
     s_ui_trace.checked = 1;
     acnh_render_trace_init();
     uint32_t delay_s = 0u;
+#ifndef __WIIU__
+    const char *env = getenv("ACNH_UI_TRACE");
+    if (env && env[0] != '\0' && env[0] != '0') {
+        s_ui_trace.enabled = 1;
+        if (env[1] == ' ' || env[1] == '\t') {
+            unsigned long delay = strtoul(env + 1, NULL, 10);
+            delay_s = delay > 3600ul ? 3600u : (uint32_t)delay;
+        }
+    }
+    if (!s_ui_trace.enabled && !acnh_render_trace_armed() && !acnh_render_trace_active()) {
+        const char *renv = getenv("ACNH_RENDER_TRACE");
+        if (!renv || renv[0] != '1') return;
+    }
+#else
     int fd = open(ACNH_UI_TRACE_PATH, O_RDONLY);
     if (fd >= 0) {
         char marker[32] = {0};
@@ -175,6 +189,7 @@ static void ui_trace_register(void) {
         char on = 0; if (pfd >= 0) { read(pfd, &on, 1); close(pfd); }
         if (on != '1') return;
     }
+#endif
     s_ui_trace.not_before_ns = wiiu_time_ns() + (uint64_t)delay_s * 1000000000ull;
     if (acnh_render_trace_armed())
         hle_override(0x029116a0ull, ui_trace_material, "trace::ui2d::AnimateMaterial");

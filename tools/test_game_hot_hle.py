@@ -31,10 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
-DEFAULT_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+DEFAULT_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE   = 0x01000000
 RET_LR      = 0x00800000
@@ -429,28 +426,9 @@ def run_all_tests(main_nso: Path):
             print(f"  [PASS] 0x{pc:08x} ({name:24s}): {count:4d} cases, 100% bit-exact (max ULP = 0)")
 
         # =====================================================================
-        # 1. 0x02ad53c0 (Cluster 1)
+        # 1. 0x02ad53c0 (Cluster 1): intentionally kept out of g_game_hot_hle_table[]
+        #    so acnh_hot_0 inlines this 11-insn pure leaf directly (~3 cycles).
         # =====================================================================
-        n = 150
-        for i in range(n):
-            h.reset_heap(0x4000)
-            base = HEAP_BASE + 0x1000
-            if i == 0:
-                w1, w2, x3, w4 = 0, 0, 0xDEADBEEFCAFEBABE, 0x1
-            elif i == 1:
-                w1, w2, x3, w4 = -1, -2, 0, 0xFFFFFFFF
-            elif i == 2:
-                w1, w2, x3, w4 = 2, 15, 0x0123456789ABCDEF, 0
-            else:
-                w1 = rng.randint(-1, 3)
-                w2 = rng.randint(-8, 16)
-                x3 = rng.getrandbits(64)
-                w4 = rng.getrandbits(32)
-            h.write_u32(base + 0x14e4, rng.getrandbits(32))
-            h.write_u32(base + 0x14ec, rng.getrandbits(32))
-            h.run_both(0x02ad53c0, x_regs={0: base, 1: w1 & 0xFFFFFFFF, 2: w2 & 0xFFFFFFFF, 3: x3, 4: w4},
-                       heap_check_len=0x4000)
-        record(0x02ad53c0, "slot_set_dirty_mask", n)
 
         # =====================================================================
         # 2A. 0x0171d710 (Cluster 2)
@@ -1246,6 +1224,12 @@ def run_all_tests(main_nso: Path):
 
             h.run_both(0x02ad9310, x_regs={0: model}, heap_check_len=0x8000)
         record(0x02ad9310, "model_bounds_update", n)
+
+        reg_pcs = [lib.test_entry_pc(i) for i in range(lib.test_entry_count())]
+        tested_pcs = [r[0] for r in results]
+        assert set(reg_pcs) == set(tested_pcs), (
+            f"Table/test mismatch! table={[hex(p) for p in reg_pcs]} tests={[hex(p) for p in tested_pcs]}"
+        )
 
     total_cases = sum(r[2] for r in results)
     print(f"\nALL {len(results)} FUNCTIONS PASSED: {total_cases} total Unicorn ARM64 vs C differential cases, 0 failures, max ULP = 0!")

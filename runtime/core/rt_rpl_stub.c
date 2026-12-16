@@ -80,9 +80,6 @@ ACNH_HOT void rt_dispatch_miss(Cpu *c) {
 ACNH_HOT void rt_dispatch(Cpu *c) {
     uint64_t pc = c->pc;
     uint32_t a32 = (uint32_t)pc;
-    if (__builtin_expect(a32 == 0x010019c0u && (uint32_t)(pc >> 32) == 0u, 0)) {
-        return;
-    }
     if (__builtin_expect((uint32_t)(pc >> 32) == 0u && a32 != 0u, 1)) {
 #if CPU_HAS_INLINE_DCACHE
         CpuDcacheSlot *slot = cpu_dcache_slot(c);

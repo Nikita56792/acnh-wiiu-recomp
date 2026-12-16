@@ -30,6 +30,11 @@
 #ifndef GAME_HOT_HLE_STANDALONE
 #include "game_hot_hle_t13_fld.h"
 #include "rt.h"
+__attribute__((weak)) extern void hle_game_01667700(Cpu *c);
+__attribute__((weak)) void hle_game_01760550(Cpu *c) { c->pc = 0x01760550ull; rt_dispatch(c); }
+__attribute__((weak)) void hle_game_028fa680(Cpu *c) { c->pc = 0x028fa680ull; rt_dispatch(c); }
+// Wave O Eng 4 direct weak call into t51_wave_m_nonamc_other.c (pure bone retarget quat leaf)
+__attribute__((weak)) void hle_game_02957250(Cpu *c) { c->pc = 0x02957250ull; rt_dispatch(c); }
 #else
 #ifndef ACNH_HOT
 #define ACNH_HOT
@@ -364,21 +369,124 @@ ACNH_HOT void hle_game_02959cc0(Cpu *c) {
         c->x[0] = (uint64_t)out_q;
         c->x[1] = (uint64_t)src_bone;
         c->x[2] = (uint64_t)dst_bone;
-        gfx_call(c, 0x02957250ull, 0x02959e44ull);
+        GFX_CALL_HLE(c, hle_game_02957250, 0x02957250ull, 0x02959e44ull);
     }
 
     c->x[0] = (uint64_t)res_mask;
 }
 
 // ============================================================================
-// Shared native float 4x4 & 3x4 affine matrix helpers (0-ULP ARM64 NEON exact)
+// Shared native float 4x4 & 3x4 affine matrix helpers (0-ULP ARM64 NEON exact;
+// Espresso Paired-Singles SIMD under __WIIU__, GQR0 = 0, <= 12 FPRs/block)
 // ============================================================================
+
+#ifdef __WIIU__
+typedef union __attribute__((aligned(16))) {
+    float    f[4];
+    uint32_t u[4];
+} T14PsVec4;
+
+ACNH_ALWAYS_INLINE void t14_ps_stage_in4(const uint8_t *m, uint32_t va, T14PsVec4 *dst) {
+    const uint8_t *p = m + va;
+    dst->u[0] = le_ld32(p + 0u);
+    dst->u[1] = le_ld32(p + 4u);
+    dst->u[2] = le_ld32(p + 8u);
+    dst->u[3] = le_ld32(p + 12u);
+}
+
+ACNH_ALWAYS_INLINE void t14_ps_stage_out4(uint8_t *m, uint32_t va, const T14PsVec4 *src) {
+    uint8_t *p = m + va;
+    le_st32(p + 0u,  src->u[0]);
+    le_st32(p + 4u,  src->u[1]);
+    le_st32(p + 8u,  src->u[2]);
+    le_st32(p + 12u, src->u[3]);
+}
+#endif
 
 // Computes dst = P * dst for 3x4 column-major affine matrices stored as 4 vec4 columns:
 //   dst_c[j] = P_c[0]*dst_c[j][0] + P_c[1]*dst_c[j][1] + P_c[2]*dst_c[j][2]   (j = 0,1,2)
 //   dst_c[3] = P_c[3] + (P_c[0]*dst_c[3][0] + P_c[1]*dst_c[3][1] + P_c[2]*dst_c[3][2])
 // Exact ARM64 fmul + fmla + fmla + fadd operation order (0-ULP bit-exact).
 static __attribute__((noinline)) void vfx_mul_affine34_inplace(uint8_t *m, uint32_t dst_va, uint32_t p_va) {
+#ifdef __WIIU__
+    T14PsVec4 p[4], c[4], o[4];
+    t14_ps_stage_in4(m, p_va   + 0x00u, &p[0]);
+    t14_ps_stage_in4(m, p_va   + 0x10u, &p[1]);
+    t14_ps_stage_in4(m, p_va   + 0x20u, &p[2]);
+    t14_ps_stage_in4(m, p_va   + 0x30u, &p[3]);
+    t14_ps_stage_in4(m, dst_va + 0x00u, &c[0]);
+    t14_ps_stage_in4(m, dst_va + 0x10u, &c[1]);
+    t14_ps_stage_in4(m, dst_va + 0x20u, &c[2]);
+    t14_ps_stage_in4(m, dst_va + 0x30u, &c[3]);
+
+    double m00, m01, m10, m11, m20, m21, s01, s23, t0, t1;
+    __asm__ volatile(
+        "psq_l     %[m00],  0(%[p]), 0, 0\n\t"
+        "psq_l     %[m01],  8(%[p]), 0, 0\n\t"
+        "psq_l     %[m10], 16(%[p]), 0, 0\n\t"
+        "psq_l     %[m11], 24(%[p]), 0, 0\n\t"
+        "psq_l     %[m20], 32(%[p]), 0, 0\n\t"
+        "psq_l     %[m21], 40(%[p]), 0, 0\n\t"
+        // Column 0
+        "psq_l     %[s01],  0(%[c]), 0, 0\n\t"
+        "psq_l     %[s23],  8(%[c]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[m00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[m01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[m10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[m11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[m20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[m21], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],   0(%[o]), 0, 0\n\t"
+        "psq_st    %[t1],   8(%[o]), 0, 0\n\t"
+        // Column 1
+        "psq_l     %[s01], 16(%[c]), 0, 0\n\t"
+        "psq_l     %[s23], 24(%[c]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[m00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[m01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[m10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[m11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[m20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[m21], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],  16(%[o]), 0, 0\n\t"
+        "psq_st    %[t1],  24(%[o]), 0, 0\n\t"
+        // Column 2
+        "psq_l     %[s01], 32(%[c]), 0, 0\n\t"
+        "psq_l     %[s23], 40(%[c]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[m00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[m01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[m10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[m11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[m20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[m21], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],  32(%[o]), 0, 0\n\t"
+        "psq_st    %[t1],  40(%[o]), 0, 0\n\t"
+        // Column 3: p[3] + (p[0..2] * c[3][0..2])
+        "psq_l     %[s01], 48(%[c]), 0, 0\n\t"
+        "psq_l     %[s23], 56(%[c]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[m00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[m01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[m10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[m11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[m20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[m21], %[s23], %[t1]\n\t"
+        "psq_l     %[s01], 48(%[p]), 0, 0\n\t"
+        "psq_l     %[s23], 56(%[p]), 0, 0\n\t"
+        "ps_add    %[t0],  %[s01], %[t0]\n\t"
+        "ps_add    %[t1],  %[s23], %[t1]\n\t"
+        "psq_st    %[t0],  48(%[o]), 0, 0\n\t"
+        "psq_st    %[t1],  56(%[o]), 0, 0"
+        : [m00] "=&f"(m00), [m01] "=&f"(m01), [m10] "=&f"(m10), [m11] "=&f"(m11),
+          [m20] "=&f"(m20), [m21] "=&f"(m21), [s01] "=&f"(s01), [s23] "=&f"(s23),
+          [t0]  "=&f"(t0),  [t1]  "=&f"(t1),
+          "=m"(o)
+        : [p] "b"(p), [c] "b"(c), [o] "b"(o),
+          "m"(p), "m"(c));
+
+    t14_ps_stage_out4(m, dst_va + 0x00u, &o[0]);
+    t14_ps_stage_out4(m, dst_va + 0x10u, &o[1]);
+    t14_ps_stage_out4(m, dst_va + 0x20u, &o[2]);
+    t14_ps_stage_out4(m, dst_va + 0x30u, &o[3]);
+#else
     float p0[4], p1[4], p2[4], p3[4];
     float c0[4], c1[4], c2[4], c3[4];
     m_ld_f4(m, p_va + 0x00u, p0);
@@ -404,6 +512,7 @@ static __attribute__((noinline)) void vfx_mul_affine34_inplace(uint8_t *m, uint3
     m_st_f4(m, dst_va + 0x10u, o1);
     m_st_f4(m, dst_va + 0x20u, o2);
     m_st_f4(m, dst_va + 0x30u, o3);
+#endif
 }
 
 // ============================================================================
@@ -519,6 +628,76 @@ ACNH_HOT void hle_game_028d7a50(Cpu *c) {
 // ============================================================================
 
 static __attribute__((noinline)) void vfx_mat4_mul_mat4(const float A[4][4], const float B[4][4], float out[4][4]) {
+#ifdef __WIIU__
+    double a00, a01, a10, a11, a20, a21, a30, a31, s01, s23, t0, t1;
+    __asm__ volatile(
+        "psq_l     %[a00],  0(%[A]), 0, 0\n\t"
+        "psq_l     %[a01],  8(%[A]), 0, 0\n\t"
+        "psq_l     %[a10], 16(%[A]), 0, 0\n\t"
+        "psq_l     %[a11], 24(%[A]), 0, 0\n\t"
+        "psq_l     %[a20], 32(%[A]), 0, 0\n\t"
+        "psq_l     %[a21], 40(%[A]), 0, 0\n\t"
+        "psq_l     %[a30], 48(%[A]), 0, 0\n\t"
+        "psq_l     %[a31], 56(%[A]), 0, 0\n\t"
+        // Column 0
+        "psq_l     %[s01],  0(%[B]), 0, 0\n\t"
+        "psq_l     %[s23],  8(%[B]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[a00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[a01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[a10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[a20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[a21], %[s23], %[t1]\n\t"
+        "ps_madds1 %[t0],  %[a30], %[s23], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a31], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],   0(%[O]), 0, 0\n\t"
+        "psq_st    %[t1],   8(%[O]), 0, 0\n\t"
+        // Column 1
+        "psq_l     %[s01], 16(%[B]), 0, 0\n\t"
+        "psq_l     %[s23], 24(%[B]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[a00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[a01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[a10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[a20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[a21], %[s23], %[t1]\n\t"
+        "ps_madds1 %[t0],  %[a30], %[s23], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a31], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],  16(%[O]), 0, 0\n\t"
+        "psq_st    %[t1],  24(%[O]), 0, 0\n\t"
+        // Column 2
+        "psq_l     %[s01], 32(%[B]), 0, 0\n\t"
+        "psq_l     %[s23], 40(%[B]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[a00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[a01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[a10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[a20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[a21], %[s23], %[t1]\n\t"
+        "ps_madds1 %[t0],  %[a30], %[s23], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a31], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],  32(%[O]), 0, 0\n\t"
+        "psq_st    %[t1],  40(%[O]), 0, 0\n\t"
+        // Column 3
+        "psq_l     %[s01], 48(%[B]), 0, 0\n\t"
+        "psq_l     %[s23], 56(%[B]), 0, 0\n\t"
+        "ps_muls0  %[t0],  %[a00], %[s01]\n\t"
+        "ps_muls0  %[t1],  %[a01], %[s01]\n\t"
+        "ps_madds1 %[t0],  %[a10], %[s01], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a11], %[s01], %[t1]\n\t"
+        "ps_madds0 %[t0],  %[a20], %[s23], %[t0]\n\t"
+        "ps_madds0 %[t1],  %[a21], %[s23], %[t1]\n\t"
+        "ps_madds1 %[t0],  %[a30], %[s23], %[t0]\n\t"
+        "ps_madds1 %[t1],  %[a31], %[s23], %[t1]\n\t"
+        "psq_st    %[t0],  48(%[O]), 0, 0\n\t"
+        "psq_st    %[t1],  56(%[O]), 0, 0"
+        : [a00] "=&f"(a00), [a01] "=&f"(a01), [a10] "=&f"(a10), [a11] "=&f"(a11),
+          [a20] "=&f"(a20), [a21] "=&f"(a21), [a30] "=&f"(a30), [a31] "=&f"(a31),
+          [s01] "=&f"(s01), [s23] "=&f"(s23), [t0]  "=&f"(t0),  [t1]  "=&f"(t1),
+          "=m"(*(float (*)[4][4])out)
+        : [A] "b"(A), [B] "b"(B), [O] "b"(out),
+          "m"(*(const float (*)[4][4])A), "m"(*(const float (*)[4][4])B));
+#else
     for (int j = 0; j < 4; j++) {
         float b0 = B[j][0], b1 = B[j][1], b2 = B[j][2], b3 = B[j][3];
         for (int k = 0; k < 4; k++) {
@@ -529,11 +708,217 @@ static __attribute__((noinline)) void vfx_mat4_mul_mat4(const float A[4][4], con
             out[j][k] = acc;
         }
     }
+#endif
 }
+
+#ifdef __WIIU__
+// Unfused 2x2 sub-determinants (8 FPRs, GQR0 = 0, ZERO ps_msub/ps_madd for 0-ULP parity):
+//   fac_out[0] = B2[0]*C2[1] - C2[0]*B2[1]
+//   fac_out[1] = A2[0]*C2[1] - A2[1]*C2[0]
+//   fac_out[2] = A2[0]*B2[1] - A2[1]*B2[0]
+static inline void t14_ps_fac3(float (*fac_out)[4],
+                               const float (*A2)[4], const float (*B2)[4], const float (*C2)[4]) {
+    double ai, bi, ci, aj, bj, cj, t0, t1;
+    __asm__ volatile(
+        // Lanes 0..1
+        "psq_l  %[ai],  0(%[A]), 0, 0\n\t"
+        "psq_l  %[bi],  0(%[B]), 0, 0\n\t"
+        "psq_l  %[ci],  0(%[C]), 0, 0\n\t"
+        "psq_l  %[aj], 16(%[A]), 0, 0\n\t"
+        "psq_l  %[bj], 16(%[B]), 0, 0\n\t"
+        "psq_l  %[cj], 16(%[C]), 0, 0\n\t"
+        "ps_mul %[t0], %[bi], %[cj]\n\t"
+        "ps_mul %[t1], %[ci], %[bj]\n\t"
+        "ps_sub %[t0], %[t0], %[t1]\n\t"
+        "psq_st %[t0],  0(%[F]), 0, 0\n\t"
+        "ps_mul %[t0], %[ai], %[cj]\n\t"
+        "ps_mul %[t1], %[aj], %[ci]\n\t"
+        "ps_sub %[t0], %[t0], %[t1]\n\t"
+        "psq_st %[t0], 16(%[F]), 0, 0\n\t"
+        "ps_mul %[t0], %[ai], %[bj]\n\t"
+        "ps_mul %[t1], %[aj], %[bi]\n\t"
+        "ps_sub %[t0], %[t0], %[t1]\n\t"
+        "psq_st %[t0], 32(%[F]), 0, 0\n\t"
+        // Lanes 2..3
+        "psq_l  %[ai],  8(%[A]), 0, 0\n\t"
+        "psq_l  %[bi],  8(%[B]), 0, 0\n\t"
+        "psq_l  %[ci],  8(%[C]), 0, 0\n\t"
+        "psq_l  %[aj], 24(%[A]), 0, 0\n\t"
+        "psq_l  %[bj], 24(%[B]), 0, 0\n\t"
+        "psq_l  %[cj], 24(%[C]), 0, 0\n\t"
+        "ps_mul %[t0], %[bi], %[cj]\n\t"
+        "ps_mul %[t1], %[ci], %[bj]\n\t"
+        "ps_sub %[t0], %[t0], %[t1]\n\t"
+        "psq_st %[t0],  8(%[F]), 0, 0\n\t"
+        "ps_mul %[t0], %[ai], %[cj]\n\t"
+        "ps_mul %[t1], %[aj], %[ci]\n\t"
+        "ps_sub %[t0], %[t0], %[t1]\n\t"
+        "psq_st %[t0], 24(%[F]), 0, 0\n\t"
+        "ps_mul %[t0], %[ai], %[bj]\n\t"
+        "ps_mul %[t1], %[aj], %[bi]\n\t"
+        "ps_sub %[t0], %[t0], %[t1]\n\t"
+        "psq_st %[t0], 40(%[F]), 0, 0"
+        : [ai] "=&f"(ai), [bi] "=&f"(bi), [ci] "=&f"(ci),
+          [aj] "=&f"(aj), [bj] "=&f"(bj), [cj] "=&f"(cj),
+          [t0] "=&f"(t0), [t1] "=&f"(t1),
+          "=m"(*(float (*)[3][4])fac_out)
+        : [A] "b"(A2), [B] "b"(B2), [C] "b"(C2), [F] "b"(fac_out),
+          "m"(*(const float (*)[2][4])A2), "m"(*(const float (*)[2][4])B2),
+          "m"(*(const float (*)[2][4])C2));
+}
+
+// Fused cofactor pair (10 FPRs, GQR0 = 0; explicit ps_neg+ps_madd+ps_mul sign for exact -0.0 parity):
+//   c_out[0] = fma(f3[2], C2[1], fma(-B2[1], f3[1], A2[1]*f3[0])) * (+1, -1, +1, -1)
+//   c_out[1] = fma(f3[2], C2[0], fma(-B2[0], f3[1], A2[0]*f3[0])) * (-1, +1, -1, +1)
+static inline void t14_ps_cofactor_pair(float (*c_out)[4],
+                                        const float (*A2)[4], const float (*B2)[4],
+                                        const float (*C2)[4], const float (*f3)[4]) {
+    static const float __attribute__((aligned(16))) k_signs[4] = { 1.0f, -1.0f, -1.0f, 1.0f };
+    double spn, snp, p0, p1, p2, a, b, c, t, nb;
+    __asm__ volatile(
+        "psq_l   %[spn],  0(%[S]), 0, 0\n\t"
+        "psq_l   %[snp],  8(%[S]), 0, 0\n\t"
+        // Lanes 0..1
+        "psq_l   %[p0],   0(%[F]), 0, 0\n\t"
+        "psq_l   %[p1],  16(%[F]), 0, 0\n\t"
+        "psq_l   %[p2],  32(%[F]), 0, 0\n\t"
+        "psq_l   %[a],   16(%[A]), 0, 0\n\t"
+        "psq_l   %[b],   16(%[B]), 0, 0\n\t"
+        "psq_l   %[c],   16(%[C]), 0, 0\n\t"
+        "ps_mul  %[t],   %[a],  %[p0]\n\t"
+        "ps_neg  %[nb],  %[b]\n\t"
+        "ps_madd %[t],   %[nb], %[p1], %[t]\n\t"
+        "ps_madd %[t],   %[p2], %[c],  %[t]\n\t"
+        "ps_mul  %[t],   %[t],  %[spn]\n\t"
+        "psq_st  %[t],    0(%[O]), 0, 0\n\t"
+        "psq_l   %[a],    0(%[A]), 0, 0\n\t"
+        "psq_l   %[b],    0(%[B]), 0, 0\n\t"
+        "psq_l   %[c],    0(%[C]), 0, 0\n\t"
+        "ps_mul  %[t],   %[a],  %[p0]\n\t"
+        "ps_neg  %[nb],  %[b]\n\t"
+        "ps_madd %[t],   %[nb], %[p1], %[t]\n\t"
+        "ps_madd %[t],   %[p2], %[c],  %[t]\n\t"
+        "ps_mul  %[t],   %[t],  %[snp]\n\t"
+        "psq_st  %[t],   16(%[O]), 0, 0\n\t"
+        // Lanes 2..3
+        "psq_l   %[p0],   8(%[F]), 0, 0\n\t"
+        "psq_l   %[p1],  24(%[F]), 0, 0\n\t"
+        "psq_l   %[p2],  40(%[F]), 0, 0\n\t"
+        "psq_l   %[a],   24(%[A]), 0, 0\n\t"
+        "psq_l   %[b],   24(%[B]), 0, 0\n\t"
+        "psq_l   %[c],   24(%[C]), 0, 0\n\t"
+        "ps_mul  %[t],   %[a],  %[p0]\n\t"
+        "ps_neg  %[nb],  %[b]\n\t"
+        "ps_madd %[t],   %[nb], %[p1], %[t]\n\t"
+        "ps_madd %[t],   %[p2], %[c],  %[t]\n\t"
+        "ps_mul  %[t],   %[t],  %[spn]\n\t"
+        "psq_st  %[t],    8(%[O]), 0, 0\n\t"
+        "psq_l   %[a],    8(%[A]), 0, 0\n\t"
+        "psq_l   %[b],    8(%[B]), 0, 0\n\t"
+        "psq_l   %[c],    8(%[C]), 0, 0\n\t"
+        "ps_mul  %[t],   %[a],  %[p0]\n\t"
+        "ps_neg  %[nb],  %[b]\n\t"
+        "ps_madd %[t],   %[nb], %[p1], %[t]\n\t"
+        "ps_madd %[t],   %[p2], %[c],  %[t]\n\t"
+        "ps_mul  %[t],   %[t],  %[snp]\n\t"
+        "psq_st  %[t],   24(%[O]), 0, 0"
+        : [spn] "=&f"(spn), [snp] "=&f"(snp),
+          [p0] "=&f"(p0), [p1] "=&f"(p1), [p2] "=&f"(p2),
+          [a] "=&f"(a), [b] "=&f"(b), [c] "=&f"(c), [t] "=&f"(t), [nb] "=&f"(nb),
+          "=m"(*(float (*)[2][4])c_out)
+        : [A] "b"(A2), [B] "b"(B2), [C] "b"(C2), [F] "b"(f3), [O] "b"(c_out), [S] "b"(k_signs),
+          "m"(*(const float (*)[2][4])A2), "m"(*(const float (*)[2][4])B2),
+          "m"(*(const float (*)[2][4])C2), "m"(*(const float (*)[3][4])f3), "m"(k_signs));
+}
+#endif
 
 // Bit-exact NEON 4x4 Cramer's-rule matrix inverse matching 0x028f5ffc..0x028f624c
 // Input M[col][row] (4 columns M0..M3); output inv[0..3] matching ubo+0x60..+0x90.
 static __attribute__((noinline)) void vfx_mat44_invert_exact(const float M[4][4], float inv[4][4]) {
+#ifdef __WIIU__
+    float __attribute__((aligned(16))) r[4][4];
+    float __attribute__((aligned(16))) A[4][4];
+    float __attribute__((aligned(16))) B[4][4];
+    float __attribute__((aligned(16))) C[4][4];
+    for (int i = 0; i < 4; i++) {
+        r[i][0] = M[0][i]; r[i][1] = M[1][i]; r[i][2] = M[2][i]; r[i][3] = M[3][i];
+        A[i][0] = r[i][1]; A[i][1] = r[i][0]; A[i][2] = r[i][0]; A[i][3] = r[i][0];
+        B[i][0] = r[i][2]; B[i][1] = r[i][2]; B[i][2] = r[i][1]; B[i][3] = r[i][1];
+        C[i][0] = r[i][3]; C[i][1] = r[i][3]; C[i][2] = r[i][3]; C[i][3] = r[i][2];
+    }
+
+    float __attribute__((aligned(16))) fac[6][4];
+    t14_ps_fac3(fac,     A + 2, B + 2, C + 2);
+    t14_ps_fac3(fac + 3, A,     B,     C);
+
+    float __attribute__((aligned(16))) c[4][4];
+    t14_ps_cofactor_pair(c,     A,     B,     C,     fac);
+    t14_ps_cofactor_pair(c + 2, A + 2, B + 2, C + 2, fac + 3);
+
+    float __attribute__((aligned(16))) det_buf[4];
+    {
+        double r01, r23, c01, c23;
+        __asm__ volatile(
+            "psq_l      %[r01], 0(%[r]), 0, 0\n\t"
+            "psq_l      %[r23], 8(%[r]), 0, 0\n\t"
+            "psq_l      %[c01], 0(%[c]), 0, 0\n\t"
+            "psq_l      %[c23], 8(%[c]), 0, 0\n\t"
+            "ps_mul     %[r01], %[r01], %[c01]\n\t"
+            "ps_mul     %[r23], %[r23], %[c23]\n\t"
+            "ps_add     %[r01], %[r23], %[r01]\n\t"
+            "ps_merge11 %[r23], %[r01], %[r01]\n\t"
+            "ps_add     %[r01], %[r01], %[r23]\n\t"
+            "psq_st     %[r01], 0(%[d]), 0, 0"
+            : [r01] "=&f"(r01), [r23] "=&f"(r23), [c01] "=&f"(c01), [c23] "=&f"(c23),
+              "=m"(det_buf)
+            : [r] "b"(r[0]), [c] "b"(c[0]), [d] "b"(det_buf),
+              "m"(r[0]), "m"(c[0]));
+    }
+    float det = det_buf[0];
+
+    if (det == 0.0f) {
+        memset(inv, 0, 16u * sizeof(float));
+        return;
+    }
+
+    // Exact ARM64 frecpe + 2x frecps (NEVER ps_res!)
+    float rc      = arm_frecpe_f32(det);
+    rc            = rc * arm_frecps_f32(rc, det);
+    float inv_det = rc * arm_frecps_f32(rc, det);
+
+    {
+        double v0, v1, v2, v3, v4, v5, v6, v7;
+        __asm__ volatile(
+            "psq_l    %[v0],  0(%[c]), 0, 0\n\t"
+            "psq_l    %[v1],  8(%[c]), 0, 0\n\t"
+            "psq_l    %[v2], 16(%[c]), 0, 0\n\t"
+            "psq_l    %[v3], 24(%[c]), 0, 0\n\t"
+            "psq_l    %[v4], 32(%[c]), 0, 0\n\t"
+            "psq_l    %[v5], 40(%[c]), 0, 0\n\t"
+            "psq_l    %[v6], 48(%[c]), 0, 0\n\t"
+            "psq_l    %[v7], 56(%[c]), 0, 0\n\t"
+            "ps_muls0 %[v0], %[v0], %[id]\n\t"
+            "ps_muls0 %[v1], %[v1], %[id]\n\t"
+            "ps_muls0 %[v2], %[v2], %[id]\n\t"
+            "ps_muls0 %[v3], %[v3], %[id]\n\t"
+            "ps_muls0 %[v4], %[v4], %[id]\n\t"
+            "ps_muls0 %[v5], %[v5], %[id]\n\t"
+            "ps_muls0 %[v6], %[v6], %[id]\n\t"
+            "ps_muls0 %[v7], %[v7], %[id]\n\t"
+            "psq_st   %[v0],  0(%[o]), 0, 0\n\t"
+            "psq_st   %[v1],  8(%[o]), 0, 0\n\t"
+            "psq_st   %[v2], 16(%[o]), 0, 0\n\t"
+            "psq_st   %[v3], 24(%[o]), 0, 0\n\t"
+            "psq_st   %[v4], 32(%[o]), 0, 0\n\t"
+            "psq_st   %[v5], 40(%[o]), 0, 0\n\t"
+            "psq_st   %[v6], 48(%[o]), 0, 0\n\t"
+            "psq_st   %[v7], 56(%[o]), 0, 0"
+            : [v0] "=&f"(v0), [v1] "=&f"(v1), [v2] "=&f"(v2), [v3] "=&f"(v3),
+              [v4] "=&f"(v4), [v5] "=&f"(v5), [v6] "=&f"(v6), [v7] "=&f"(v7),
+              "=m"(*(float (*)[4][4])inv)
+            : [c] "b"(c), [o] "b"(inv), [id] "f"(inv_det), "m"(c));
+    }
+#else
     float r[4][4];
     for (int i = 0; i < 4; i++) {
         r[i][0] = M[0][i];
@@ -599,6 +984,7 @@ static __attribute__((noinline)) void vfx_mat44_invert_exact(const float M[4][4]
         inv[2][k] = c2[k] * inv_det;
         inv[3][k] = c3[k] * inv_det;
     }
+#endif
 }
 
 ACNH_HOT void hle_game_028f5c30(Cpu *c) {
@@ -631,7 +1017,7 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
     c->x[0] = (uint64_t)cmd_buf;
     c->x[1] = (uint64_t)m_ldp32(m, shader + 8u);
     c->x[2] = 0x3full;
-    gfx_call(c, 0x028fa680ull, 0x028f5c90ull);
+    GFX_CALL_HLE(c, hle_game_028fa680, 0x028fa680ull, 0x028f5c90ull);
 
     uint32_t w_5c = m_ldraw32(m, res_348 + 0x30u);
     uint32_t w_58 = m_ldraw32(m, res_348 + 0x34u);
@@ -643,14 +1029,14 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
     uint32_t w_26 = m_ldraw32(m, res_348 + 0x18u);
     float    f_3c = m_ldf32(m, res_348 + 0x3cu);
 
-    static const float kIdent[4][4] = {
+    static const float __attribute__((aligned(16))) kIdent[4][4] = {
         { 1.0f, 0.0f, 0.0f, 0.0f },
         { 0.0f, 1.0f, 0.0f, 0.0f },
         { 0.0f, 0.0f, 1.0f, 0.0f },
         { 0.0f, 0.0f, 0.0f, 1.0f },
     };
 
-    float M[4][4];
+    float __attribute__((aligned(16))) M[4][4];
 
     if (f_3c == 0.0f) {
         // Branch A: Emitter-space transform (0x028f5cd0..0x028f5e18)
@@ -663,7 +1049,8 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
         c->x[1] = (uint64_t)(sp_va + 0xa0u);
         gfx_call(c, 0x028e20d0ull, 0x028f5cfcull);
 
-        float R[4][4], T[4][4];
+        float __attribute__((aligned(16))) R[4][4];
+        float __attribute__((aligned(16))) T[4][4];
         m_ld_f4(m, sp_va + 0xb0u, R[0]);
         m_ld_f4(m, sp_va + 0xc0u, R[1]);
         m_ld_f4(m, sp_va + 0xd0u, R[2]);
@@ -684,7 +1071,7 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
             T[3][k] = pos[k] + T[3][k];
         }
 
-        float E[4][4];
+        float __attribute__((aligned(16))) E[4][4];
         E[0][0] = m_ldf32(m, em + 0x3d0u); E[0][1] = m_ldf32(m, em + 0x3d4u); E[0][2] = m_ldf32(m, em + 0x3d8u); E[0][3] = 0.0f;
         E[1][0] = m_ldf32(m, em + 0x3e0u); E[1][1] = m_ldf32(m, em + 0x3e4u); E[1][2] = m_ldf32(m, em + 0x3e8u); E[1][3] = 0.0f;
         E[2][0] = m_ldf32(m, em + 0x3f0u); E[2][1] = m_ldf32(m, em + 0x3f4u); E[2][2] = m_ldf32(m, em + 0x3f8u); E[2][3] = 0.0f;
@@ -711,7 +1098,8 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
         c->x[1] = (uint64_t)(sp_va + 0xa0u);
         gfx_call(c, 0x028e20d0ull, 0x028f5e9cull);
 
-        float R[4][4], T[4][4];
+        float __attribute__((aligned(16))) R[4][4];
+        float __attribute__((aligned(16))) T[4][4];
         m_ld_f4(m, sp_va + 0xb0u, R[0]);
         m_ld_f4(m, sp_va + 0xc0u, R[1]);
         m_ld_f4(m, sp_va + 0xd0u, R[2]);
@@ -736,7 +1124,7 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
             T[3][k] = T[3][k] + v20[k];
         }
 
-        float C[4][4] = {
+        float __attribute__((aligned(16))) C[4][4] = {
             { 1.0f, 0.0f, 0.0f, 0.0f },
             { 0.0f, 1.0f, 0.0f, 0.0f },
             { 0.0f, 0.0f, 1.0f, 0.0f },
@@ -753,7 +1141,7 @@ ACNH_HOT void hle_game_028f5c30(Cpu *c) {
         return;
     }
 
-    float inv[4][4];
+    float __attribute__((aligned(16))) inv[4][4];
     vfx_mat44_invert_exact(M, inv);
 
     // Pre-pack loop-invariant M[0..3] + inv[0..3] (128 bytes) into LE guest layout ONCE
@@ -875,7 +1263,17 @@ ACNH_HOT void hle_game_02adba50(Cpu *c) {
 
         c->x[0] = (uint64_t)cb_obj;
         c->x[1] = (uint64_t)sp_va;
+#ifndef GAME_HOT_HLE_STANDALONE
+        if (__builtin_expect(fn == 0x01667700ull && hle_game_01667700 != NULL, 1)) {
+            GFX_CALL_HLE(c, hle_game_01667700, 0x01667700ull, 0x02adbad8ull);
+        } else if (fn == 0x01760550ull) {
+            GFX_CALL_HLE(c, hle_game_01760550, 0x01760550ull, 0x02adbad8ull);
+        } else {
+            gfx_call(c, fn, 0x02adbad8ull);
+        }
+#else
         gfx_call(c, fn, 0x02adbad8ull);
+#endif
     }
 
     c->sp = saved_sp;

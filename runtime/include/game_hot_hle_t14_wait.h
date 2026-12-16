@@ -46,6 +46,17 @@ void hle_game_03200b70(Cpu *c);
 // AppSys::PostCtrlMgrCalc, and AppSys::PreCalc (called at start of next-frame SoundMgr::calc 0x02055e70).
 void game_hot_hle_t14_sync_deferred_sound(Cpu *c);
 
+// Wave W.4 Tent Light Fix 2A: Drain all pending/in-flight non-SoundUpdate AppJobMgr jobs
+// (including DynamicLightMgr::postCalc 0x0173d820) before ModelScene::calc Stage 1 without
+// ever stealing SoundUpdate (0x020512f0); preserves full Cpu state and fast-paths in ~200 ns.
+void t14_drain_non_sound_app_jobs(Cpu *c);
+
+// Wave W5.9: Scoped light-only Stage-1 drain for AppJobMgr's 2-worker pool.
+// Drains/waits STRICTLY on DynamicLightMgr::postCalc (fn == 0x0173d820ull, < 80 us) before
+// ModelScene::calc Stage 1, leaving heavy non-light jobs (FrontFrameCalc, ItemLayerCacheUpdate,
+// critter spawners, SoundUpdate) untouched on AppJobMgr workers until end-of-frame waitAll.
+void t14_drain_light_app_jobs(Cpu *c);
+
 // ---- Site 4: Field RenderCache Pass 1 & Pass 2 (Wave 20 race-free 3-core parallel)
 void hle_game_015397c0(Cpu *c);
 void hle_game_01539890(Cpu *c);

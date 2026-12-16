@@ -5,6 +5,7 @@ Compiles runtime/hle/game_hot_hle_t2.c on the host (using the real runtime/inclu
 guest_mem.h) and runs Unicorn UC_ARCH_ARM64 directly on the actual ACNH v1.0.0 `exefs/main`
 NSO bytes across 120+ randomized + targeted edge-case inputs for EVERY Tier-2 HLE function.
 """
+import os
 import ctypes
 import math
 import random
@@ -30,10 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
-DEFAULT_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+DEFAULT_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -446,20 +444,9 @@ def run_all_tests(main_nso: Path):
             print(f"  [PASS] 0x{pc:08x} ({name:24s}): {count:4d} cases, 100% bit-exact (max ULP = 0)")
 
         # =====================================================================
-        # 1. 0x0102cfd0 (add x0, x0, #0x24)
+        # 1. 0x0102cfd0 (add x0, x0, #0x24): intentionally kept out of
+        #    g_game_hot_hle_t2_table[] so acnh_hot_0 inlines this 2-insn leaf in 1 cycle.
         # =====================================================================
-        n = 120
-        for i in range(n):
-            if i == 0:
-                v = 0
-            elif i == 1:
-                v = 0xFFFFFFFFFFFFFFDC
-            elif i == 2:
-                v = 0xFFFFFFFFFFFFFFFF
-            else:
-                v = rng.getrandbits(64)
-            h.run_both(0x0102cfd0, x_regs={0: v}, check_x0=True, heap_check_len=0x100)
-        record(0x0102cfd0, "ptr_add_0x24", n)
 
         # =====================================================================
         # 2. 0x0266a2c0 (bitset is-empty scan)
@@ -1056,6 +1043,142 @@ def run_all_tests(main_nso: Path):
         h.write_bytes(p_sc, orig_nvn_ptrs[1])
         h.write_bytes(p_dr, orig_nvn_ptrs[2])
         record(0x029a9960, "viewport_apply_nvn", n)
+
+        # =====================================================================
+        # 13 & 14. 0x029ca240 (RenderTargetColor) & 0x029ca4a0 (RenderTargetDepth)
+        # =====================================================================
+        # Log each NVN call sequentially at HEAP_BASE+0x3000 with a u32 call counter at +0x2ff0:
+        # Each record is 48 bytes: [tag(u64), x0(u64), x1(u64), x2(u64), x3(u64), s0_u32(u64)]
+        rt_gots = [
+            (1, 0x043188c0),  # SetRenderEnableConditional
+            (2, 0x04318880),  # ClearBuffer
+            (3, 0x043188b0),  # ReportValue
+            (4, 0x043188a0),  # ReportCounter
+            (5, 0x043187e8),  # ClearColor
+            (6, 0x043188b8),  # SetRenderEnable
+            (7, 0x04317c68),  # ClearDepthStencil
+        ]
+        rt_stubs = {}
+        rt_orig = {}
+
+        def mk_rt_log_stub(tag: int) -> bytes:
+            # x9 = HEAP_BASE+0x2ff0 (counter), x10 = count, x11 = HEAP_BASE+0x3000 + count*48
+            # stores tag, x0, x1, x2, x3, s0 (zero-ext u32)
+            return struct.pack(
+                "<18I",
+                0xD285FE09,                    # movz x9, #0x2ff0
+                0xF2A0C809,                    # movk x9, #0x0640, lsl #16
+                0xB940012A,                    # ldr  w10, [x9]
+                0x1100054B,                    # add  w11, w10, #1
+                0xB900012B,                    # str  w11, [x9]
+                0xD280060C,                    # movz x12, #48
+                0x9B0C7D4B,                    # mul  x11, x10, x12
+                0x91004129,                    # add  x9, x9, #0x10 (HEAP_BASE+0x3000)
+                0x8B0B0129,                    # add  x9, x9, x11
+                0xD280000C | ((tag & 0xFF) << 5),  # movz x12, #tag
+                0xF900012C,                    # str  x12, [x9, #0]
+                0xF9000520,                    # str  x0,  [x9, #8]
+                0xF9000921,                    # str  x1,  [x9, #16]
+                0xF9000D22,                    # str  x2,  [x9, #24]
+                0xF9001123,                    # str  x3,  [x9, #32]
+                0x1E26000C,                    # fmov w12, s0
+                0xF900152C,                    # str  x12, [x9, #40]
+                0xD65F03C0,                    # ret
+            )
+
+        for tag, got_va in rt_gots:
+            sva = STUB_BASE + 0x2200 + tag * 0x80
+            rt_stubs[sva] = tag
+            h.write_bytes(sva, mk_rt_log_stub(tag))
+            slot = struct.unpack_from("<Q", h.read_host(got_va, 8))[0]
+            rt_orig[slot] = h.read_host(slot, 8)
+            h.write_u64(slot, sva)
+
+        def cb_rt_nvn(cpu: Cpu, addr: int):
+            tag = rt_stubs.get(addr)
+            if tag is None:
+                raise RuntimeError(f"Unexpected RT NVN call 0x{addr:08x}")
+            cnt_va = h.host_mem_ptr + HEAP_BASE + 0x2ff0
+            cnt = struct.unpack("<I", ctypes.string_at(cnt_va, 4))[0]
+            ctypes.memmove(cnt_va, struct.pack("<I", cnt + 1), 4)
+            s0_u32 = struct.unpack("<I", bytes(cpu.v[0].b[:4]))[0]
+            rec = struct.pack("<6Q", tag, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], s0_u32)
+            ctypes.memmove(h.host_mem_ptr + HEAP_BASE + 0x3000 + cnt * 48, rec, 48)
+
+        h._cb_handler = cb_rt_nvn
+
+        def run_rt_cases(pc: int, is_depth: bool) -> int:
+            cases = []
+            for bit_en in (0, 1):
+                for elem_fl in (0, 1, 2, 3):
+                    for fl20 in (0, 1):
+                        if bit_en == 0 and elem_fl != 1:
+                            continue
+                        if fl20 == 0:
+                            cases.append((bit_en, elem_fl, 0, 0, 0, 0, 0, 0x5b))
+                        else:
+                            for fl21 in (0, 1):
+                                for fl23 in (0, 1):
+                                    for b5ca in (0, 0x80):
+                                        for mode in (0, 1, 2, 3, 4, 5):
+                                            fmt = [0x5a, 0x5b, 0x5c, 0x5d][(fl21 * 2 + fl23 + mode) & 3]
+                                            cases.append((bit_en, elem_fl, 1, fl21, fl23, b5ca, mode, fmt))
+            for ci, (bit_en, elem_fl, fl20, fl21, fl23, b5ca, mode, fmt) in enumerate(cases):
+                h.reset_heap(0x4000)
+                drv_va  = HEAP_BASE + 0x0100
+                ctx_va  = HEAP_BASE + 0x0900
+                tex_va  = HEAP_BASE + 0x0B00
+                arr_va  = HEAP_BASE + 0x1000
+                p10_va  = HEAP_BASE + 0x1800
+                p10_obj = HEAP_BASE + 0x1900
+
+                base_slot = 10
+                slot_idx  = 2 if (ci % 5 != 0) else 99  # test clamp too
+                elem_i    = slot_idx if slot_idx < 4 else 0
+                elem_va   = arr_va + elem_i * 0x20
+
+                h.write_bytes(drv_va + 0x3da, struct.pack("<H", base_slot))
+                h.write_u32(drv_va + 0x368, 4)
+                h.write_u64(drv_va + 0x370, arr_va)
+                h.write_u64(drv_va + 0x638, 0x06800000)
+                drv_fl = ((1 << 7) if is_depth else (1 << 6)) if bit_en else 0
+                if fl20: drv_fl |= (1 << 20)
+                if fl21: drv_fl |= (1 << 21)
+                if fl23: drv_fl |= (1 << 23)
+                h.write_u32(drv_va + 0x5c8, drv_fl)
+                h.write_bytes(drv_va + 0x5ca, struct.pack("<B", b5ca))
+                h.write_bytes(drv_va + 0x5cc, struct.pack("<B", mode))
+
+                h.write_u32(elem_va + 0x04, elem_fl)
+                h.write_u64(elem_va + 0x10, p10_va)
+                h.write_u64(p10_va, p10_obj)
+                h.write_bytes(p10_obj + 0xc4, struct.pack("<H", 3 + (ci & 7)))
+
+                h.write_u64(ctx_va + 0xc0, 0x06410000 + ci * 8)
+                h.write_u32(tex_va + 0x58, base_slot + slot_idx)
+                h.write_bytes(tex_va + 0xa0, struct.pack("<H", fmt))
+
+                if is_depth:
+                    x_regs = {0: drv_va, 1: ctx_va, 2: tex_va}
+                else:
+                    x_regs = {0: drv_va, 1: ctx_va, 2: ci & 7, 3: tex_va}
+                h.run_both(pc, x_regs=x_regs, check_x0=True, heap_check_len=0x4000)
+            return len(cases)
+
+        n_c = run_rt_cases(0x029ca240, is_depth=False)
+        record(0x029ca240, "rt_color_clear_bind", n_c)
+        n_d = run_rt_cases(0x029ca4a0, is_depth=True)
+        record(0x029ca4a0, "rt_depth_clear_bind", n_d)
+
+        h._cb_handler = None
+        for slot, orig_bytes in rt_orig.items():
+            h.write_bytes(slot, orig_bytes)
+
+        reg_pcs = [lib.test_entry_pc(i) for i in range(lib.test_entry_count())]
+        tested_pcs = [r[0] for r in results]
+        assert set(reg_pcs) == set(tested_pcs), (
+            f"Table/test mismatch! table={[hex(p) for p in reg_pcs]} tests={[hex(p) for p in tested_pcs]}"
+        )
 
         total_cases = sum(c for _, _, c, _ in results)
         print(f"\nALL {len(results)} TIER-2 HLE FUNCTIONS PASSED ({total_cases} total Unicorn ARM64 bit-exact cases, max ULP = 0)!")

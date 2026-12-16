@@ -9,10 +9,11 @@
 #include "rt.h"
 #include "wiiu_platform.h"
 
-static uint32_t      g_vsync_handle;
-static WiiuThread   *g_vsync_thread;
-static volatile bool g_vsync_running;
-static uint64_t      g_vsync_count;
+static uint32_t          g_vsync_handle;
+static WiiuThread       *g_vsync_thread;
+static volatile bool     g_vsync_running;
+static volatile uint32_t g_vsync_exited;
+static uint64_t          g_vsync_count;
 static uint64_t      g_vsync_ns;
 static uint64_t      g_last_gx2_vsync_ns;
 static uint64_t      g_native_window_ga;
@@ -60,8 +61,9 @@ static void vsync_thread_main(void *arg) {
     const uint64_t boot_period_ns   = 16666667ull;  // 60 Hz cadence before GX2 starts presenting
     const uint64_t active_period_ns = 100000000ull; // 100 ms watchdog cadence once GX2 VSync is active
     const uint64_t watchdog_ns      = 250000000ull; // ~250 ms silence from gx2_present() (never double-fires at 15-20 FPS)
+    const uint64_t max_sleep_ns     = 8000000ull;   // <= 8 ms sleep slice so stop is noticed within <= 10 ms
     uint64_t next = wiiu_time_ns();
-    while (g_vsync_running) {
+    while (__atomic_load_n(&g_vsync_running, __ATOMIC_ACQUIRE)) {
         vi_lock();
         uint64_t last_gx2 = g_last_gx2_vsync_ns;
         vi_unlock();
@@ -70,10 +72,16 @@ static void vsync_thread_main(void *arg) {
         next += period_ns;
         uint64_t now = wiiu_time_ns();
         if (next > now) {
-            wiiu_sleep_ns(next - now);
-            now = wiiu_time_ns();
+            while (next > now && __atomic_load_n(&g_vsync_running, __ATOMIC_ACQUIRE)) {
+                uint64_t rem = next - now;
+                wiiu_sleep_ns(rem > max_sleep_ns ? max_sleep_ns : rem);
+                now = wiiu_time_ns();
+            }
         } else if (now - next > period_ns * 3) {
             next = now;
+        }
+        if (!__atomic_load_n(&g_vsync_running, __ATOMIC_ACQUIRE)) {
+            break;
         }
         vi_lock();
         last_gx2 = g_last_gx2_vsync_ns;
@@ -85,17 +93,42 @@ static void vsync_thread_main(void *arg) {
             vi_signal_vsync_internal(now, false);
         }
     }
+    __atomic_store_n(&g_vsync_exited, 1u, __ATOMIC_RELEASE);
 }
 
 static void hle_vi_initialize(Cpu *c) { (void)c; }
 static void hle_vi_finalize(Cpu *c)   { (void)c; }
 
-void vi_wiiu_shutdown(void) {
-    g_vsync_running = false;
-    if (g_vsync_thread) {
-        wiiu_thread_join(g_vsync_thread);
-        g_vsync_thread = NULL;
+void vi_wiiu_signal_stop(void) {
+    __atomic_store_n(&g_vsync_running, false, __ATOMIC_RELEASE);
+}
+
+void vi_wiiu_shutdown_bounded(uint64_t timeout_ns) {
+    vi_wiiu_signal_stop();
+    WiiuThread *th = g_vsync_thread;
+    if (!th) return;
+
+    uint64_t start_ns = wiiu_time_ns();
+    while (__atomic_load_n(&g_vsync_exited, __ATOMIC_ACQUIRE) == 0u) {
+        uint64_t now_ns = wiiu_time_ns();
+        uint64_t elapsed_ns = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ull;
+        if (timeout_ns == 0ull || elapsed_ns >= timeout_ns) {
+            break;
+        }
+        uint64_t rem_ns = timeout_ns - elapsed_ns;
+        wiiu_sleep_ns(rem_ns < 2000000ull ? rem_ns : 2000000ull);
     }
+
+    if (__atomic_load_n(&g_vsync_exited, __ATOMIC_ACQUIRE) != 0u) {
+        wiiu_thread_join(th);
+        g_vsync_thread = NULL;
+    } else {
+        LOG("[vi] shutdown timeout: skipping join on ACNHVsync\n");
+    }
+}
+
+void vi_wiiu_shutdown(void) {
+    vi_wiiu_shutdown_bounded(150000000ull);
 }
 
 static void hle_vi_open_default_display(Cpu *c) {
@@ -137,7 +170,8 @@ static void hle_vi_get_display_mode(Cpu *c) {
 static void hle_vi_get_vsync_event(Cpu *c) {
     if (!g_vsync_handle) {
         g_vsync_handle = hle_event_create(false);
-        g_vsync_running = true;
+        __atomic_store_n(&g_vsync_exited, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vsync_running, true, __ATOMIC_RELEASE);
         g_vsync_thread = wiiu_thread_create("ACNHVsync", vsync_thread_main, NULL,
                                             16384, 12, WIIU_CORE_IO);
     }

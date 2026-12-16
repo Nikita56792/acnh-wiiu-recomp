@@ -155,10 +155,11 @@ static inline uint32_t t16_atomic_fetch_inc32_le(Cpu *c, uint8_t *m, uint32_t va
 //    x0 = this (ModelComponent*)
 //    w1 = main_vis (bit 0)
 //    w2 = shadow_vis (bit 0)
-//    w3 = ao_vis (bit 0)
+//    w3 = ao_vis (bit 0; Wave W-E #1: sentinel 2u = WorldAO skipped, preserve cached bit 0!)
 //    Returns w0 = (main_vis & 1) ? 1 : ((any_always_vis_bit19 | shadow_vis) & 1)
 // ============================================================================
 
+#ifdef GAME_HOT_HLE_STANDALONE
 // Inlined 0x02b2ae80(x23, s, bit_idx, val, w4=0): single-view shape visibility bit update.
 static inline void t16_set_shape_vis_w4_0(Cpu *c, uint8_t *m,
                                           uint64_t x23_64, uint32_t x23,
@@ -187,6 +188,7 @@ static inline void t16_set_shape_vis_w4_0(Cpu *c, uint8_t *m,
     uint32_t p50 = (uint32_t)((int32_t)m_ldp32(m, x23 + 0x50u) + (int32_t)s * 12);
     m_st16(m, p50 + 6u, (uint16_t)(m_ld16(m, p50 + 6u) | 2u));
 }
+#endif
 
 ACNH_HOT void hle_game_01045300(Cpu *c) {
     uint8_t *m          = c->mem;
@@ -229,10 +231,18 @@ ACNH_HOT void hle_game_01045300(Cpu *c) {
                 uint32_t x23 = (uint32_t)x23_64;
                 uint32_t x24 = (uint32_t)x24_64;
 
-                // Update [x24 + 0] bit 0 from ao_vis & 1
-                uint32_t u0 = m_ld32(m, x24);
-                u0 = ((ao_vis & 1u) != 0u) ? (u0 | 1u) : (u0 & ~1u);
-                m_st32(m, x24, u0);
+                // Update [x24 + 0] bit 0 from ao_vis & 1.
+                // Wave W-E #1: ao_vis == 2u sentinel (from hle_game_01044e20 when WorldAO is
+                // skipped this frame) leaves [x24 + 0] bit 0 untouched so the valid cached
+                // WorldAO visibility bit is preserved for the next refresh frame.
+#ifndef GAME_HOT_HLE_STANDALONE
+                if (ao_vis != 2u)
+#endif
+                {
+                    uint32_t u0 = m_ld32(m, x24);
+                    u0 = ((ao_vis & 1u) != 0u) ? (u0 | 1u) : (u0 & ~1u);
+                    m_st32(m, x24, u0);
+                }
 
                 // Virtual call: nshapes = [*(x23) + 0xb8](x23)
                 uint32_t vtbl = m_ldp32(m, x23);
@@ -245,6 +255,82 @@ ACNH_HOT void hle_game_01045300(Cpu *c) {
 
                 uint32_t unshapes = (uint32_t)nshapes;
                 uint32_t off12    = 0u;
+#ifndef GAME_HOT_HLE_STANDALONE
+                // Wave W.6 Rank #5 (0-ULP hoist): Hoist vtbl[+0x218] (getViewCount; inline concrete
+                // gsys::ModelUnit::getFlagF0 0x02adaa40 == ldrb [x0+0xf0]), fl_arr, p40, and p50_base
+                // out of the per-shape loop, and combine the 3 bit updates (bits 4, 0, 1 = mask 0x13)
+                // on [p40 + s*view_cnt*12 + 2] into 1 RMW. Dirty flags [x23+0xae]|=1 and
+                // [p50+off12+6]|=2 are preserved 100% bit-identically!
+                uint64_t fn218 = m_ld64(m, vtbl + 0x218u);
+                uint32_t view_cnt;
+                if (__builtin_expect(fn218 == 0x02adaa40ull, 1)) {
+                    view_cnt = (uint32_t)m_ld8(m, x23 + 0xf0u);
+                } else {
+                    uint64_t cur_sp = c->sp;
+                    c->sp   = cur_sp - 0x50ull;
+                    c->x[0] = x23_64;
+                    t16_call(c, fn218, 0x02b2aeccull);
+                    c->sp    = cur_sp;
+                    view_cnt = (uint32_t)c->x[0];
+                }
+                uint32_t p40      = m_ldp32(m, x23 + 0x40u);
+                uint32_t p50_base = m_ldp32(m, x23 + 0x50u);
+                uint32_t fl_arr   = m_ldp32(m, x24 + 0x10u);
+                uint32_t shd1     = shadow_vis & 1u;
+                if ((main_vis & 1u) != 0u) {
+                    for (uint32_t s = 0u; s < unshapes; s++, off12 += 0xcu) {
+                        uint32_t fl   = m_ld32(m, fl_arr + (s << 2));
+                        uint32_t b6   = (fl >> 6) & 1u;
+                        uint32_t b7   = (fl >> 7) & 1u;
+                        uint32_t b8   = (fl >> 8) & 1u;
+                        // Wave W.3 Bug A defense-in-depth: never leak gsys_dynamic_depth_shadow_only
+                        // proxy (b8 != 0) into Main Color / GBuffer if shadow_vis == 0!
+                        uint32_t vis4 = (b8 != 0u && shd1 == 0u) ? 0u : b6;
+                        uint32_t want = (vis4 << 4) | ((shd1 & b8) << 1) | (shd1 & b7);
+
+                        uint32_t slot     = (uint32_t)((int32_t)p40 + (int32_t)(view_cnt * s) * 12 + 2);
+                        uint32_t w10      = (uint32_t)m_ld16(m, slot);
+                        uint32_t next_w10 = (w10 & ~0x13u) | want;
+                        if (next_w10 != w10) {
+                            m_st16(m, slot, (uint16_t)next_w10);
+                        }
+
+                        uint32_t p50s = p50_base + off12;
+                        uint32_t w9   = m_ld32(m, p50s);
+                        w9 = ((fl & 0x8000u) != 0u) ? (w9 | 0x80u) : (w9 & ~0x80u);
+                        m_st32(m, p50s, w9);
+                        m_st16(m, p50s + 6u, (uint16_t)(m_ld16(m, p50s + 6u) | 2u));
+
+                        if ((fl & 0x80000u) != 0u) {
+                            w27 = 1u;
+                        }
+                    }
+                } else {
+                    for (uint32_t s = 0u; s < unshapes; s++, off12 += 0xcu) {
+                        uint32_t fl   = m_ld32(m, fl_arr + (s << 2));
+                        uint32_t b7   = (fl >> 7) & 1u;
+                        uint32_t b8   = (fl >> 8) & 1u;
+                        uint32_t want = ((shd1 & b8) << 1) | (shd1 & b7);
+
+                        uint32_t slot     = (uint32_t)((int32_t)p40 + (int32_t)(view_cnt * s) * 12 + 2);
+                        uint32_t w10      = (uint32_t)m_ld16(m, slot);
+                        uint32_t next_w10 = (w10 & ~0x13u) | want;
+                        if (next_w10 != w10) {
+                            m_st16(m, slot, (uint16_t)next_w10);
+                        }
+
+                        uint32_t p50s = p50_base + off12;
+                        uint32_t w9   = m_ld32(m, p50s) & ~0x80u;
+                        m_st32(m, p50s, w9);
+                        m_st16(m, p50s + 6u, (uint16_t)(m_ld16(m, p50s + 6u) | 2u));
+
+                        if ((fl & 0x80000u) != 0u) {
+                            w27 = 1u;
+                        }
+                    }
+                }
+                m_st8(m, x23 + 0xaeu, (uint8_t)(m_ld8(m, x23 + 0xaeu) | 1u));
+#else
                 if ((main_vis & 1u) != 0u) {
                     for (uint32_t s = 0u; s < unshapes; s++, off12 += 0xcu) {
                         uint32_t fl_arr = m_ldp32(m, x24 + 0x10u);
@@ -252,8 +338,9 @@ ACNH_HOT void hle_game_01045300(Cpu *c) {
                         uint32_t b6     = (fl >> 6) & 1u;
                         uint32_t b7     = (fl >> 7) & 1u;
                         uint32_t b8     = (fl >> 8) & 1u;
+                        uint32_t vis4   = b6;
 
-                        t16_set_shape_vis_w4_0(c, m, x23_64, x23, s, 4u, b6);
+                        t16_set_shape_vis_w4_0(c, m, x23_64, x23, s, 4u, vis4);
 
                         uint32_t p50 = m_ldp32(m, x23 + 0x50u);
                         uint32_t w9  = m_ld32(m, p50 + off12);
@@ -298,6 +385,7 @@ ACNH_HOT void hle_game_01045300(Cpu *c) {
                         }
                     }
                 }
+#endif
             }
             c->sp = saved_sp;
         }

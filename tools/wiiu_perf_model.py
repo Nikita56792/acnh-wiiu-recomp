@@ -6,13 +6,19 @@ into Real Nintendo Wii U hardware (Espresso 1.243 GHz 3-core PPC 750CL + Latte 5
 320-ALU / 16-TMU / 32 MiB MEM1 / 855 MiB retail usable MEM2 [850 MiB Aroma] / 12.8 GB/s DDR3)
 frame-time, FPS, memory-headroom, storage-loading, and 30-FPS Pass/Fail gate projections.
 
-Calibrated directly against Real Wii U hardware boots (`build/real_wiiu_boot4..7.log`):
-  - Core 1 (lifted guest CPU):
-      * 3D Airport (`cDeparture`) / `cCharaMake` / UI: k_guest = 1.25x + 2.0 ms AX bus floor
-      * Playable Outdoor Island (`cFrontOfAirPort` / `MainField`): k_guest = 1.35x + 2.0 ms AX bus floor
-      * Island Flyover (`cMainFieldDemoLanding`): k_guest = 1.40x + 2.0 ms AX bus floor
+Calibrated directly against Real Wii U hardware boots (`real_wiiu_20261204_v7.log`,
+`real_wiiu_20261205_v10.log`, and `real_wiiu_wave_o_boot8/acnh_wiiu.log` vs Cemu `v20`):
+  - Core 1 (post-HLE native C + lifted guest CPU):
+      * 3D Airport (`cDeparture`) / `cCharaMake`: k_guest = 4.20x + 2.0 ms AX bus floor (VSync-capped Cemu floor 29.0 ms)
+      * Playable Outdoor Island (`cFrontOfAirPort` / `MainField`): k_guest = 4.65x + 2.0 ms AX bus floor (VSync-capped Cemu floor 42.0 ms)
+      * Island Flyover (`cMainFieldDemoLanding`): k_guest = 4.70x + 2.0 ms AX bus floor (VSync-capped Cemu floor 45.0 ms)
+      * Note: when Cemu is VSync-capped at 30 FPS (`cpu_wait_ms >= 18 ms`, `cpu_work_ms < 8 ms`),
+        Core 1 finishes behind Core 2's `AcnhPresent` VSync wait, collapsing Cemu `cpu_work_ms`
+        to ~1-4 ms; the model applies the measured real-Espresso floor instead of extrapolating noise.
   - Core 0 (native C HLE / GX2 replay):
-      * k_rep = 9.5x default (configurable via `--k-rep`, e.g. `6.0` post lazy-invalidate)
+      * k_rep = 10.50x default (configurable via `--k-rep`)
+  - Latte 550 MHz GPU:
+      * k_gpu_scale = 1.65x default (matches real Latte `v7`/`boot8`: Airport 22.8 vs 22.6 ms, Island 25.9 vs 26.3 ms)
   - Retail 1 GiB MEM2 headroom (from Cemu 2.6 Retail 712M arena):
       * Retail 855M: `real_wiiu_m2_free = cemu_712m_m2_free - 148 MiB`
       * Aroma  850M: `real_wiiu_m2_free = cemu_712m_m2_free - 153 MiB`
@@ -47,41 +53,227 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover
+    tomllib = None
+
+MEMORY_BUDGET_TOML = Path(__file__).resolve().parents[1] / "specs" / "memory_budget.toml"
+
+
+def _parse_toml_fallback(text: str) -> dict:
+    """Regex fallback TOML parser for specs/memory_budget.toml when tomllib is unavailable."""
+    root: dict = {}
+    cur: dict = root
+    for raw in text.splitlines():
+        line = re.sub(r"#.*$", "", raw).strip()
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            key = line[2:-2].strip()
+            lst = root.setdefault(key, [])
+            item: dict = {}
+            lst.append(item)
+            cur = item
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = root
+            for part in line[1:-1].strip().split("."):
+                cur = cur.setdefault(part.strip(), {})
+            continue
+        m = re.match(r"^([A-Za-z0-9_.-]+)\s*=\s*(.+)$", line)
+        if not m:
+            continue
+        k, v_str = m.group(1), m.group(2).strip()
+        if v_str.startswith('"') and v_str.endswith('"'):
+            cur[k] = v_str[1:-1]
+        else:
+            cur[k] = int(v_str, 0)
+    return root
+
+
+def _clean_mib(val_bytes: int) -> int | float:
+    mib = val_bytes / 1048576.0
+    return int(mib) if mib.is_integer() else round(mib, 2)
+
+
+def _load_memory_budget(toml_path: Path = MEMORY_BUDGET_TOML) -> dict:
+    """Load specs/memory_budget.toml dynamically so heap tables & Aroma floors never drift."""
+    defaults = {
+        "retail_heap_table": [95, 60, 67.5, 28.75, 112.75, 312],
+        "cemu_heap_table": [117, 104, 68, 29, 122, 338],
+        "fixed_prefix_mib": 50,
+        "vpool_mib": 2,
+        "retail_guest_size_mib": 736,
+        "retail_heap_max_mib": 684,
+        "cemu_guest_size_mib": 838,
+        "retail_threshold_mib": 750,
+        "root_overhead_retail_mib": 8,
+        "root_overhead_cemu_mib": 8,
+        "mem2_non_arena_ideal_mib": 128,
+        "mem2_non_arena_min_mib": 100,
+        "mem2_aroma_floor_mib": 844.0,
+        "cothers_floor_retail_mib": 294,
+        "cothers_floor_cemu_mib": 256,
+        "app_static_reserve_retail_mib": 0.125,
+        "app_static_reserve_cemu_mib": 4.0,
+        "expected_retail_total_mib": 676,
+    }
+    if not toml_path.is_file():
+        return defaults
+    text = toml_path.read_text(encoding="utf-8", errors="replace")
+    spec = tomllib.loads(text) if tomllib is not None else _parse_toml_fallback(text)
+    names = ("cSys", "cGfx", "cRes", "cSnd", "cScene", "cOthers")
+    hw = spec.get("hardware", {})
+    arena = spec.get("arena", {})
+    root = spec.get("root_overhead", {})
+    part = spec.get("partitions", {})
+    part_ret = part.get("retail", {})
+    part_cemu = part.get("cemu", {})
+    sub = spec.get("subheaps", {})
+
+    # Aroma floor: 844 MiB real Wii U w/ Aroma (~844-846 MiB; >= 840 MiB TOML pre-arena floor).
+    pre_floor_mib = float(hw.get("mem2_free_pre_arena_floor", 840 << 20)) / 1048576.0
+    aroma_floor_mib = max(844.0, pre_floor_mib)
+
+    ret_table = [_clean_mib(int(part_ret[k])) for k in names] if all(k in part_ret for k in names) else defaults["retail_heap_table"]
+    cemu_table = [_clean_mib(int(part_cemu[k])) for k in names] if all(k in part_cemu for k in names) else defaults["cemu_heap_table"]
+    root_ret = _clean_mib(int(root.get("sys_mgr_reserve_retail", 6 << 20)) + int(root.get("malloc_arena_retail", 2 << 20)))
+    root_cemu = _clean_mib(int(root.get("sys_mgr_reserve_cemu", 2 << 20)) + int(root.get("malloc_arena_cemu", 6 << 20)))
+
+    return {
+        "retail_heap_table": ret_table,
+        "cemu_heap_table": cemu_table,
+        "fixed_prefix_mib": int(arena.get("fixed_prefix_bytes", 50 << 20)) >> 20,
+        "vpool_mib": int(arena.get("vpool_bytes", 2 << 20)) >> 20,
+        "retail_guest_size_mib": int(arena.get("retail_guest_size", 736 << 20)) >> 20,
+        "retail_heap_max_mib": int(arena.get("retail_heap_max", 684 << 20)) >> 20,
+        "cemu_guest_size_mib": int(arena.get("cemu_guest_size", 838 << 20)) >> 20,
+        "retail_threshold_mib": int(arena.get("retail_threshold", 750 << 20)) >> 20,
+        "root_overhead_retail_mib": root_ret,
+        "root_overhead_cemu_mib": root_cemu,
+        "mem2_non_arena_ideal_mib": int(hw.get("mem2_non_arena_ideal", 128 << 20)) >> 20,
+        "mem2_non_arena_min_mib": int(hw.get("mem2_non_arena_min", 100 << 20)) >> 20,
+        "mem2_aroma_floor_mib": aroma_floor_mib,
+        "cothers_floor_retail_mib": _clean_mib(int(part.get("cothers_floor_retail", 294 << 20))),
+        "cothers_floor_cemu_mib": _clean_mib(int(part.get("cothers_floor_cemu", 256 << 20))),
+        "app_static_reserve_retail_mib": int(sub.get("app_static_reserve_retail", 128 << 10)) / 1048576.0,
+        "app_static_reserve_cemu_mib": int(sub.get("app_static_reserve_cemu", 4 << 20)) / 1048576.0,
+        "expected_retail_total_mib": _clean_mib(int(part.get("expected_retail_total", 676 << 20))),
+    }
+
+
+_MEM_BUDGET = _load_memory_budget()
+
 # ---------------------------------------------------------------------------
 # Hardware constants: Real Wii U SoC (Espresso + Latte)
-# Calibrated from build/real_wiiu_boot4..7.log
+# Calibrated from build/real_wiiu_boot4..7.log + specs/memory_budget.toml
 # ---------------------------------------------------------------------------
 LATTE_CLOCK_MHZ = 550.0
 LATTE_VLIW5_SLOTS_PER_CLK = 64.0     # 320 scalar ALUs = 64 VLIW5 bundles/cycle
 LATTE_TMUS_PER_CLK = 16.0            # 16 texture mapping units/cycle
 LATTE_EFF_ROPS_PER_CLK = 4.0         # 8 ROPs nominal, ~4 effective w/ HDR/blend
-WIIU_REAL_USABLE_MEM2_MIB = 855.0    # Measured real_wiiu_boot4..7.log: 855 MiB retail (850 MiB Aroma)
-WIIU_AROMA_MEM2_MIB = 850.0          # Aroma worst-case usable MEM2
+WIIU_REAL_USABLE_MEM2_MIB = 855.0    # Measured real_wiiu_boot4..7.log: 855 MiB retail
+WIIU_AROMA_MEM2_MIB = float(_MEM_BUDGET["mem2_aroma_floor_mib"])  # 844 MiB Aroma worst-case floor
 CEMU_712M_TO_RETAIL_855_DELTA = 148  # real_wiiu_m2_free = cemu_712m_m2_free - 148 MiB (retail 855M)
-CEMU_712M_TO_AROMA_850_DELTA = 153   # real_wiiu_m2_free = cemu_712m_m2_free - 153 MiB (Aroma 850M)
+CEMU_712M_TO_AROMA_844_DELTA = CEMU_712M_TO_RETAIL_855_DELTA + int(round(WIIU_REAL_USABLE_MEM2_MIB - WIIU_AROMA_MEM2_MIB))  # -159 MiB (Aroma 844M)
 WIIU_MEM1_TOTAL_KIB = 32768.0        # 32 MiB on-die eDRAM
 WIIU_FRAME_OVERHEAD_MS = 1.5         # OS thread switch + GX2 swap + driver sync
 WIIU_AX_BUS_FLOOR_MS = 2.0           # Live AX audio bus floor measured on real Wii U hardware
 
-# Calibrated retail heap table from loader.c: [cSys, cGfx, cRes, cSnd, cScene, cOthers] = 674 / 684 MiB (736M arena)
-RETAIL_HEAP_TABLE = [95, 59, 65, 19, 114, 322]
+# Retail & Cemu heap tables loaded dynamically from specs/memory_budget.toml
 RETAIL_HEAP_NAMES = ("cSys", "cGfx", "cRes", "cSnd", "cScene", "cOthers")
+RETAIL_HEAP_TABLE = list(_MEM_BUDGET["retail_heap_table"])
+CEMU_HEAP_TABLE = list(_MEM_BUDGET["cemu_heap_table"])
 
-# Calibrated per-scene Espresso 1.243 GHz Core 1 lifted guest multipliers (from real_wiiu_boot4..7.log)
+# Calibrated per-scene Espresso 1.243 GHz Core 1 multipliers
+# (calibrated from real_wiiu_wave_p_v26_boot9 + real_wiiu_wave_o_boot8 vs Cemu v26/v20)
+# Legacy fallback when c1_active_ms is absent:
 SCENE_K_GUEST = {
-    "boot": 1.25,
-    "menu_2d": 1.25,
-    "airport": 1.25,       # 3D Airport (cDeparture)
-    "charamake": 1.25,     # 3D CharaMake (cCharaMake)
-    "island": 1.35,        # Playable Outdoor Island (cFrontOfAirPort / MainField / cTitle 3D)
-    "flyover": 1.40,       # Island Flyover (cMainFieldDemoLanding)
+    "boot": 2.00,
+    "menu_2d": 2.00,
+    "airport": 4.20,       # 3D Airport (cDeparture)
+    "charamake": 4.20,     # 3D CharaMake (cCharaMake)
+    "island": 4.65,        # Playable Outdoor Island
+    "flyover": 4.70,       # Island Flyover (cMainFieldDemoLanding)
+}
+
+# VSync-immune c1_active_ms -> Real Wii U Core 1 multipliers
+# Legacy pre-Wave-Q (boot9 vs Cemu wave_q_baseline_v26_c1active, raw_le_cache=0):
+#   - Title/Menu: boot9 8.4ms vs c1_act 11.4ms (0.56x measured -> 0.85x conservative)
+#   - 3D Airport: boot9 29.2ms vs c1_act 18.3ms (1.49x measured -> 1.60x conservative)
+#   - CharaMake : boot9 39.8ms vs c1_act 18.5ms (2.05x measured -> 2.10x conservative)
+#   - Flyover   : boot9 49.8ms vs c1_act 18.7ms (2.56x measured -> 2.60x conservative)
+#   - Island    : boot9 66.9ms vs c1_act 32.4ms (2.00x measured -> 2.10x conservative)
+SCENE_K_C1_ACTIVE = {
+    "boot": 1.00,
+    "menu_2d": 0.85,
+    "airport": 1.60,
+    "charamake": 2.10,
+    "flyover": 2.60,
+    "island": 2.10,
+}
+
+# Post-Wave-Q/R/S VSync-immune c1_active_ms -> Real Wii U Core 1 multipliers (raw_le_cache=1):
+# Recalibrated against Real Wii U hardware boots (wave_q17_tent3 + wave_r_test1 + 36.7-min
+# wave_s_test1) vs paired Cemu 844M-frag logs (wave_q17_day1_clean/xray, wave_r_newgame_cert2,
+# wave_s_newgame_cert/day1_cert). Wave Q/R/S host-friendly C optimizations cut Cemu c1_active_ms
+# by ~19-22% across all scenes while Espresso L2/DDR3 stalls stayed closer on Airport & Island
+# and dropped strongly on Flyover:
+#   - Title/Menu: Q17/R/S 8.0-8.7ms vs c1_act 7.0-9.2ms (LS=0.76x, med=0.73x -> 0.75x)
+#   - 3D Airport: R/S 29.1-29.6ms vs c1_act 13.8-14.5ms (LS=1.90x, med=1.93x -> 1.92x)
+#   - CharaMake : R/S 34.5-37.8ms vs c1_act 14.7-15.1ms (LS=2.29x, med=2.29x -> 2.28x)
+#   - Flyover   : S 36.4ms vs 15.5ms (2.22x), R 34.4ms vs 17.3ms (1.88x) -> 2.15x
+#   - Island    : Q17 62.2ms vs 26.1-27.5ms (2.18-2.31x), S 65.2ms vs 26.8ms (2.36x) -> 2.30x
+SCENE_K_C1_ACTIVE_RAW_LE_CACHE = {
+    "boot": 1.00,
+    "menu_2d": 0.75,
+    "airport": 1.92,
+    "charamake": 2.28,
+    "flyover": 2.15,
+    "island": 2.30,
+}
+
+# Measured real Espresso Core 1 floors (boot9 ground truth) used ONLY on legacy logs
+# without c1_active_ms when Cemu is VSync-capped at 30 FPS (cpu_wait_ms >= 18 ms and cpu_work_ms < 8 ms).
+SCENE_VSYNC_CAPPED_C1_FLOOR_MS = {
+    "airport": 28.5,       # boot9 real Wii U Airport median: 27.9-29.2 ms
+    "charamake": 39.8,     # boot9 real Wii U CharaMake median: 39.8 ms
+    "flyover": 49.8,       # boot9 real Wii U Flyover median: 49.8 ms
+    "island": 66.5,        # boot9 real Wii U Playable Island median: 66.6 ms (pk 81.1 ms)
+}
+
+# Calibrated per-scene Core 0 GX2 replay multipliers:
+# - Legacy pre-Wave-Q (boot9 vs Cemu v26, raw_le_cache=0): Island suffers coh_snap ubo_ring wraps (17.2x).
+# - Post-Wave-Q/R/S (raw_le_cache=1): recalibrated against Real Wii U wave_q17_tent3 + wave_r_test1 +
+#   36.7-min wave_s_test1. Zero-copy raw_le_cache + Wave Q/R/S replay optimizations slashed Espresso
+#   Core 0 per-draw cost so high-draw/low-pass scenes (Flyover 11.1ms, Island 14.1-15.4ms) dropped
+#   from 13.0x to 5.40x / 5.20x, while 29-pass interiors (Airport 15.2ms, CharaMake 16.9ms) dropped
+#   to 8.50x / 7.50x.
+SCENE_K_REP = {
+    "boot": 4.00,
+    "menu_2d": 9.00,
+    "airport": 12.65,      # boot9 17.3ms / v26 1.38ms = 12.54x
+    "charamake": 12.00,    # boot9 23.3ms / v26 1.94ms = 12.0x
+    "flyover": 13.00,      # boot9 31.0ms / v26 2.33ms = 13.3x (wraps=1, reuse_waits=0)
+    "island": 17.20,       # boot9 46.3ms / v26 2.65ms = 17.5x (wraps=2, reuse_waits=1)
+}
+SCENE_K_REP_RAW_LE_CACHE = {
+    "boot": 4.00,
+    "menu_2d": 6.20,       # Q17/R/S real 9.15-9.26ms / Cemu 1.18-1.82ms (multi-window LS=6.24x)
+    "airport": 8.50,       # R/S real 15.15-15.20ms / Cemu 1.71-1.85ms (S_ng=8.89x, R_ng2=8.19x, med=8.54x)
+    "charamake": 7.50,     # R/S real 16.92-16.95ms / Cemu 1.97-2.37ms (med=7.34x, S_d1=7.55x)
+    "flyover": 5.40,       # Wave S real 11.14ms / Cemu 1.96ms = 5.68x (R_ng1=3.78x)
+    "island": 5.20,        # Wave S cFrontOfAirPort 15.38/3.08=4.99x (all 4.63x), Q17 6.43-6.87x, R_d1 4.3-5.1x
 }
 
 SCENE_ORDER = [
     "Boot/Load",
     "Title/Menu (2D UI)",
+    "Title / Broadcast 3D (cTitle)",
     "3D Airport (cDeparture)",
     "3D CharaMake (cCharaMake)",
+    "3D Dream / Interior (cDreamTkk)",
     "Island Flyover (cMainFieldDemoLanding)",
     "Playable Outdoor Island (MainField)",
 ]
@@ -89,38 +281,46 @@ SCENE_ORDER = [
 SCENE_META = {
     "Boot/Load": {
         "key": "boot", "is_3d": False,
-        "gate_core1_ms": 30.0, "gate_core0_ms": 30.0, "gate_gpu_ms": 28.0, "gate_fps": 29.5,
+        "gate_core1_ms": 30.0, "gate_core0_ms": 28.0, "gate_gpu_ms": 28.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
     },
     "Title/Menu (2D UI)": {
         "key": "menu_2d", "is_3d": False,
-        "gate_core1_ms": 30.0, "gate_core0_ms": 30.0, "gate_gpu_ms": 28.0, "gate_fps": 29.5,
+        "gate_core1_ms": 30.0, "gate_core0_ms": 28.0, "gate_gpu_ms": 28.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
+    },
+    "Title / Broadcast 3D (cTitle)": {
+        "key": "island", "is_3d": True,
+        "gate_core1_ms": 29.5, "gate_core0_ms": 24.0, "gate_gpu_ms": 26.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
     },
     "3D Airport (cDeparture)": {
         "key": "airport", "is_3d": True,
-        "gate_core1_ms": 30.0, "gate_core0_ms": 30.0, "gate_gpu_ms": 28.0, "gate_fps": 29.5,
+        "gate_core1_ms": 29.5, "gate_core0_ms": 24.0, "gate_gpu_ms": 26.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
     },
     "3D CharaMake (cCharaMake)": {
         "key": "charamake", "is_3d": True,
-        "gate_core1_ms": 30.0, "gate_core0_ms": 30.0, "gate_gpu_ms": 28.0, "gate_fps": 29.5,
+        "gate_core1_ms": 29.5, "gate_core0_ms": 24.0, "gate_gpu_ms": 26.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
+    },
+    "3D Dream / Interior (cDreamTkk)": {
+        "key": "charamake", "is_3d": True,
+        "gate_core1_ms": 29.5, "gate_core0_ms": 24.0, "gate_gpu_ms": 26.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
     },
     "Island Flyover (cMainFieldDemoLanding)": {
         "key": "flyover", "is_3d": True,
-        "gate_core1_ms": 30.0, "gate_core0_ms": 30.0, "gate_gpu_ms": 28.0, "gate_fps": 29.5,
+        "gate_core1_ms": 29.5, "gate_core0_ms": 24.0, "gate_gpu_ms": 26.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
     },
     "Playable Outdoor Island (MainField)": {
         "key": "island", "is_3d": True,
-        "gate_core1_ms": 30.0, "gate_core0_ms": 30.0, "gate_gpu_ms": 28.0, "gate_fps": 29.5,
+        "gate_core1_ms": 29.5, "gate_core0_ms": 24.0, "gate_gpu_ms": 26.0, "gate_work_ms": 31.5, "gate_fps": 29.5,
     },
 }
 
-# Calibrated Espresso / Latte defaults (from real_wiiu_boot4..7.log)
+# Calibrated Espresso / Latte defaults (Wave Q17 + R + 36.7-min Wave S + legacy boot9/boot8)
 DEFAULT_CALIB = {
-    "k_guest": None,         # None => use scene-calibrated SCENE_K_GUEST (1.25x / 1.35x / 1.40x)
+    "k_guest": None,         # None => use SCENE_K_C1_ACTIVE[_RAW_LE_CACHE] (when c1_active_ms present) or SCENE_K_GUEST
     "ax_floor_ms": WIIU_AX_BUS_FLOOR_MS,
-    "k_rep": 9.50,           # Core 0 GX2 replay multiplier (9.5x default; e.g. 6.0x after lazy-invalidate)
-    "k_gpu_scale": 1.00,     # Multiplier on Latte GPU model (refined via --calibrate)
+    "k_rep": None,           # None => use per-scene SCENE_K_REP_RAW_LE_CACHE (8.5/7.5/5.4/5.2x) or legacy SCENE_K_REP (boot9)
+    "k_gpu_scale": 1.65,     # Calibrated Latte 550 MHz GPU scale (matches real Q17/R/S & boot9)
     "c_draw_ms100": 0.38,    # GPU setup/cmd cost per 100 draws on Latte (ms)
-    "c_rp_ms": 0.18,         # Extra cost per RenderPass switch beyond 4 base passes (ms)
+    "c_rp_ms": 0.35,         # Extra cost per RenderPass switch beyond 4 base passes (ms; Wave S 29-pass interiors vs 19-22p outdoors)
     "c_fill_576p": 6.6,      # Base 576p 3D scene fill/shader cost at 1.0x shader complexity (ms)
 }
 
@@ -190,11 +390,12 @@ CEMU_BUDGETS = {
 TS_PREFIX_RE = re.compile(r"^\[\+([\d.]+)s\s+C(\d+)\]\s*(.*)$")
 
 # Primary 5-second averaged telemetry emitted by gx2_device.c:
-# [ACNH/5S] f=2497 fps=26.4 draws=157 passes=46 cpu_work_ms=37.67 cpu_wait_ms=0.23 rep_ms=2.51 gpu_ms=10.89 drs=100% mem1_free=2069K mem2_free=213M
+# [ACNH/5S] f=2497 fps=26.4 draws=157 passes=46 cpu_work_ms=37.67 cpu_wait_ms=0.23 rep_ms=2.51 gpu_ms=10.89 drs=100% mem1_free=2069K mem2_free=213M [dep=184 max_ms=42.1] [c1_active_ms=12.40]
 ACNH_5S_RE = re.compile(
     r"\[ACNH/5S\]\s+f=(\d+)\s+fps=([\d.]+)\s+draws=([\d.]+)\s+passes=([\d.]+)\s+"
     r"cpu_work_ms=([\d.]+)\s+cpu_wait_ms=([\d.]+)\s+rep_ms=([\d.]+)\s+gpu_ms=([\d.]+)\s+"
     r"drs=(\d+)%\s+mem1_free=(\d+)K\s+mem2_free=(\d+)M"
+    r"(?:\s+dep=([\d.]+))?(?:\s+max_ms=([\d.]+))?(?:\s+c1_active_ms=([\d.]+))?"
 )
 
 # [stage] RequestChangeStage TargetStage='cDeparture' (phase=BOOT_WAIT)
@@ -202,13 +403,21 @@ STAGE_CHANGE_RE = re.compile(
     r"\[stage\]\s+RequestChangeStage\s+TargetStage='([^']*)'(?:\s+\(phase=([^)]*)\))?"
 )
 
-# [perf-hooks] f=2007 cpu_ema=62.1ms pres=1.00 draws=583 warm=0 | shd=1404/271(cuts=0) env=631/342(clamp=0) cloth=329/628 wao=143/830(cuts=0) catchup=0 prop_cull=29331/100238(shd=0)
+# [perf-hooks] f=2007 cpu_ema=62.1ms pres=1.00 draws=583 warm=0 | shd=1404/271([calc=1404/0 ]cuts=0) env=631/342(clamp=0) cloth=329/628 wao=143/830(cuts=0) [catchup=0] prop_cull=29331/100238(shd=0)
 PERF_HOOKS_RE = re.compile(
     r"\[perf-hooks\]\s+f=(\d+)\s+cpu_ema=([\d.]+)ms\s+pres=([\d.]+)\s+draws=(\d+)\s+warm=(\d+)\s*\|\s*"
-    r"shd=(\d+)/(\d+)\(cuts=(\d+)\)\s+env=(\d+)/(\d+)\(clamp=(\d+)\)\s+"
-    r"cloth=(\d+)/(\d+)\s+wao=(\d+)/(\d+)\(cuts=(\d+)\)\s+catchup=(\d+)"
+    r"shd=(\d+)/(\d+)\((?:calc=\d+/\d+\s+)?cuts=(\d+)\)\s+env=(\d+)/(\d+)\(clamp=(\d+)\)\s+"
+    r"cloth=(\d+)/(\d+)\s+wao=(\d+)/(\d+)\(cuts=(\d+)\)"
+    r"(?:\s+catchup=(\d+))?"
     r"(?:\s+prop_cull=(\d+)/(\d+)\(shd=(\d+)\))?"
 )
+
+# Hitch & stability log telemetry
+TEX2D_POOL_RE = re.compile(r"\[gx2/tex2d\]\s+frame=(\d+)\s+t2w=(\d+)")
+LRU_EVICT_RE = re.compile(r"\[gx2\]\s+LRU evicted\s+(\d+)\s+cold textures")
+GX2_RING_RE = re.compile(r"\[gx2/ring\]\s+frame=(\d+)\s+wraps=(\d+)\s+reuse_waits=(\d+)\s+wait_us=(\d+)")
+OOB_GUARD_RE = re.compile(r"\[oob-guard #(\d+)\]")
+GX2_FEAT_RE = re.compile(r"\[gx2/hw\]\s+wave_q_features:\s*(.*)")
 
 # ACNH_CPUPROF sampling profiler emitted by kernel.c:
 # [cpuprof] f=2580 samp=1134 (cpu=987[87%] wait=147[13%] rpc=0[0%] wk_avg=1.43)
@@ -240,14 +449,18 @@ PROF_PASS_RE = re.compile(
     r"\[prof/pass\]\s+rt=(\d+)\s+(\d+)x(\d+)\s+fmt=(0x[0-9a-fA-F]+)\s+dep=(\d+)\s*:\s*draws=(\d+)\s+time=([\d.]+)ms"
 )
 MEM_BEFORE_RE = re.compile(r"\[mem\]\s+before guest arena:\s+MEM2 free=(\d+)\s*MiB.*MEM1 free=(\d+)\s*MiB")
+MEM_BALLOON_RE = re.compile(
+    r"\[mem2/test\]\s+retail balloon pinned=(\d+)\s*MiB.*target=(\d+)\s*MiB"
+)
+GX2_HW_RE = re.compile(r"\[gx2/hw\]\s+real_wiiu=([01])(?:\s+\(init_mem2=(\d+)\s*MiB\))?")
 MEM_CFG_OVERRIDE_RE = re.compile(r"\[mem\]\s+acnh_mem\.cfg override:\s+arena_mb=(\d+)")
 MEM_ARENA_RE = re.compile(
     r"\[mem\]\s+guest arena:.*size=(\d+)\s*MiB.*heap_max=(\d+)\s*MiB.*MEM2 free after=(\d+)\s*MiB"
     r"(?:.*reserve=(\d+)\s*MiB(?:,\s*min=(\d+)\s*MiB)?)?"
 )
 LOADER_BUDGET_RE = re.compile(
-    r"\[loader\]\s+patched ACNH v1\.0\.0 heap budgets.*?\(total\s+(\d+)\s*MiB\s*/\s*(\d+)\s*MiB heap\):\s*"
-    r"cSys=(\d+)\s+cGfx=(\d+)\s+cRes=(\d+)\s+cSnd=(\d+)\s+cScene=(\d+)\s+cOthers=(\d+)\s*MiB"
+    r"\[loader\]\s+patched ACNH v1\.0\.0 heap budgets.*?\(total\s+([\d.]+)\s*MiB\s*/\s*([\d.]+)\s*MiB heap\):\s*"
+    r"cSys=([\d.]+)\s+cGfx=([\d.]+)\s+cRes=([\d.]+)\s+cSnd=([\d.]+)\s+cScene=([\d.]+)\s+cOthers=([\d.]+)\s*MiB"
 )
 WM_HEAP_RE = re.compile(
     r"\[wm\]\s+(AppStaticHeap|cOthers|Scene|UIStageHeap|ResUnitMgr|StaticResUnitMgr|agl::WorkHeap)\s+"
@@ -290,6 +503,10 @@ def parse_acnh_log(path: Path) -> dict:
     mem_info = {
         "initial_mem2_mib": None,
         "initial_mem1_mib": None,
+        "balloon_pinned_mib": None,
+        "balloon_target_mib": None,
+        "gx2_real_wiiu": None,
+        "gx2_init_mem2_mib": None,
         "arena_cfg_override_mib": None,
         "guest_arena_mib": None,
         "heap_max_mib": None,
@@ -303,6 +520,24 @@ def parse_acnh_log(path: Path) -> dict:
         "rpl_done_ts": None,
         "io_stats": [],
         "scene_ts": {},
+    }
+    stability_raw = {
+        "t2w_events": 0,
+        "t2w_wraps": 0,
+        "t2w_max_burst": 0,
+        "lru_evict_events": 0,
+        "lru_evict_textures": 0,
+        "lru_evict_max_batch": 0,
+        "ring_wrap_events": 0,
+        "ring_total_wraps": 0,
+        "ring_reuse_waits": 0,
+        "ring_max_wait_us": 0,
+        "ring_total_wait_us": 0,
+        "oob_guard_events": 0,
+    }
+    hw_features = {
+        "raw_le_cache": False,
+        "early_flush": False,
     }
 
     for raw_line in text.splitlines():
@@ -347,11 +582,13 @@ def parse_acnh_log(path: Path) -> dict:
                 "fps": fps,
                 "avg_ms": (1000.0 / fps) if fps > 0.0 else 0.0,
                 "min_ms": 0.0,
-                "max_ms": 0.0,
+                "max_ms": float(m5.group(13)) if m5.group(13) else 0.0,
                 "draws": float(m5.group(3)),
+                "dep_draws": float(m5.group(12)) if m5.group(12) else 0.0,
                 "passes": float(m5.group(4)),
                 "cpu_work_ms": cpu_work,
                 "cpu_wait_ms": cpu_wait,
+                "c1_active_ms": float(m5.group(14)) if m5.group(14) else None,
                 "cpu_ms": cpu_work,
                 "wait_ms": cpu_wait,
                 "rep_ms": rep_ms,
@@ -390,11 +627,58 @@ def parse_acnh_log(path: Path) -> dict:
                 "wao_run": int(mph.group(14)),
                 "wao_skip": int(mph.group(15)),
                 "wao_cuts": int(mph.group(16)),
-                "catchup": int(mph.group(17)),
+                "catchup": int(mph.group(17)) if mph.group(17) else 0,
                 "prop_culled": int(mph.group(18)) if mph.group(18) else 0,
                 "prop_tested": int(mph.group(19)) if mph.group(19) else 0,
                 "prop_shd": int(mph.group(20)) if mph.group(20) else 0,
             })
+            continue
+
+        # [gx2/tex2d] pool wraps & [gx2] LRU evictions
+        mt2w = TEX2D_POOL_RE.search(line)
+        if mt2w:
+            wraps = int(mt2w.group(2))
+            if wraps > 0:
+                stability_raw["t2w_events"] += 1
+                stability_raw["t2w_wraps"] += wraps
+                if wraps > stability_raw["t2w_max_burst"]:
+                    stability_raw["t2w_max_burst"] = wraps
+            continue
+
+        mlru = LRU_EVICT_RE.search(line)
+        if mlru:
+            ev = int(mlru.group(1))
+            stability_raw["lru_evict_events"] += 1
+            stability_raw["lru_evict_textures"] += ev
+            if ev > stability_raw["lru_evict_max_batch"]:
+                stability_raw["lru_evict_max_batch"] = ev
+            continue
+
+        mring = GX2_RING_RE.search(line)
+        if mring:
+            wraps = int(mring.group(2))
+            rwaits = int(mring.group(3))
+            wus = int(mring.group(4))
+            stability_raw["ring_wrap_events"] += 1
+            stability_raw["ring_total_wraps"] += wraps
+            stability_raw["ring_reuse_waits"] += rwaits
+            stability_raw["ring_total_wait_us"] += wus
+            if wus > stability_raw["ring_max_wait_us"]:
+                stability_raw["ring_max_wait_us"] = wus
+            continue
+
+        moob = OOB_GUARD_RE.search(line)
+        if moob:
+            stability_raw["oob_guard_events"] += 1
+            continue
+
+        mfeat = GX2_FEAT_RE.search(line)
+        if mfeat:
+            ftxt = mfeat.group(1)
+            if "raw_le_cache=1" in ftxt:
+                hw_features["raw_le_cache"] = True
+            if "early_flush=1" in ftxt:
+                hw_features["early_flush"] = True
             continue
 
         # [cpuprof] header and [cpuprof/self|pc|incl|wk]
@@ -522,6 +806,19 @@ def parse_acnh_log(path: Path) -> dict:
             mem_info["initial_mem1_mib"] = int(mmb.group(2))
             continue
 
+        mbal = MEM_BALLOON_RE.search(line)
+        if mbal:
+            mem_info["balloon_pinned_mib"] = int(mbal.group(1))
+            mem_info["balloon_target_mib"] = int(mbal.group(2))
+            continue
+
+        mhw = GX2_HW_RE.search(line)
+        if mhw:
+            mem_info["gx2_real_wiiu"] = int(mhw.group(1))
+            if mhw.group(2):
+                mem_info["gx2_init_mem2_mib"] = int(mhw.group(2))
+            continue
+
         mco = MEM_CFG_OVERRIDE_RE.search(line)
         if mco:
             mem_info["arena_cfg_override_mib"] = int(mco.group(1))
@@ -541,14 +838,14 @@ def parse_acnh_log(path: Path) -> dict:
         mlb = LOADER_BUDGET_RE.search(line)
         if mlb:
             mem_info["patched_budgets"] = {
-                "total": int(mlb.group(1)),
-                "heap_max": int(mlb.group(2)),
-                "cSys": int(mlb.group(3)),
-                "cGfx": int(mlb.group(4)),
-                "cRes": int(mlb.group(5)),
-                "cSnd": int(mlb.group(6)),
-                "cScene": int(mlb.group(7)),
-                "cOthers": int(mlb.group(8)),
+                "total": float(mlb.group(1)),
+                "heap_max": float(mlb.group(2)),
+                "cSys": float(mlb.group(3)),
+                "cGfx": float(mlb.group(4)),
+                "cRes": float(mlb.group(5)),
+                "cSnd": float(mlb.group(6)),
+                "cScene": float(mlb.group(7)),
+                "cOthers": float(mlb.group(8)),
             }
             continue
 
@@ -659,15 +956,24 @@ def parse_acnh_log(path: Path) -> dict:
             w5["h"] = int(statistics.median(fr["h"] for fr in nearby))
             w5["rt_fb"] = max(fr["rt_fb"] for fr in nearby)
             w5["pres_ms"] = statistics.median(fr["pres_ms"] for fr in nearby)
-            w5["max_ms"] = max(fr["max_ms"] for fr in nearby)
+            w5["max_ms"] = max(w5.get("max_ms", 0.0), max(fr["max_ms"] for fr in nearby))
 
-    # Real Wii U hardware detection: initial free MEM2 <= 920 MiB (855 MiB retail vs ~1014 MiB Cemu)
-    is_real_hw = (
-        mem_info["initial_mem2_mib"] is not None
-        and mem_info["initial_mem2_mib"] <= 920
-    )
+    # Real Wii U hardware detection:
+    # Prefer explicit `[gx2/hw] real_wiiu=0/1` (immune to Cemu `--retail-844m-frag` MEM2 balloon!);
+    # fall back to initial_mem2_mib <= 920 ONLY when no retail balloon was pinned.
+    has_balloon = mem_info["balloon_target_mib"] is not None
+    if mem_info["gx2_real_wiiu"] is not None:
+        is_real_hw = (mem_info["gx2_real_wiiu"] == 1)
+    else:
+        is_real_hw = (
+            not has_balloon
+            and mem_info["initial_mem2_mib"] is not None
+            and mem_info["initial_mem2_mib"] <= 920
+        )
+    is_cemu_844m_balloon = (not is_real_hw) and has_balloon
     is_cemu_712m = (
         not is_real_hw
+        and not is_cemu_844m_balloon
         and mem_info["guest_arena_mib"] is not None
         and mem_info["guest_arena_mib"] <= 740
     )
@@ -676,6 +982,7 @@ def parse_acnh_log(path: Path) -> dict:
         "path": str(path),
         "is_real_hw": is_real_hw,
         "is_cemu_712m": is_cemu_712m,
+        "is_cemu_844m_balloon": is_cemu_844m_balloon,
         "windows_5s": windows_5s,
         "frames": frames,
         "stage_events": stage_events,
@@ -688,6 +995,8 @@ def parse_acnh_log(path: Path) -> dict:
         "mem_info": mem_info,
         "heaps": heaps,
         "fs_info": fs_info,
+        "stability_raw": stability_raw,
+        "hw_features": hw_features,
     }
 
 
@@ -717,27 +1026,60 @@ def classify_window_scene(row: dict, is_real_hw: bool) -> str:
 
     # 2. Explicit stage-guided 3D classification
     if stage:
+        dep_d = row.get("dep_draws", 0.0)
         if "demolanding" in stage_l or "flyover" in stage_l:
-            return "Island Flyover (cMainFieldDemoLanding)"
+            if draws >= 150:
+                return "Island Flyover (cMainFieldDemoLanding)"
+            return "Boot/Load"
+        if "openingmovie" in stage_l:
+            # Right after RequestChangeStage('cOpeningMovie'), the last Airport window can still
+            # flush (draws >= 65 with depth-shadow draws >= 5), followed by the movie/fade
+            # (draws <= 55), followed by the 2D Title/Island selection UI (draws >= 65, dep < 5).
+            if draws >= 65 and dep_d >= 5:
+                return "3D Airport (cDeparture)"
+            if draws >= 65:
+                return "Title/Menu (2D UI)"
+            return "Boot/Load"
         if "charamake" in stage_l:
             return "3D CharaMake (cCharaMake)"
         if stage_l == "cdeparture" or "departure" in stage_l:
             # Loading fade inside cDeparture has draws <= 55 (handled above).
-            # Active 3D Airport scene has draws=65-134 steady (and initial camera-pan bursts >134).
+            # Character creation / photo sub-scene inside cDeparture has draws >= 160.
+            # Steady 3D Airport counter scene has draws=65-159.
+            if draws >= 160 and (passes >= 20 or passes == 0 or cpu_w >= 15.0):
+                return "3D CharaMake (cCharaMake)"
             if draws >= 65 and (passes >= 20 or passes == 0 or cpu_w >= 15.0):
                 return "3D Airport (cDeparture)"
             return "Boot/Load"
-        if any(k in stage_l for k in ("cfrontofairport", "mainfield", "cfield")):
-            if draws >= 65:
-                return "Playable Outdoor Island (MainField)"
-            return "Boot/Load"
-        if stage_l == "ctitle":
-            # cTitle initially fades out the 2D menu (draws ~83, cpu_work < 15 ms), then renders
-            # the live 3D outdoor island camera (draws > 300, passes > 20).
+        if "dream" in stage_l:
+            # K.K. Slider Dream sequence (cDreamTkk, draws=60-190, dep=7-35, passes=28-33)
+            # followed by Day-1 morning wakeup back onto Playable Outdoor Island (draws > 300)
+            # without emitting a new RequestChangeStage event.
             if draws > 300:
                 return "Playable Outdoor Island (MainField)"
-            if 135 <= draws <= 300 and cpu_w >= 15.0:
+            if draws >= 56 and (dep_d >= 3 or cpu_w >= 15.0):
+                return "3D Dream / Interior (cDreamTkk)"
+            return "Boot/Load"
+        if any(k in stage_l for k in ("cfrontofairport", "mainfield", "cfield")):
+            if draws >= 150 and (passes >= 14 or passes == 0):
+                return "Playable Outdoor Island (MainField)"
+            if 65 <= draws < 150 and dep_d >= 5 and passes >= 20:
+                return "3D Dream / Interior (cDreamTkk)"
+            return "Boot/Load"
+        if stage_l == "ctitle" or "title" in stage_l:
+            # cTitle initially fades out the 2D menu (draws ~83, cpu_work < 15 ms), then renders
+            # the live 3D title camera / Isabelle's Broadcast (draws >= 300). Keep separated from
+            # Playable Outdoor Island (MainField) so Broadcast & Island Walk are reported honestly.
+            if draws >= 300:
+                return "Title / Broadcast 3D (cTitle)"
+            if 135 <= draws < 300 and cpu_w >= 15.0:
                 return "3D CharaMake (cCharaMake)"
+            return "Title/Menu (2D UI)"
+        if stage_l == "cgrowup":
+            # Right after RequestChangeStage('cGrowUp'), the final cTitle 3D window can flush
+            # (draws >= 300, or 3D fade with dep >= 5), followed by 2D transition/menu windows.
+            if draws >= 300 or (draws >= 150 and dep_d >= 5):
+                return "Title / Broadcast 3D (cTitle)"
             return "Title/Menu (2D UI)"
         if stage_l == "cdatecheck":
             return "Title/Menu (2D UI)"
@@ -766,12 +1108,52 @@ def classify_window_scene(row: dict, is_real_hw: bool) -> str:
 
 
 def classify_and_filter_windows(rows: list[dict], is_real_hw: bool) -> dict[str, dict]:
-    """Group telemetry windows by ACNH scene and drop cold load/pipeline-compile spikes."""
-    groups_raw: dict[str, list[dict]] = defaultdict(list)
-    for r in rows:
-        if r.get("f", 0) <= 1 and r.get("fps", 0.0) <= 0.0:
+    """Group telemetry windows by ACNH scene and drop cold load/pipeline-compile spikes.
+
+    Also strips pre-fade Flyover tail windows that flush right after
+    `RequestChangeStage('cFrontOfAirPort')` BEFORE the internal loading valley
+    (`draws <= 100` or `passes <= 13`) — preventing Flyover frames from polluting
+    Playable Outdoor Island metrics (boot8/boot9/v26).
+    """
+    valid_rows = [r for r in rows if not (r.get("f", 0) <= 1 and r.get("fps", 0.0) <= 0.0)]
+
+    # Detect Flyover -> cFrontOfAirPort loading valley boundary so pre-valley fade-out
+    # windows stay assigned to Island Flyover instead of leaking into Playable Island.
+    pre_valley_flyover_ids: set[int] = set()
+    saw_flyover = False
+    i = 0
+    while i < len(valid_rows):
+        st = (valid_rows[i].get("stage") or "").strip().lower()
+        if "demolanding" in st or "flyover" in st:
+            saw_flyover = True
+            i += 1
             continue
-        sname = classify_window_scene(r, is_real_hw)
+        if saw_flyover and any(k in st for k in ("cfrontofairport", "mainfield", "cfield")):
+            # Scan this cFrontOfAirPort segment to see if a loading valley appears after initial draws>=150
+            seg_end = i
+            while seg_end < len(valid_rows) and (valid_rows[seg_end].get("stage") or "").strip().lower() == st:
+                seg_end += 1
+            valley_idx = None
+            for j in range(i, seg_end):
+                rj = valid_rows[j]
+                if rj["draws"] <= 100 or (rj.get("passes", 0.0) > 0 and rj.get("passes", 0.0) <= 13):
+                    valley_idx = j
+                    break
+            if valley_idx is not None and valley_idx > i:
+                for j in range(i, valley_idx):
+                    if valid_rows[j]["draws"] >= 150:
+                        pre_valley_flyover_ids.add(j)
+            saw_flyover = False
+            i = seg_end
+            continue
+        i += 1
+
+    groups_raw: dict[str, list[dict]] = defaultdict(list)
+    for idx, r in enumerate(valid_rows):
+        if idx in pre_valley_flyover_ids:
+            sname = "Island Flyover (cMainFieldDemoLanding)"
+        else:
+            sname = classify_window_scene(r, is_real_hw)
         groups_raw[sname].append(r)
 
     ordered_names = [n for n in SCENE_ORDER if n in groups_raw] + [
@@ -950,10 +1332,28 @@ def estimate_latte_gpu_analytical(
 
 
 def resolve_k_guest(calib: dict, scene_key: str, is_3d: bool) -> float:
-    """Resolve effective k_guest multiplier (CLI override or calibrated scene default)."""
+    """Resolve effective legacy k_guest multiplier (CLI override or calibrated scene default)."""
     if calib.get("k_guest") is not None:
         return float(calib["k_guest"])
-    return SCENE_K_GUEST.get(scene_key, 1.35 if is_3d else 1.25)
+    return SCENE_K_GUEST.get(scene_key, 4.20 if is_3d else 2.00)
+
+
+def resolve_k_c1_active(calib: dict, scene_key: str, is_3d: bool, hw_features: dict | None = None) -> float:
+    """Resolve effective VSync-immune c1_active_ms multiplier."""
+    if calib.get("k_guest") is not None:
+        return float(calib["k_guest"])
+    if hw_features and hw_features.get("raw_le_cache"):
+        return SCENE_K_C1_ACTIVE_RAW_LE_CACHE.get(scene_key, 2.30 if is_3d else 0.75)
+    return SCENE_K_C1_ACTIVE.get(scene_key, 2.20 if is_3d else 1.55)
+
+
+def resolve_k_rep(calib: dict, scene_key: str, is_3d: bool, hw_features: dict | None = None) -> float:
+    """Resolve effective Core 0 GX2 replay multiplier (CLI override or per-scene calibrated default)."""
+    if calib.get("k_rep") is not None:
+        return float(calib["k_rep"])
+    if hw_features and hw_features.get("raw_le_cache"):
+        return SCENE_K_REP_RAW_LE_CACHE.get(scene_key, 5.20 if is_3d else 6.20)
+    return SCENE_K_REP.get(scene_key, 13.00 if is_3d else 9.00)
 
 
 def predict_wiiu_window(
@@ -965,12 +1365,15 @@ def predict_wiiu_window(
     target_res: tuple[int, int] | None = None,
     scene_key: str = "island",
     is_real_hw: bool = False,
+    hw_features: dict | None = None,
 ) -> dict:
     """Predict Real Wii U Espresso CPU + Latte GPU + frame pacing for a warm scene window."""
     c_fps = statistics.median(r["fps"] for r in rows)
     c_avg = statistics.median(r["avg_ms"] for r in rows) if any(r.get("avg_ms", 0.0) > 0 for r in rows) else (1000.0 / c_fps if c_fps > 0 else 0.0)
     c_cpu = statistics.median(r.get("cpu_work_ms", r["cpu_ms"]) for r in rows)
     c_wait = statistics.median(r.get("cpu_wait_ms", r["wait_ms"]) for r in rows)
+    c1_act_vals = [r["c1_active_ms"] for r in rows if r.get("c1_active_ms") is not None and r["c1_active_ms"] > 0.05]
+    c_c1_active = statistics.median(c1_act_vals) if c1_act_vals else None
     c_rep = statistics.median(r["rep_ms"] for r in rows)
     c_pres = statistics.median(r.get("pres_ms", 0.0) for r in rows)
     c_gpu = statistics.median(r.get("gpu_ms", 0.0) for r in rows)
@@ -980,29 +1383,46 @@ def predict_wiiu_window(
     c_h = int(statistics.median(r.get("h", 576) for r in rows))
     c_drs = statistics.median(r["drs_pct"] for r in rows) / 100.0
 
-    # Use [ACNH/5S] draws directly when present; fallback to [prof] cnts/f draws for legacy logs
+    # Use [ACNH/5S] draws & dep_draws directly when present; fallback to [prof] cnts/f for legacy logs
     has_5s = any(r.get("source") == "ACNH/5S" for r in rows)
     cnts_draws = [r["prof_cnts"]["draws"] for r in rows if r.get("prof_cnts")]
     cnts_dep = [r["prof_cnts"]["dep_draws"] for r in rows if r.get("prof_cnts")]
+    s5_dep = [r["dep_draws"] for r in rows if r.get("dep_draws", 0.0) > 0.0]
     eff_draws = c_draws if has_5s else (statistics.median(cnts_draws) if cnts_draws else c_draws)
-    eff_dep = statistics.median(cnts_dep) if cnts_dep else float(pass_summary["shadow_draws"])
+    eff_dep = (
+        statistics.median(s5_dep) if s5_dep else
+        (statistics.median(cnts_dep) if cnts_dep else float(pass_summary["shadow_draws"]))
+    )
     begin_rp = pass_summary["begin_rp"] or (int(round(c_passes * 0.45)) if c_passes > 10 else (20 if is_3d else 4))
 
-    k_guest_eff = resolve_k_guest(calib, scene_key, is_3d)
-    k_rep_eff = float(calib["k_rep"])
+    use_c1_active = (not is_real_hw) and (c_c1_active is not None)
+    k_guest_eff = resolve_k_c1_active(calib, scene_key, is_3d, hw_features) if use_c1_active else resolve_k_guest(calib, scene_key, is_3d)
+    k_rep_eff = resolve_k_rep(calib, scene_key, is_3d, hw_features)
     ax_floor_ms = float(calib.get("ax_floor_ms", WIIU_AX_BUS_FLOOR_MS))
 
-    # 1. Espresso CPU projection (calibrated from real_wiiu_boot4..7.log):
-    # Core 1 runs lifted guest game thread (ARM64->PPC32): k_guest * cemu_cpu_work + 2.0 ms AX floor
-    # Core 0 runs native C HLE GX2 replay + present: k_rep * (cemu_rep + cemu_pres)
-    # Core 1 & Core 0 overlap across the 1-frame async FIFO ring (verified on boot4: C1=56.3ms, C0=33.3ms -> 17.8fps=56.2ms).
+    # 1. Espresso CPU projection (calibrated from real_wiiu_wave_p_v26_boot9 + boot8 vs Cemu v26/v20):
+    # - Preferred (VSync-immune): c1_active_ms * k_c1_active + 2.0 ms AX floor
+    # - Legacy (no c1_active_ms): cpu_work_ms * k_guest + 2.0 ms AX floor, with boot9 VSync-capped floor
+    # - Core 0 GX2 replay: (rep_ms + pres_ms) * SCENE_K_REP[scene]
+    c1_vsync_capped = False
     if is_real_hw:
         t_core1_guest = c_cpu
         t_core0_rep = c_rep + c_pres
     else:
-        t_core1_guest = c_cpu * k_guest_eff + ax_floor_ms
+        if use_c1_active:
+            t_core1_guest = c_c1_active * k_guest_eff + ax_floor_ms
+        else:
+            t_core1_guest = c_cpu * k_guest_eff + ax_floor_ms
+            if calib.get("k_guest") is None and is_3d and c_wait >= 18.0 and c_cpu < 8.0:
+                floor_ms = SCENE_VSYNC_CAPPED_C1_FLOOR_MS.get(scene_key)
+                if floor_ms is not None and t_core1_guest < floor_ms:
+                    t_core1_guest = floor_ms
+                    c1_vsync_capped = True
         t_core0_rep = (c_rep + c_pres) * k_rep_eff
-    t_cpu_wiiu = max(t_core1_guest, t_core0_rep)
+    # Core 0 saturation (>22 ms replay) steals Core 0's AMC/SMP helper capacity from Core 1.
+    c0_c1_coupling_ms = (0.20 * max(0.0, t_core0_rep - 22.0)) if (is_3d and not is_real_hw) else 0.0
+    t_core1_eff = t_core1_guest + c0_c1_coupling_ms
+    t_cpu_wiiu = max(t_core1_eff, t_core0_rep)
 
     # 2. Latte 550 MHz GPU projection (both Structural & Analytical at 576p/504p/432p):
     sprof = SHADER_PROFILES[shader_profile_key]
@@ -1018,26 +1438,46 @@ def predict_wiiu_window(
     gpu_anal_ms = gpu_anal["total_ms"]
     t_gpu_wiiu = c_gpu if (is_real_hw and c_gpu > 0.0) else (0.5 * (gpu_struct_ms + gpu_anal_ms))
 
-    # 3. Async 3-stage pipeline (Core 1 || Core 0 || Latte GPU) + OS/GX2 swap overhead
-    gpu_backpressure = max(0.0, t_gpu_wiiu - t_cpu_wiiu)
-    t_work = max(t_cpu_wiiu, t_gpu_wiiu) + (0.0 if is_real_hw else WIIU_FRAME_OVERHEAD_MS)
+    # 3. Async 3-stage pipeline (Core 1 || Core 0 -> Latte GPU) + OS/GX2 swap overhead.
+    # Validated directly against Real Wii U Q17/R/S (36.7-min Wave S: Airport 24.6 FPS at
+    # cpu=29.6ms/rep=15.2ms/gpu=24.4ms, CharaMake 23.0 FPS, Flyover 24.9-28.4 FPS, Island 14.7-15.2 FPS)
+    # and legacy boot9: Core 0 feeds Latte incrementally as Core 1 records passes, so Latte retirement
+    # spans ~0.95*rep + gpu with early_flush=1 (1.00*rep + gpu without early_flush), reducing real-HW
+    # pipeline FPS self-consistency MAE from 2.77 FPS down to 0.55 FPS.
+    # Also, on Real Wii U, Latte cannot retire until >= 2.3 ms after Core 0 finishes feeding it.
+    overlap_k = 0.95 if (hw_features and hw_features.get("early_flush")) else 1.00
+    t_gpu_eff = max(t_gpu_wiiu, t_core0_rep + 2.3) if is_3d else t_gpu_wiiu
+    t_gpu_finish_ms = (overlap_k * t_core0_rep + t_gpu_wiiu) if is_3d else t_gpu_wiiu
+    gpu_backpressure = max(0.0, t_gpu_finish_ms - t_cpu_wiiu)
+    if is_real_hw:
+        t_work = max(t_cpu_wiiu, t_gpu_eff, t_gpu_finish_ms)
+        if c_fps > 0.0:
+            t_work = max(t_work, 1000.0 / c_fps)
+    else:
+        t_work = max(t_cpu_wiiu, t_gpu_eff, t_gpu_finish_ms) + WIIU_FRAME_OVERHEAD_MS
 
-    # 4. Frame pacing under SwapInterval=2 (30 Hz cap) vs SwapInterval=1 (60 Hz)
+    # 4. Frame pacing under ACNH's 30 Hz soft cap:
+    #    - Uncapped (smooth 30-Hz-capped average): 1000 / max(33.333, t_work)
+    #    - Swap1Q (shipped SwapInterval=1, 60 Hz HW flip w/ 30 FPS cap): 60 / max(2, ceil(t_work / 16.6667)) -> 30/20/15/12/10 fps
+    #    - Swap2Q (strict SwapInterval=2, 30 Hz HW flip): 60 / (2 * max(1, ceil(t_work / 33.3334))) -> 30/15/10/7.5 fps
     fps_swap2_smooth = c_fps if is_real_hw else (1000.0 / max(33.333, t_work))
-    vblanks_s2 = max(2, int(math.ceil(t_work / 16.6667)))
+    vblanks_s1_cap30 = max(2, int(math.ceil(t_work / 16.6667)))
+    fps_swap1_cap30_quant = 60.0 / vblanks_s1_cap30
+    vblanks_s2 = 2 * max(1, int(math.ceil(t_work / 33.3334)))
     fps_swap2_quant = 60.0 / vblanks_s2
 
     fps_swap1_smooth = c_fps if is_real_hw else (1000.0 / max(16.667, t_work))
     vblanks_s1 = max(1, int(math.ceil(t_work / 16.6667)))
     fps_swap1_quant = 60.0 / vblanks_s1
 
-    bottleneck = "CPU (Core 1 guest)" if t_core1_guest >= max(t_core0_rep, t_gpu_wiiu) else (
+    bottleneck = "CPU (Core 1 guest)" if t_core1_eff >= max(t_core0_rep, t_gpu_finish_ms, t_gpu_eff) else (
         "CPU (Core 0 replay)" if t_core0_rep >= t_gpu_wiiu else "GPU (Latte 550 MHz)"
     )
 
     return {
         "cemu": {
             "fps": c_fps, "avg_ms": c_avg, "cpu_ms": c_cpu, "wait_ms": c_wait,
+            "c1_active_ms": c_c1_active,
             "rep_ms": c_rep, "pres_ms": c_pres, "gpu_ms": c_gpu,
             "draws": eff_draws, "passes": c_passes, "dep_draws": eff_dep,
             "begin_rp": begin_rp, "w": c_w, "h": c_h,
@@ -1048,7 +1488,10 @@ def predict_wiiu_window(
             "k_guest_eff": k_guest_eff,
             "k_rep_eff": k_rep_eff,
             "ax_floor_ms": ax_floor_ms,
-            "t_core1_guest_ms": t_core1_guest,
+            "use_c1_active": use_c1_active,
+            "c1_vsync_capped": c1_vsync_capped,
+            "t_core1_guest_ms": t_core1_eff,
+            "t_core1_base_ms": t_core1_guest,
             "t_core0_hle_ms": t_core0_rep,
             "t_core0_rep_ms": t_core0_rep,
             "t_cpu_ms": t_cpu_wiiu,
@@ -1056,9 +1499,12 @@ def predict_wiiu_window(
             "t_gpu_anal_ms": gpu_anal_ms,
             "t_gpu_anal_detail": gpu_anal,
             "t_gpu_ms": t_gpu_wiiu,
+            "t_gpu_eff_ms": t_gpu_eff,
+            "t_gpu_finish_ms": t_gpu_finish_ms,
             "gpu_backpressure_ms": gpu_backpressure,
             "t_work_ms": t_work,
             "fps_swap2_smooth": fps_swap2_smooth,
+            "fps_swap1_cap30_quant": fps_swap1_cap30_quant,
             "fps_swap2_quant": fps_swap2_quant,
             "fps_swap1_smooth": fps_swap1_smooth,
             "fps_swap1_quant": fps_swap1_quant,
@@ -1068,26 +1514,31 @@ def predict_wiiu_window(
 
 
 def _sim_main_wiiu_arena(free_before_mib: int, reserve_mib: int, reserve_min_mib: int) -> dict:
-    """Mirror runtime/core/main_wiiu.c allocate_guest_arena() & loader.c retail-adaptive heap sizing."""
-    fixed_prefix = 50      # HEAP_BASE (0x06400000) - GUEST_LO (0x03200000)
-    vpool_mib = 2          # VPOOL_SIZE
-    guest_size = 838       # GUEST_SIZE
-    ideal_min_arena = fixed_prefix + vpool_mib + 684  # 736 MiB (matches retail main_wiiu.c)
+    """Mirror runtime/core/main_wiiu.c allocate_guest_arena() & specs/memory_budget.toml."""
+    fixed_prefix = int(_MEM_BUDGET["fixed_prefix_mib"])          # 50 MiB
+    vpool_mib = int(_MEM_BUDGET["vpool_mib"])                    # 2 MiB
+    guest_size = int(_MEM_BUDGET["cemu_guest_size_mib"])         # 838 MiB
+    ideal_min_arena = int(_MEM_BUDGET["retail_guest_size_mib"])  # 736 MiB (50 + 2 + 684)
+    retail_thresh = int(_MEM_BUDGET["retail_threshold_mib"])     # 750 MiB
     target = guest_size
     if free_before_mib > reserve_mib and target > free_before_mib - reserve_mib:
         target = (free_before_mib - reserve_mib) & ~3
         if target < ideal_min_arena and free_before_mib >= ideal_min_arena + reserve_min_mib:
             target = ideal_min_arena
     heap_max = max(0, (target - fixed_prefix - vpool_mib) & ~1)
-    # Retail mode (heap_max < 750 MiB): 4 MiB compact malloc + 6 MiB SystemManagers = 10 MiB overhead.
-    # Cemu 838M mode (heap_max >= 750 MiB): 6 MiB malloc + 2 MiB reserve = 8 MiB.
-    root_overhead = 10 if heap_max < 750 else 8
+    # Root overhead from specs/memory_budget.toml [root_overhead] (8 MiB both retail & Cemu: 6M+2M / 2M+6M).
+    root_overhead = (
+        _MEM_BUDGET["root_overhead_retail_mib"]
+        if heap_max < retail_thresh
+        else _MEM_BUDGET["root_overhead_cemu_mib"]
+    )
     max_total = max(0, heap_max - root_overhead)
     non_arena_budget = max(0, free_before_mib - target)
     return {
         "free_before_mib": free_before_mib,
         "arena_mib": target,
         "heap_max_mib": heap_max,
+        "root_overhead_mib": root_overhead,
         "max_total_mib": max_total,
         "non_arena_budget_mib": non_arena_budget,
     }
@@ -1098,17 +1549,16 @@ def _sim_main_wiiu_arena(free_before_mib: int, reserve_mib: int, reserve_min_mib
 RETAIL_APP_STATIC_TRIM_MIB = 48.75
 
 
-def _sim_loader_cothers(max_total_mib: int, base_budgets: dict | None, heap_max_mib: int | None = None) -> dict:
-    """Mirror runtime/core/loader.c retail-adaptive heap budgets [96, 59, 65, 19, 106, 305] (650/660 MiB)."""
-    retail_mode = (heap_max_mib is not None and heap_max_mib < 750) or (heap_max_mib is None and max_total_mib < 740)
+def _sim_loader_cothers(max_total_mib: int | float, base_budgets: dict | None, heap_max_mib: int | None = None) -> dict:
+    """Mirror runtime/core/loader.c retail-adaptive heap budgets synced from specs/memory_budget.toml."""
+    retail_thresh = int(_MEM_BUDGET["retail_threshold_mib"])
+    retail_mode = (heap_max_mib is not None and heap_max_mib < retail_thresh) or (heap_max_mib is None and max_total_mib < (retail_thresh - 10))
     if retail_mode:
-        # Matches loader.c patch_acnh_v100_heap_budgets() retail-adaptive table (sum of 5 siblings = 345 MiB):
-        # cSys=96, cGfx=59, cRes=65, cSnd=19, cScene=106, cOthers=max_total-345 (305M on 650/660M retail)
         fixed5 = list(RETAIL_HEAP_TABLE[:5])
-        cothers = max(RETAIL_HEAP_TABLE[5], max_total_mib - sum(fixed5))
+        cothers = max(RETAIL_HEAP_TABLE[5], round(max_total_mib - sum(fixed5), 2))
         b = fixed5 + [cothers]
-        cothers_floor = 294
-        app_reserve = 1
+        cothers_floor = _MEM_BUDGET["cothers_floor_retail_mib"]
+        app_reserve = float(_MEM_BUDGET["app_static_reserve_retail_mib"])
     elif base_budgets:
         b = [
             base_budgets["cSys"],
@@ -1118,28 +1568,30 @@ def _sim_loader_cothers(max_total_mib: int, base_budgets: dict | None, heap_max_
             base_budgets["cScene"],
             base_budgets["cOthers"],
         ]
-        cothers_floor = 256
-        app_reserve = 4
+        cothers_floor = _MEM_BUDGET["cothers_floor_cemu_mib"]
+        app_reserve = float(_MEM_BUDGET["app_static_reserve_cemu_mib"])
     else:
-        b = [117, 102, 68, 19, 122, 350]
-        cothers_floor = 256
-        app_reserve = 4
+        b = list(CEMU_HEAP_TABLE)
+        cothers_floor = _MEM_BUDGET["cothers_floor_cemu_mib"]
+        app_reserve = float(_MEM_BUDGET["app_static_reserve_cemu_mib"])
 
-    total = sum(b)
+    total = round(sum(b), 2)
     scaled_all = False
     if total > max_total_mib > 0:
-        shortfall = total - max_total_mib
+        shortfall = round(total - max_total_mib, 2)
         if b[5] > cothers_floor:
-            cut = min(shortfall, b[5] - cothers_floor)
-            b[5] -= cut
-            total -= cut
+            cut = min(shortfall, round(b[5] - cothers_floor, 2))
+            b[5] = round(b[5] - cut, 2)
+            total = round(total - cut, 2)
         if total > max_total_mib:
             scaled_all = True
-            b = [int(x * max_total_mib // total) for x in b]
-            total = sum(b)
+            b = [round(x * max_total_mib / total, 2) for x in b]
+            total = round(sum(b), 2)
+    b = [int(x) if float(x).is_integer() else round(float(x), 2) for x in b]
+    total_clean = int(total) if float(total).is_integer() else round(float(total), 2)
     return {
         "retail_mode": retail_mode,
-        "total_mib": total,
+        "total_mib": total_clean,
         "table": list(b),
         "cSys": b[0],
         "cGfx": b[1],
@@ -1147,7 +1599,7 @@ def _sim_loader_cothers(max_total_mib: int, base_budgets: dict | None, heap_max_
         "cSnd": b[3],
         "cScene": b[4],
         "cOthers": b[5],
-        "app_static_mib": max(0, b[5] - app_reserve),
+        "app_static_mib": round(max(0.0, float(b[5]) - app_reserve), 2),
         "scaled_all": scaled_all,
     }
 
@@ -1163,6 +1615,7 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
     all_samples = windows_5s or frames
     is_hw = parsed["is_real_hw"]
     is_cemu_712m = parsed["is_cemu_712m"]
+    is_cemu_844m = parsed.get("is_cemu_844m_balloon", False)
 
     m2_vals = [f["m2_free_mb"] for f in (windows_5s + frames) if f.get("m2_free_mb", 0) > 0]
     m1_vals = [f["m1_free_kb"] for f in (windows_5s + frames) if f.get("m1_free_kb", 0) > 0]
@@ -1185,27 +1638,33 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
     retail_cache_cap_delta = 0.0 if is_hw else 11.0
     non_arena_est_retail = max(0.0, non_arena_used_raw - retail_cache_cap_delta)
 
-    # Dynamic guest_arena sizing on real retail Wii U (855 MiB measured, 850 MiB Aroma worst-case)
-    reserve_mib = mem["reserve_mib"] if mem["reserve_mib"] is not None else 148
-    reserve_min_mib = mem["reserve_min_mib"] if mem["reserve_min_mib"] is not None else 136
+    # Dynamic guest_arena sizing on real retail Wii U (855 MiB measured, 844 MiB Aroma floor)
+    reserve_mib = mem["reserve_mib"] if mem["reserve_mib"] is not None else int(_MEM_BUDGET["mem2_non_arena_ideal_mib"])
+    reserve_min_mib = mem["reserve_min_mib"] if mem["reserve_min_mib"] is not None else int(_MEM_BUDGET["mem2_non_arena_min_mib"])
     retail_855 = _sim_main_wiiu_arena(int(WIIU_REAL_USABLE_MEM2_MIB), reserve_mib, reserve_min_mib)
-    retail_850 = _sim_main_wiiu_arena(int(WIIU_AROMA_MEM2_MIB), reserve_mib, reserve_min_mib)
+    retail_844 = _sim_main_wiiu_arena(int(WIIU_AROMA_MEM2_MIB), reserve_mib, reserve_min_mib)
 
     if is_hw:
         retail_non_arena_free_855 = float(min_m2_free)
-        retail_non_arena_free_850 = float(min_m2_free) - 5.0
+        aroma_delta = max(0.0, float(init_m2) - WIIU_AROMA_MEM2_MIB)
+        retail_non_arena_free_844 = float(min_m2_free) - aroma_delta
         mem2_formula = "measured on real Wii U hardware"
+    elif is_cemu_844m:
+        bal_target = float(mem["balloon_target_mib"])
+        retail_non_arena_free_844 = float(min_m2_free) - (bal_target - WIIU_AROMA_MEM2_MIB)
+        retail_non_arena_free_855 = retail_non_arena_free_844 + (WIIU_REAL_USABLE_MEM2_MIB - WIIU_AROMA_MEM2_MIB)
+        mem2_formula = f"measured directly on Cemu retail-{int(bal_target)}M balloon ({min_m2_free}M Aroma / +11M retail 855M)"
     elif is_cemu_712m:
-        # Calibrated direct Cemu Retail-712M -> Real Wii U formula from real_wiiu_boot4..7.log:
+        # Calibrated direct Cemu Retail -> Real Wii U formula from real_wiiu_boot4..7.log:
         #   retail 855M: real_wiiu_m2_free = cemu_712m_m2_free - 148 MiB
-        #   Aroma  850M: real_wiiu_m2_free = cemu_712m_m2_free - 153 MiB
+        #   Aroma  844M: real_wiiu_m2_free = cemu_712m_m2_free - 159 MiB
         retail_non_arena_free_855 = float(min_m2_free - CEMU_712M_TO_RETAIL_855_DELTA)
-        retail_non_arena_free_850 = float(min_m2_free - CEMU_712M_TO_AROMA_850_DELTA)
-        mem2_formula = f"cemu_712m ({min_m2_free}M) - {CEMU_712M_TO_RETAIL_855_DELTA}M (855M) / -{CEMU_712M_TO_AROMA_850_DELTA}M (850M)"
+        retail_non_arena_free_844 = float(min_m2_free - CEMU_712M_TO_AROMA_844_DELTA)
+        mem2_formula = f"cemu_retail ({min_m2_free}M) - {CEMU_712M_TO_RETAIL_855_DELTA}M (855M) / -{CEMU_712M_TO_AROMA_844_DELTA}M (844M)"
     else:
         retail_non_arena_free_855 = float(retail_855["non_arena_budget_mib"]) - non_arena_est_retail
-        retail_non_arena_free_850 = float(retail_850["non_arena_budget_mib"]) - non_arena_est_retail
-        mem2_formula = "dynamic non-arena projection (legacy >712M Cemu arena)"
+        retail_non_arena_free_844 = float(retail_844["non_arena_budget_mib"]) - non_arena_est_retail
+        mem2_formula = "dynamic non-arena projection (legacy >736M Cemu arena)"
 
     if retail_non_arena_free_855 < 0:
         mem2_status = (
@@ -1218,17 +1677,17 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
     else:
         mem2_status = f"SAFE ({retail_non_arena_free_855:+.0f} MiB free on 855M retail)"
 
-    # Retail Guest Heap / cOthers check: [96, 59, 65, 19, 106, 305] (650 / 660 MiB)
+    # Retail Guest Heap / cOthers check synced from specs/memory_budget.toml
     wm_peaks = mem.get("wm_peaks", {})
     wm_app_used = wm_peaks.get("AppStaticHeap", {}).get("used_mib")
     wm_cothers_used = wm_peaks.get("cOthers", {}).get("used_mib")
     retail_heaps_855 = _sim_loader_cothers(retail_855["max_total_mib"], mem.get("patched_budgets"), retail_855["heap_max_mib"])
-    retail_heaps_850 = _sim_loader_cothers(retail_850["max_total_mib"], mem.get("patched_budgets"), retail_850["heap_max_mib"])
+    retail_heaps_844 = _sim_loader_cothers(retail_844["max_total_mib"], mem.get("patched_budgets"), retail_844["heap_max_mib"])
 
-    log_heap_max = mem.get("heap_max_mib") or (660 if (is_hw or is_cemu_712m) else 786)
+    log_heap_max = mem.get("heap_max_mib") or (int(_MEM_BUDGET["retail_heap_max_mib"]) if (is_hw or is_cemu_712m) else 786)
     projected_retail_app_used = None
     if wm_app_used is not None:
-        if not is_hw and log_heap_max >= 750 and retail_heaps_855["retail_mode"]:
+        if not is_hw and log_heap_max >= int(_MEM_BUDGET["retail_threshold_mib"]) and retail_heaps_855["retail_mode"]:
             projected_retail_app_used = round(max(0.0, wm_app_used - RETAIL_APP_STATIC_TRIM_MIB), 1)
         else:
             projected_retail_app_used = round(wm_app_used, 1)
@@ -1236,6 +1695,7 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
     table_str = f"{retail_heaps_855['table']} ({retail_heaps_855['total_mib']}/{retail_855['heap_max_mib']} MiB)"
     cothers_starved = False
     cothers_deficit_mib = 0.0
+    cothers_floor_mib = _MEM_BUDGET["cothers_floor_retail_mib"]
     if projected_retail_app_used is not None and retail_heaps_855["app_static_mib"] < projected_retail_app_used:
         cothers_starved = True
         cothers_deficit_mib = round(projected_retail_app_used - retail_heaps_855["app_static_mib"], 1)
@@ -1245,17 +1705,17 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
         )
     elif retail_heaps_855["scaled_all"]:
         cothers_starved = True
-        cothers_deficit_mib = float(max(0, 294 - retail_heaps_855["cOthers"]))
+        cothers_deficit_mib = float(max(0, cothers_floor_mib - retail_heaps_855["cOthers"]))
         cothers_status = f"SCALED ALL 6 HEAPS: table={table_str}"
     elif projected_retail_app_used is not None:
         surplus_855 = retail_heaps_855["app_static_mib"] - projected_retail_app_used
-        surplus_850 = retail_heaps_850["app_static_mib"] - projected_retail_app_used
+        surplus_844 = retail_heaps_844["app_static_mib"] - projected_retail_app_used
         cothers_status = (
             f"OK (table {table_str} | 855M AppStatic={retail_heaps_855['app_static_mib']}M vs "
-            f"{projected_retail_app_used:.1f}M [{surplus_855:+.1f}M]; Aroma 850M [{surplus_850:+.1f}M])"
+            f"{projected_retail_app_used:.1f}M [{surplus_855:+.1f}M]; Aroma 844M [{surplus_844:+.1f}M])"
         )
     else:
-        cothers_status = f"OK (retail table {table_str}, cOthers={retail_heaps_855['cOthers']}M >= 294M floor)"
+        cothers_status = f"OK (retail table {table_str}, cOthers={retail_heaps_855['cOthers']}M >= {cothers_floor_mib}M floor)"
 
     # Component-based Real-Wii-U Loading Time Model (calibrated from real_wiiu_boot4..7.log IOS-FS: 5.4-7.6 MB/s, ~10 ms/rd)
     t_rpl_done = fs_info.get("rpl_done_ts") or 1.57
@@ -1475,7 +1935,7 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
         "reserve_mib": reserve_mib,
         "reserve_min_mib": reserve_min_mib,
         "retail_855": retail_855,
-        "retail_850": retail_850,
+        "retail_844": retail_844,
         "retail_heaps_855": retail_heaps_855,
         "retail_heap_table": retail_heaps_855["table"],
         "wm_app_static_used_mib": wm_app_used,
@@ -1484,7 +1944,7 @@ def analyze_memory_and_loading(parsed: dict, calib: dict | None = None) -> dict:
         "cothers_deficit_mib": cothers_deficit_mib,
         "cothers_status": cothers_status,
         "real_wiiu_min_m2_free_mib": round(retail_non_arena_free_855, 1),
-        "real_wiiu_aroma_850_m2_free_mib": round(retail_non_arena_free_850, 1),
+        "real_wiiu_aroma_844_m2_free_mib": round(retail_non_arena_free_844, 1),
         "naive_static_delta_mib": round(naive_static_delta, 1),
         "mem2_status": mem2_status,
         "min_m1_free_kib": min_m1_free_kb,
@@ -1571,6 +2031,98 @@ def summarize_perf_hooks_for_rows(rows: list[dict]) -> dict | None:
     }
 
 
+def _percentile(vals: list[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    k = (len(s) - 1) * (pct / 100.0)
+    lo = int(math.floor(k))
+    hi = min(len(s) - 1, int(math.ceil(k)))
+    if lo == hi:
+        return s[lo]
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def analyze_hitches_and_stability(parsed: dict, groups: dict, mem_load: dict) -> dict:
+    """Audit raw (unfiltered) 3D frame-time hitches, freezes, tex2d_pool stalls, and LRU evictions."""
+    sr = parsed.get("stability_raw") or {}
+    all_3d_max: list[float] = []
+    per_scene: dict[str, dict] = {}
+    for gname, gdata in groups.items():
+        if not gdata.get("is_3d"):
+            continue
+        raw_rows = gdata.get("raw") or []
+        peaks = [float(r["max_ms"]) for r in raw_rows if r.get("max_ms", 0.0) > 0.0]
+        if not peaks:
+            peaks = [float(r["avg_ms"]) for r in raw_rows if r.get("avg_ms", 0.0) > 0.0]
+        all_3d_max.extend(peaks)
+        per_scene[gname] = {
+            "windows": len(raw_rows),
+            "p50_max_ms": round(_percentile(peaks, 50.0), 1),
+            "p95_max_ms": round(_percentile(peaks, 95.0), 1),
+            "worst_ms": round(max(peaks), 1) if peaks else 0.0,
+            "hitch_60ms": sum(1 for x in peaks if x >= 60.0),
+            "freeze_250ms": sum(1 for x in peaks if x >= 250.0),
+        }
+
+    return {
+        "windows_3d": len(all_3d_max),
+        "p50_max_ms": round(_percentile(all_3d_max, 50.0), 1),
+        "p95_max_ms": round(_percentile(all_3d_max, 95.0), 1),
+        "worst_hitch_ms": round(max(all_3d_max), 1) if all_3d_max else 0.0,
+        "hitch_60ms_windows": sum(1 for x in all_3d_max if x >= 60.0),
+        "freeze_250ms_windows": sum(1 for x in all_3d_max if x >= 250.0),
+        "t2w_wraps": int(sr.get("t2w_wraps", 0)),
+        "t2w_events": int(sr.get("t2w_events", 0)),
+        "t2w_max_burst": int(sr.get("t2w_max_burst", 0)),
+        "lru_evict_events": int(sr.get("lru_evict_events", 0)),
+        "lru_evict_textures": int(sr.get("lru_evict_textures", 0)),
+        "lru_evict_max_batch": int(sr.get("lru_evict_max_batch", 0)),
+        "ring_wrap_events": int(sr.get("ring_wrap_events", 0)),
+        "ring_total_wraps": int(sr.get("ring_total_wraps", 0)),
+        "ring_reuse_waits": int(sr.get("ring_reuse_waits", 0)),
+        "ring_max_wait_us": int(sr.get("ring_max_wait_us", 0)),
+        "oob_guard_events": int(sr.get("oob_guard_events", 0)),
+        "rt_fb": int(mem_load.get("max_mem2_rt_fallbacks", 0)),
+        "per_scene": per_scene,
+    }
+
+
+def print_hitch_audit(stab: dict):
+    """Print the [Hitch & Freeze Stability Audit] block (never hides raw spikes!)."""
+    print("\n  [Hitch & Freeze Stability Audit (Unfiltered 3D Windows)]")
+    if stab["windows_3d"] > 0:
+        print(
+            f"    - 3D Peak Frame : p50={stab['p50_max_ms']:.1f}ms | p95={stab['p95_max_ms']:.1f}ms | "
+            f"worst={stab['worst_hitch_ms']:.1f}ms | hitches(>=60ms)={stab['hitch_60ms_windows']}/{stab['windows_3d']} | "
+            f"freezes(>=250ms)={stab['freeze_250ms_windows']}/{stab['windows_3d']}"
+        )
+    else:
+        print("    - 3D Peak Frame : no 3D windows captured")
+    t2w_tag = "PASS (0 GPU stalls)" if stab["t2w_wraps"] == 0 else f"WARN ({stab['t2w_wraps']} GPU wait-ts stalls, max_burst={stab['t2w_max_burst']})"
+    ring_tag = (
+        "PASS (0 ring stalls)" if stab.get("ring_reuse_waits", 0) == 0
+        else f"FAIL ({stab['ring_reuse_waits']} reuse_waits, max={stab['ring_max_wait_us']/1000.0:.1f}ms)"
+    )
+    oob_tag = "0" if stab.get("oob_guard_events", 0) == 0 else f"{stab['oob_guard_events']} WARN"
+    print(
+        f"    - Pool/LRU/RT   : tex2d_pool wraps t2w={stab['t2w_wraps']} [{t2w_tag}] | "
+        f"LRU evicts={stab['lru_evict_events']} ({stab['lru_evict_textures']} tex, max_batch={stab['lru_evict_max_batch']}) | "
+        f"RT fallbacks fb={stab['rt_fb']}"
+    )
+    print(
+        f"    - Ring/OOB      : ubo_ring wraps={stab.get('ring_total_wraps', 0)} [{ring_tag}] | "
+        f"oob-guard={oob_tag}"
+    )
+    for gname, sd in stab.get("per_scene", {}).items():
+        print(
+            f"        * {gname:38s}: p50={sd['p50_max_ms']:5.1f}ms p95={sd['p95_max_ms']:6.1f}ms "
+            f"worst={sd['worst_ms']:6.1f}ms (>=60ms:{sd['hitch_60ms']}/{sd['windows']}, >=250ms:{sd['freeze_250ms']}/{sd['windows']})"
+        )
+
+
 # ---------------------------------------------------------------------------
 # --gate-30fps Real Wii U 30-FPS Pass/Fail Gate
 # ---------------------------------------------------------------------------
@@ -1585,8 +2137,9 @@ def evaluate_gate_30fps(
     source_tag = "ACNH/5S" if parsed["windows_5s"] else "ACNH GX2"
     groups = classify_and_filter_windows(primary_rows, parsed["is_real_hw"])
     mem_load = analyze_memory_and_loading(parsed, calib)
+    stability = analyze_hitches_and_stability(parsed, groups, mem_load)
 
-    k_rep = float(calib["k_rep"])
+    hw_features = parsed.get("hw_features") or {}
     ax_floor = float(calib.get("ax_floor_ms", WIIU_AX_BUS_FLOOR_MS))
     sprof_key = "optimized" if shader_profile == "both" else shader_profile
 
@@ -1607,6 +2160,7 @@ def evaluate_gate_30fps(
             target_res=(1024, 576),
             scene_key=scene_key,
             is_real_hw=parsed["is_real_hw"],
+            hw_features=hw_features,
         )
         c = pred["cemu"]
         w = pred["wiiu"]
@@ -1614,17 +2168,19 @@ def evaluate_gate_30fps(
         c1_limit = meta["gate_core1_ms"]
         c0_limit = meta["gate_core0_ms"]
         gpu_limit = meta["gate_gpu_ms"]
+        work_limit = meta.get("gate_work_ms", 31.5)
         fps_limit = meta["gate_fps"]
 
         cemu_cpu_ceil = (c1_limit - ax_floor) / w["k_guest_eff"]
-        cemu_rep_ceil = c0_limit / k_rep
+        cemu_rep_ceil = c0_limit / w["k_rep_eff"]
 
         pass_c1 = w["t_core1_guest_ms"] <= c1_limit
         pass_c0 = w["t_core0_rep_ms"] <= c0_limit
         pass_gpu = w["t_gpu_ms"] <= gpu_limit
-        pass_fps = w["fps_swap2_smooth"] >= fps_limit
+        pass_work = w["t_work_ms"] <= work_limit
+        pass_fps = (w["fps_swap2_quant"] >= fps_limit) and (w["fps_swap2_smooth"] >= fps_limit)
 
-        scene_pass = pass_c1 and pass_c0 and pass_gpu and pass_fps
+        scene_pass = pass_c1 and pass_c0 and pass_gpu and pass_work and pass_fps
         if is_3d:
             has_3d_scene = True
             if not scene_pass:
@@ -1637,8 +2193,10 @@ def evaluate_gate_30fps(
             fails.append(f"C0(+{w['t_core0_rep_ms'] - c0_limit:.1f}ms)")
         if not pass_gpu:
             fails.append(f"GPU(+{w['t_gpu_ms'] - gpu_limit:.1f}ms)")
+        if not pass_work:
+            fails.append(f"WORK({w['t_work_ms']:.1f}>{work_limit:.1f}ms)")
         if not pass_fps and not fails:
-            fails.append(f"FPS({w['fps_swap2_smooth']:.1f}<{fps_limit:.1f})")
+            fails.append(f"FPS_Q({w['fps_swap2_quant']:.1f}<{fps_limit:.1f})")
 
         scene_results.append({
             "scene": gname,
@@ -1653,6 +2211,7 @@ def evaluate_gate_30fps(
                 "core1_ms": c1_limit,
                 "core0_ms": c0_limit,
                 "gpu_ms": gpu_limit,
+                "work_ms": work_limit,
                 "fps": fps_limit,
                 "cemu_cpu_ceil_ms": round(cemu_cpu_ceil, 1),
                 "cemu_rep_ceil_ms": round(cemu_rep_ceil, 2),
@@ -1661,6 +2220,7 @@ def evaluate_gate_30fps(
                 "core1": pass_c1,
                 "core0": pass_c0,
                 "gpu": pass_gpu,
+                "work": pass_work,
                 "fps": pass_fps,
             },
             "pass": scene_pass,
@@ -1669,29 +2229,37 @@ def evaluate_gate_30fps(
             "perf_hooks": summarize_perf_hooks_for_rows(warm) if is_3d else None,
         })
 
-    # Memory gates: Retail 855M >= 25 MiB, Aroma 850M >= 20 MiB, MEM1 >= 512 KiB
+    # Memory gates: Retail 855M >= 25 MiB, Aroma 844M >= 14 MiB, MEM1 >= 512 KiB
     mem2_855_pass = mem_load["real_wiiu_min_m2_free_mib"] >= 25.0
-    mem2_850_pass = mem_load["real_wiiu_aroma_850_m2_free_mib"] >= 20.0
+    mem2_844_pass = mem_load["real_wiiu_aroma_844_m2_free_mib"] >= 14.0
     mem1_pass = mem_load["min_m1_free_kib"] >= 512
-    mem_pass = mem2_855_pass and mem2_850_pass and mem1_pass
+    mem_pass = mem2_855_pass and mem2_844_pass and mem1_pass
+    ring_pass = (stability.get("ring_reuse_waits", 0) == 0)
+    t2w_pass = (stability.get("t2w_wraps", 0) == 0)
 
-    overall_pass = has_3d_scene and (not any_3d_fail) and mem_pass
+    overall_pass = has_3d_scene and (not any_3d_fail) and mem_pass and ring_pass and t2w_pass
     return {
         "path": str(path),
         "source": source_tag,
         "is_real_hw": parsed["is_real_hw"],
         "is_cemu_712m": parsed["is_cemu_712m"],
+        "is_cemu_844m_balloon": parsed.get("is_cemu_844m_balloon", False),
+        "hw_features": hw_features,
         "shader_profile": sprof_key,
-        "k_rep": k_rep,
+        "k_rep": calib.get("k_rep"),
+        "k_gpu_scale": float(calib["k_gpu_scale"]),
         "ax_floor_ms": ax_floor,
         "stage_events": parsed["stage_events"],
         "scenes": scene_results,
         "mem_and_load": mem_load,
+        "stability": stability,
         "mem_checks": {
             "retail_855_pass": mem2_855_pass,
-            "aroma_850_pass": mem2_850_pass,
+            "aroma_844_pass": mem2_844_pass,
             "mem1_pass": mem1_pass,
-            "pass": mem_pass,
+            "ring_pass": ring_pass,
+            "t2w_pass": t2w_pass,
+            "pass": mem_pass and ring_pass and t2w_pass,
         },
         "overall_pass": overall_pass,
     }
@@ -1702,17 +2270,27 @@ def print_gate_30fps(res: dict):
     p = Path(res["path"])
     mode = (
         "REAL WII U HARDWARE" if res["is_real_hw"] else
+        "CEMU RETAIL-844M-FRAG -> REAL WII U" if res.get("is_cemu_844m_balloon") else
         "CEMU 2.6 RETAIL-712M -> REAL WII U" if res["is_cemu_712m"] else
         "CEMU -> REAL WII U"
     )
     ml = res["mem_and_load"]
     mc = res["mem_checks"]
 
+    hf = res.get("hw_features") or {}
+    c1_tbl = SCENE_K_C1_ACTIVE_RAW_LE_CACHE if hf.get("raw_le_cache") else SCENE_K_C1_ACTIVE
+    rep_tbl = SCENE_K_REP_RAW_LE_CACHE if hf.get("raw_le_cache") else SCENE_K_REP
+    cal_tag = "Wave Q17/R/S raw_le_cache" if hf.get("raw_le_cache") else "real_wiiu_wave_p_v26_boot9 + boot8"
+    k_rep_str = (
+        f"{res['k_rep']:.2f}x(override)" if res.get("k_rep") is not None else
+        f"{rep_tbl['airport']:.2f}/{rep_tbl['charamake']:.1f}/{rep_tbl['flyover']:.1f}/{rep_tbl['island']:.1f}x"
+        f"({'raw_le_cache' if hf.get('raw_le_cache') else 'boot9'})"
+    )
     print("=" * 118)
     print(f"REAL WII U 30-FPS PASS/FAIL GATE | {p.name} ({mode} | telemetry={res['source']})")
     print(
-        f"  Calibration (real_wiiu_boot4..7): k_guest=1.25x(Airport/Chara)/1.35x(Island)/1.40x(Flyover) "
-        f"+ {res['ax_floor_ms']:.1f}ms AX floor | k_rep={res['k_rep']:.2f}x | GPU={res['shader_profile']} @576p"
+        f"  Calibration ({cal_tag}): c1_active={c1_tbl['airport']:.2f}/{c1_tbl['charamake']:.2f}/{c1_tbl['flyover']:.2f}/{c1_tbl['island']:.2f}x "
+        f"+ {res['ax_floor_ms']:.1f}ms AX | k_rep={k_rep_str} | k_gpu={res['k_gpu_scale']:.2f}x ({res['shader_profile']} @576p)"
     )
     if res["stage_events"]:
         st_str = " -> ".join(f"{e['stage']}@{e['ts']:.1f}s" for e in res["stage_events"])
@@ -1722,42 +2300,47 @@ def print_gate_30fps(res: dict):
     hdr = (
         f"{'Scene':38s} {'N':>4s} | {'Cemu cpu/rep/drw':>17s} | "
         f"{'Core1':>7s} {'Core0':>7s} {'Latte':>7s} {'Work':>7s} | "
-        f"{'Proj FPS':>9s} | {'Gate':>4s}  {'Details'}"
+        f"{'Proj FPS (S1Q/S2Q)':>18s} | {'Gate':>4s}  {'Details'}"
     )
     print(hdr)
-    print("-" * 118)
+    print("-" * 127)
 
     for sc in res["scenes"]:
         c = sc["cemu"]
         w = sc["wiiu"]
         th = sc["thresholds"]
         n_str = f"{sc['warm_count']}/{sc['raw_count']}"
-        cemu_str = f"{c['cpu_ms']:5.1f}/{c['rep_ms']:4.1f}/{c['draws']:4.0f}"
-        fps_str = f"{w['fps_swap2_smooth']:4.1f}({w['fps_swap2_quant']:4.1f})"
+        cpu_disp = c["c1_active_ms"] if w.get("use_c1_active") else c["cpu_ms"]
+        cemu_str = f"{cpu_disp:5.1f}/{c['rep_ms']:4.1f}/{c['draws']:4.0f}"
+        fps_str = f"{w['fps_swap2_smooth']:4.1f}({w['fps_swap1_cap30_quant']:4.1f}/{w['fps_swap2_quant']:4.1f})"
         gate_str = "PASS" if sc["pass"] else "FAIL"
         if sc["pass"]:
             detail = f"OK ({w['bottleneck']})"
         else:
             detail = ", ".join(sc["fail_reasons"]) + f" | ceil cpu<={th['cemu_cpu_ceil_ms']:.1f} rep<={th['cemu_rep_ceil_ms']:.2f}"
+        if w.get("use_c1_active"):
+            detail += " [c1_act]"
+        elif w.get("c1_vsync_capped"):
+            detail += " [VSync-capped C1 floor]"
         tag_3d = "*" if sc["is_3d"] else " "
         print(
             f"{tag_3d}{sc['scene']:37s} {n_str:>4s} | {cemu_str:>17s} | "
             f"{w['t_core1_guest_ms']:6.1f}m {w['t_core0_rep_ms']:6.1f}m {w['t_gpu_ms']:6.1f}m {w['t_work_ms']:6.1f}m | "
-            f"{fps_str:>9s} | {gate_str:>4s}  {detail}"
+            f"{fps_str:>18s} | {gate_str:>4s}  {detail}"
         )
 
-    print("-" * 118)
-    print("  (* = 3D scene evaluated for Overall 30-FPS Gate; Proj FPS = Swap2 smooth (VSync2 quantized); ceilings: C1<=30.0m, C0<=30.0m, GPU<=28.0m)")
+    print("-" * 127)
+    print("  (* = 3D scene evaluated for Overall 30-FPS Gate; Proj FPS = Uncapped 30Hz-cap smooth (Swap1Q 60Hz / Swap2Q 30Hz quantized, 30.0 required); ceilings: C1<=29.5m, C0<=24.0m, GPU<=26.0m, Work<=31.5m)")
 
     # Memory & Retail Heap Gate row
     m855_st = "PASS" if mc["retail_855_pass"] else "FAIL"
-    m850_st = "PASS" if mc["aroma_850_pass"] else "FAIL"
+    m844_st = "PASS" if mc["aroma_844_pass"] else "FAIL"
     m1_st = "PASS" if mc["mem1_pass"] else "FAIL"
     print("\n  [Retail Memory & Heap Gate]")
     print(
         f"    - MEM2 Headroom : Cemu min={ml['cemu_min_m2_free_mib']}M -> "
         f"Retail 855M={ml['real_wiiu_min_m2_free_mib']:+.0f}M [{m855_st} >=25M] | "
-        f"Aroma 850M={ml['real_wiiu_aroma_850_m2_free_mib']:+.0f}M [{m850_st} >=20M] ({ml['mem2_formula']})"
+        f"Aroma 844M={ml['real_wiiu_aroma_844_m2_free_mib']:+.0f}M [{m844_st} >=14M] ({ml['mem2_formula']})"
     )
     print(
         f"    - Retail Heaps  : {ml['retail_heap_table']} ({ml['retail_heaps_855']['total_mib']}/{ml['retail_855']['heap_max_mib']} MiB) | "
@@ -1794,6 +2377,9 @@ def print_gate_30fps(res: dict):
             if wk_s:
                 print(f"        wk  : {wk_s}")
 
+    if res.get("stability"):
+        print_hitch_audit(res["stability"])
+
     verdict = "PASS" if res["overall_pass"] else "FAIL"
     print("\n" + "=" * 118)
     print(f"  OVERALL 30-FPS REAL WII U GATE: {verdict}")
@@ -1803,36 +2389,42 @@ def print_gate_30fps(res: dict):
 def print_budgets(calib: dict | None = None):
     if calib is None:
         calib = DEFAULT_CALIB
-    k_rep = float(calib["k_rep"])
+    k_rep = float(calib["k_rep"]) if calib.get("k_rep") is not None else SCENE_K_REP_RAW_LE_CACHE["island"]
     ax_floor = float(calib.get("ax_floor_ms", WIIU_AX_BUS_FLOOR_MS))
+    c1a = SCENE_K_C1_ACTIVE_RAW_LE_CACHE
     print("=" * 98)
-    print("CEMU 2.6 RETAIL-712M TARGET CEILINGS FOR REAL WII U (CALIBRATED FROM real_wiiu_boot4..7.log)")
+    print("CEMU 2.6 RETAIL TARGET CEILINGS FOR REAL WII U (CALIBRATED FROM real_wiiu_wave_s_test1 + Q17/R)")
     print(
-        f"  Core 1 k_guest: 1.25x (Airport/CharaMake) | 1.35x (Playable Island) | 1.40x (Flyover) + {ax_floor:.1f} ms AX floor"
+        f"  Core 1 c1_act : {c1a['airport']:.2f}x (Airport) | {c1a['charamake']:.2f}x (Chara) | {c1a['flyover']:.2f}x (Flyover) | {c1a['island']:.2f}x (Island) + {ax_floor:.1f} ms AX floor"
     )
     print(
-        f"  Core 0 k_rep  : {k_rep:.2f}x (pass --k-rep 6.0 for post-lazy-invalidate) | Retail MEM2 delta: -148M (855M) / -153M (850M)"
+        f"  Core 0 k_rep  : {k_rep:.2f}x (Island raw_le_cache; Airport {SCENE_K_REP_RAW_LE_CACHE['airport']:.2f}x) | Latte k_gpu: {calib['k_gpu_scale']:.2f}x | "
+        f"Retail MEM2 delta: -{CEMU_712M_TO_RETAIL_855_DELTA}M (855M) / -{CEMU_712M_TO_AROMA_844_DELTA}M (844M Aroma)"
     )
-    print(f"  Retail Heaps  : {RETAIL_HEAP_TABLE} (650/660 MiB) | IOS-FS: 5.4-7.6 MB/s, ~10 ms/rd")
+    print(
+        f"  Retail Heaps  : {RETAIL_HEAP_TABLE} "
+        f"({_MEM_BUDGET['expected_retail_total_mib']}/{_MEM_BUDGET['retail_heap_max_mib']} MiB, "
+        f"root_overhead={_MEM_BUDGET['root_overhead_retail_mib']} MiB) | IOS-FS: 5.4-7.6 MB/s, ~10 ms/rd"
+    )
     print("=" * 98)
     for key in ("24fps_min", "30fps_locked"):
         b = CEMU_BUDGETS[key]
         c1_lim = b["wiiu_core1_ms"]
         c0_lim = b["wiiu_core0_ms"]
-        air_c = (c1_lim - ax_floor) / SCENE_K_GUEST["airport"]
-        isl_c = (c1_lim - ax_floor) / SCENE_K_GUEST["island"]
-        fly_c = (c1_lim - ax_floor) / SCENE_K_GUEST["flyover"]
+        air_c = (c1_lim - ax_floor) / c1a["airport"]
+        isl_c = (c1_lim - ax_floor) / c1a["island"]
+        fly_c = (c1_lim - ax_floor) / c1a["flyover"]
         rep_c = c0_lim / k_rep
-        rep_c_opt = c0_lim / 6.0
+        rep_c_air = c0_lim / SCENE_K_REP_RAW_LE_CACHE["airport"]
         print(f"\n  [{b['label']}]")
-        print(f"    - Cemu Core 1 cpu_work_ms (Airport/Chara, 1.25x): <= {air_c:5.1f} ms  (Wii U Core 1 <= {c1_lim:.1f} ms)")
-        print(f"    - Cemu Core 1 cpu_work_ms (Playable Isl, 1.35x) : <= {isl_c:5.1f} ms  (Wii U Core 1 <= {c1_lim:.1f} ms)")
-        print(f"    - Cemu Core 1 cpu_work_ms (Flyover, 1.40x)      : <= {fly_c:5.1f} ms  (Wii U Core 1 <= {c1_lim:.1f} ms)")
-        print(f"    - Cemu Core 0 rep_ms (k_rep={k_rep:.1f}x)             : <= {rep_c:5.2f} ms  (<= {rep_c_opt:.2f} ms at k_rep=6.0x)")
+        print(f"    - Cemu Core 1 c1_active_ms (Airport, {c1a['airport']:.2f}x)     : <= {air_c:5.1f} ms  (Wii U Core 1 <= {c1_lim:.1f} ms)")
+        print(f"    - Cemu Core 1 c1_active_ms (Playable Isl, {c1a['island']:.2f}x): <= {isl_c:5.1f} ms  (Wii U Core 1 <= {c1_lim:.1f} ms)")
+        print(f"    - Cemu Core 1 c1_active_ms (Flyover, {c1a['flyover']:.2f}x)     : <= {fly_c:5.1f} ms  (Wii U Core 1 <= {c1_lim:.1f} ms)")
+        print(f"    - Cemu Core 0 rep_ms (Island k_rep={k_rep:.2f}x)        : <= {rep_c:5.2f} ms  (Airport {SCENE_K_REP_RAW_LE_CACHE['airport']:.2f}x: <= {rep_c_air:.2f} ms)")
         print(f"    - Draws/frame (draws=)                          : <= {b['draws_per_f']:5d}     (keep shadow dep <= 150, main 3D <= 550)")
         print(f"    - Active RenderPasses/f                         : <= {b['begin_rp']:5d}     (avoid MEM1->MEM2 RT fallbacks: fb=0)")
         print(f"    - Real Latte 550 MHz GPU                        : <= {b['wiiu_gpu_ms']:5.1f} ms  (Agent 7 optimized shaders + 576p/504p DRS)")
-        print(f"    - Cemu 712M Free MEM2 (mem2_free=)              : >= {b['cemu_712m_m2_free_mb']:5d} MiB (>=25M retail 855M / >=20M Aroma 850M)")
+        print(f"    - Cemu 712M Free MEM2 (mem2_free=)              : >= {b['cemu_712m_m2_free_mb']:5d} MiB (>=25M retail 855M / >=14M Aroma 844M)")
     print()
 
 
@@ -1845,11 +2437,14 @@ def run_calibration(hw_path: Path, cemu_path: Path, ax_floor_ms: float = WIIU_AX
     hw_g = classify_and_filter_windows(hw_rows, is_real_hw=True)
     cm_g = classify_and_filter_windows(cm_rows, is_real_hw=False)
 
-    print("=" * 102)
+    print("=" * 116)
     print(f"2-POINT REAL-WII-U CALIBRATION: HW={hw_path.name} vs CEMU={cemu_path.name}")
-    print("=" * 102)
+    print("=" * 116)
     k_guests = []
     k_reps = []
+    k_gpus = []
+    base_calib = dict(DEFAULT_CALIB)
+    base_calib["k_gpu_scale"] = 1.0
     for gname in SCENE_ORDER:
         if gname == "Boot/Load" or gname not in hw_g or gname not in cm_g:
             continue
@@ -1857,25 +2452,42 @@ def run_calibration(hw_path: Path, cemu_path: Path, ax_floor_ms: float = WIIU_AX
         cr = cm_g[gname]["warm"]
         h_cpu = statistics.median(r["cpu_work_ms"] for r in hr)
         c_cpu = statistics.median(r["cpu_work_ms"] for r in cr)
+        c1_acts = [r["c1_active_ms"] for r in cr if r.get("c1_active_ms") is not None and r["c1_active_ms"] > 0.05]
+        c_c1_act = statistics.median(c1_acts) if c1_acts else None
+        c_wait = statistics.median(r.get("cpu_wait_ms", r.get("wait_ms", 0.0)) for r in cr)
         h_rep = statistics.median(r["rep_ms"] + r.get("pres_ms", 0.0) for r in hr)
         c_rep = statistics.median(r["rep_ms"] + r.get("pres_ms", 0.0) for r in cr)
+        h_gpu = statistics.median(r.get("gpu_ms", 0.0) for r in hr)
         h_fps = statistics.median(r["fps"] for r in hr)
         kg = max(0.0, h_cpu - ax_floor_ms) / max(c_cpu, 0.1)
+        k_act = (max(0.0, h_cpu - ax_floor_ms) / max(c_c1_act, 0.1)) if c_c1_act else None
         kr = h_rep / max(c_rep, 0.1)
+        ps = summarize_passes(cr)
+        pred_1x = predict_wiiu_window(cr, ps, "optimized", base_calib, hw_g[gname]["is_3d"], (1024, 576), hw_g[gname]["scene_key"], False, cm.get("hw_features"))
+        base_gpu = pred_1x["wiiu"]["t_gpu_ms"]
+        kgpu = (h_gpu / base_gpu) if (base_gpu > 0.1 and h_gpu > 0.1) else 0.0
+        vsync_sat = (c_c1_act is None) and (hw_g[gname]["is_3d"] and c_wait >= 18.0 and c_cpu < 8.0)
         if hw_g[gname]["is_3d"]:
-            k_guests.append(kg)
+            if k_act is not None:
+                k_guests.append(k_act)
+            elif not vsync_sat:
+                k_guests.append(kg)
             k_reps.append(kr)
+            if kgpu > 0.0:
+                k_gpus.append(kgpu)
+        sat_note = f" [k_c1_act={k_act:.2f}x from c1_act={c_c1_act:.2f}ms]" if k_act is not None else (" [Cemu VSync-capped!]" if vsync_sat else "")
         print(
-            f"  [{gname:38s}] HW: {h_fps:4.1f}fps (cpu={h_cpu:5.1f} rep={h_rep:5.1f}) | "
-            f"Cemu: (cpu={c_cpu:5.1f} rep={c_rep:4.1f}) => k_guest={kg:.2f}x (w/ {ax_floor_ms:.1f}ms AX), k_rep={kr:.2f}x"
+            f"  [{gname:38s}] HW: {h_fps:4.1f}fps (cpu={h_cpu:5.1f} rep={h_rep:5.1f} gpu={h_gpu:4.1f}) | "
+            f"Cemu: (cpu={c_cpu:4.1f} wait={c_wait:4.1f} rep={c_rep:4.1f}) => k_guest={kg:5.2f}x, k_rep={kr:5.2f}x, k_gpu={kgpu:.2f}x{sat_note}"
         )
-    if not k_guests:
+    if not k_reps:
         print("  ERROR: No overlapping 3D scenes found between both logs.")
         return
-    med_kg = statistics.median(k_guests)
+    med_kg = statistics.median(k_guests) if k_guests else SCENE_K_GUEST["island"]
     med_kr = statistics.median(k_reps)
-    print(f"\n  Calibrated 3D Espresso multipliers: k_guest={med_kg:.2f}x (+ {ax_floor_ms:.1f}ms AX floor), k_rep={med_kr:.2f}x")
-    print(f"  Suggested CLI override: --k-guest {med_kg:.2f} --k-rep {med_kr:.2f}")
+    med_kgpu = statistics.median(k_gpus) if k_gpus else DEFAULT_CALIB["k_gpu_scale"]
+    print(f"\n  Calibrated 3D Espresso/Latte multipliers: k_guest={med_kg:.2f}x (+ {ax_floor_ms:.1f}ms AX floor), k_rep={med_kr:.2f}x, k_gpu={med_kgpu:.2f}x")
+    print(f"  Suggested CLI override: --k-guest {med_kg:.2f} --k-rep {med_kr:.2f} --k-gpu {med_kgpu:.2f}")
 
 
 def summarize_log(
@@ -1893,6 +2505,7 @@ def summarize_log(
 
     groups = classify_and_filter_windows(primary_rows, parsed["is_real_hw"])
     mem_load = analyze_memory_and_loading(parsed, calib)
+    stability = analyze_hitches_and_stability(parsed, groups, mem_load)
 
     if as_json:
         out_j = {
@@ -1903,6 +2516,7 @@ def summarize_log(
             "windows": len(primary_rows),
             "stage_events": parsed["stage_events"],
             "mem_and_load": mem_load,
+            "stability": stability,
             "regimes": {},
         }
         for gname, gdata in groups.items():
@@ -1915,10 +2529,10 @@ def summarize_log(
                 "stages_seen": gdata["stages_seen"],
                 "warm_count": len(gdata["warm"]),
                 "raw_count": len(gdata["raw"]),
-                "baseline_576p": predict_wiiu_window(gdata["warm"], ps, "baseline", calib, is_3d, (1024, 576), skey, parsed["is_real_hw"]),
-                "optimized_576p": predict_wiiu_window(gdata["warm"], ps, "optimized", calib, is_3d, (1024, 576), skey, parsed["is_real_hw"]),
-                "optimized_504p": predict_wiiu_window(gdata["warm"], ps, "optimized", calib, is_3d, (896, 504), skey, parsed["is_real_hw"]),
-                "optimized_432p": predict_wiiu_window(gdata["warm"], ps, "optimized", calib, is_3d, (768, 432), skey, parsed["is_real_hw"]),
+                "baseline_576p": predict_wiiu_window(gdata["warm"], ps, "baseline", calib, is_3d, (1024, 576), skey, parsed["is_real_hw"], parsed.get("hw_features")),
+                "optimized_576p": predict_wiiu_window(gdata["warm"], ps, "optimized", calib, is_3d, (1024, 576), skey, parsed["is_real_hw"], parsed.get("hw_features")),
+                "optimized_504p": predict_wiiu_window(gdata["warm"], ps, "optimized", calib, is_3d, (896, 504), skey, parsed["is_real_hw"], parsed.get("hw_features")),
+                "optimized_432p": predict_wiiu_window(gdata["warm"], ps, "optimized", calib, is_3d, (768, 432), skey, parsed["is_real_hw"], parsed.get("hw_features")),
                 "perf_hooks": summarize_perf_hooks_for_rows(gdata["warm"]),
                 "cpuprof": summarize_cpuprof_for_rows(parsed, gdata["warm"]),
             }
@@ -1927,19 +2541,28 @@ def summarize_log(
 
     mode_str = (
         "REAL WII U HARDWARE" if parsed["is_real_hw"] else
+        "CEMU RETAIL-844M-FRAG -> REAL WII U" if parsed.get("is_cemu_844m_balloon") else
         "CEMU 2.6 RETAIL-712M -> REAL WII U" if parsed["is_cemu_712m"] else
         "CEMU -> REAL WII U PROJECTION"
     )
+    hf = parsed.get("hw_features") or {}
+    c1_tbl = SCENE_K_C1_ACTIVE_RAW_LE_CACHE if hf.get("raw_le_cache") else SCENE_K_C1_ACTIVE
+    rep_tbl = SCENE_K_REP_RAW_LE_CACHE if hf.get("raw_le_cache") else SCENE_K_REP
     kg_desc = (
         f"{calib['k_guest']:.2f}x (override)"
         if calib.get("k_guest") is not None
-        else "1.25x(Airport/Chara)/1.35x(Island)/1.40x(Flyover)"
+        else f"c1_act={c1_tbl['airport']:.2f}/{c1_tbl['charamake']:.2f}/{c1_tbl['flyover']:.2f}/{c1_tbl['island']:.2f}x (legacy {SCENE_K_GUEST['airport']:.2f}/{SCENE_K_GUEST['island']:.2f}x)"
+    )
+    kr_desc = (
+        f"{calib['k_rep']:.2f}x (override)"
+        if calib.get("k_rep") is not None
+        else f"{rep_tbl['airport']:.2f}/{rep_tbl['charamake']:.1f}/{rep_tbl['flyover']:.1f}/{rep_tbl['island']:.1f}x ({'raw_le_cache' if hf.get('raw_le_cache') else 'boot9'})"
     )
     print("=" * 106)
     print(f"ACNH-WIIU PERFORMANCE MODEL | {path.name} ({mode_str}, {len(primary_rows)} {source_tag} windows)")
     print(
         f"  Multipliers: k_guest={kg_desc} + {calib['ax_floor_ms']:.1f}ms AX floor | "
-        f"k_rep={calib['k_rep']:.2f}x (Core 0 GX2) | k_gpu={calib['k_gpu_scale']:.2f}x"
+        f"k_rep={kr_desc} | k_gpu={calib['k_gpu_scale']:.2f}x"
     )
     if parsed["stage_events"]:
         st_str = " -> ".join(f"{e['stage']}@{e['ts']:.1f}s" for e in parsed["stage_events"])
@@ -1968,11 +2591,12 @@ def summarize_log(
             )
             continue
 
-        base_576 = predict_wiiu_window(warm, ps, "baseline", calib, is_3d, (1024, 576), skey, False)
+        base_576 = predict_wiiu_window(warm, ps, "baseline", calib, is_3d, (1024, 576), skey, False, hf)
         c = base_576["cemu"]
+        c1a_str = f" c1_act={c['c1_active_ms']:5.2f}ms" if c.get("c1_active_ms") is not None else ""
         print(
             f"\n  [{gname}] ({warm_tag}) | Cemu: {c['fps']:4.1f}fps "
-            f"(cpu_work={c['cpu_ms']:5.1f}ms wait={c['wait_ms']:4.1f}ms rep={c['rep_ms']:4.1f}ms gpu={c['gpu_ms']:4.1f}ms) | "
+            f"(cpu_work={c['cpu_ms']:5.1f}ms{c1a_str} wait={c['wait_ms']:4.1f}ms rep={c['rep_ms']:4.1f}ms gpu={c['gpu_ms']:4.1f}ms) | "
             f"draws={c['draws']:.0f}(dep={c['dep_draws']:.0f}) passes={c['passes']:.0f} RP={c['begin_rp']} {c['w']}x{c['h']} drs={c['drs_pct']}%"
         )
 
@@ -1983,7 +2607,7 @@ def summarize_log(
                 f"    -> Wii U (k_g={w['k_guest_eff']:.2f}x, k_r={w['k_rep_eff']:.1f}x): "
                 f"CPU={w['t_cpu_ms']:5.1f}ms (C1={w['t_core1_guest_ms']:.1f} C0={w['t_core0_rep_ms']:.1f}) | "
                 f"GPU={w['t_gpu_ms']:4.1f}ms | Work={w['t_work_ms']:5.1f}ms | "
-                f"Swap2={w['fps_swap2_smooth']:4.1f}fps (Q:{w['fps_swap2_quant']:4.1f}) [{st}]"
+                f"Uncapped={w['fps_swap2_smooth']:4.1f}fps (Swap1Q:{w['fps_swap1_cap30_quant']:4.1f} Swap2Q:{w['fps_swap2_quant']:4.1f}) [{st}]"
             )
             continue
 
@@ -1992,7 +2616,7 @@ def summarize_log(
             print(f"    Shader Profile: {SHADER_PROFILES[pk]['label']}")
             res_list = [(1024, 576), (896, 504), (768, 432)] if pk == "optimized" else [(1024, 576)]
             for rw, rh in res_list:
-                p = predict_wiiu_window(warm, ps, pk, calib, True, (rw, rh), skey, False)
+                p = predict_wiiu_window(warm, ps, pk, calib, True, (rw, rh), skey, False, hf)
                 w = p["wiiu"]
                 ad = w["t_gpu_anal_detail"]
                 st = (
@@ -2006,7 +2630,7 @@ def summarize_log(
                     f"C0={w['t_core0_rep_ms']:5.1f}ms({w['k_rep_eff']:.1f}x) | "
                     f"GPU={w['t_gpu_ms']:4.1f}ms [S={w['t_gpu_struct_ms']:4.1f}/A={w['t_gpu_anal_ms']:4.1f} "
                     f"(3D={ad['main3d_ms']:4.1f} shd={ad['shadow_ms']:3.1f} pfx={ad['postfx_ms']:3.1f})] | "
-                    f"Work={w['t_work_ms']:5.1f}ms | Swap2={w['fps_swap2_smooth']:4.1f}fps(Q:{w['fps_swap2_quant']:4.1f}) | "
+                    f"Work={w['t_work_ms']:5.1f}ms | Uncapped={w['fps_swap2_smooth']:4.1f}fps (Swap1Q:{w['fps_swap1_cap30_quant']:4.1f} Swap2Q:{w['fps_swap2_quant']:4.1f}) | "
                     f"{w['bottleneck']} [{st}]"
                 )
 
@@ -2033,7 +2657,7 @@ def summarize_log(
     # Memory & Loading summary
     print("\n  [MEM2 & MEM1 Real-Hardware Headroom Check]")
     r855 = mem_load["retail_855"]
-    r850 = mem_load["retail_850"]
+    r844 = mem_load["retail_844"]
     rh855 = mem_load["retail_heaps_855"]
     print(
         f"    - Initial MEM2 free: {mem_load['init_m2_mib']} MiB "
@@ -2048,8 +2672,8 @@ def summarize_log(
         f"net free={mem_load['real_wiiu_min_m2_free_mib']:+.0f} MiB [{mem_load['mem2_status']}]"
     )
     print(
-        f"        * 850 MiB Aroma : arena={r850['arena_mib']}M (heap={r850['heap_max_mib']}M) -> "
-        f"net free={mem_load['real_wiiu_aroma_850_m2_free_mib']:+.0f} MiB"
+        f"        * 844 MiB Aroma : arena={r844['arena_mib']}M (heap={r844['heap_max_mib']}M) -> "
+        f"net free={mem_load['real_wiiu_aroma_844_m2_free_mib']:+.0f} MiB"
     )
     print(
         f"    - Retail Heap Table: {rh855['table']} ({rh855['total_mib']}/{r855['heap_max_mib']} MiB: "
@@ -2094,6 +2718,7 @@ def summarize_log(
                 f"Wii U MLC(7.6M/s)={io['mlc_s']:5.1f}s | USB(6.5M/s)={io['usb_s']:5.1f}s | SD(5.4M/s)={io['sd_s']:5.1f}s"
                 f"{detail}{goal_tag}"
             )
+    print_hitch_audit(stability)
     print()
 
 
@@ -2104,8 +2729,8 @@ def main():
     ap.add_argument("--budgets", action="store_true", help="Print calibrated Cemu target ceilings for 24 FPS min & 30 FPS locked")
     ap.add_argument("--calibrate", nargs=2, metavar=("HW_LOG", "CEMU_LOG"), type=Path, help="2-point real-hardware calibration")
     ap.add_argument("--shader-profile", choices=("baseline", "optimized", "both"), default="both")
-    ap.add_argument("--k-guest", type=float, default=None, help="Override lifted guest CPU multiplier (default: calibrated 1.25x Airport/Chara, 1.35x Island, 1.40x Flyover)")
-    ap.add_argument("--k-rep", type=float, default=DEFAULT_CALIB["k_rep"], help="Core 0 GX2 replay multiplier (default: 9.5x; e.g. 6.0 after lazy-invalidate)")
+    ap.add_argument("--k-guest", type=float, default=None, help="Override lifted guest CPU multiplier (default: calibrated 4.20x Airport/Chara, 4.65x Island, 4.70x Flyover)")
+    ap.add_argument("--k-rep", type=float, default=None, help="Override Core 0 GX2 replay multiplier (default: per-scene boot9 calibrated)")
     ap.add_argument("--k-hle", type=float, default=None, help="Backward-compatible alias for --k-rep")
     ap.add_argument("--ax-floor", type=float, default=DEFAULT_CALIB["ax_floor_ms"], help="Live AX bus floor on real Wii U in ms (default: 2.0)")
     ap.add_argument("--k-gpu", type=float, default=DEFAULT_CALIB["k_gpu_scale"], help="Latte GPU scale multiplier")
@@ -2133,9 +2758,11 @@ def main():
 
     if args.gate_30fps:
         results = []
+        missing_any = False
         for p in logs:
             if not p.is_file():
                 print(f"[wiiu_perf_model] Not found: {p}", file=sys.stderr)
+                missing_any = True
                 continue
             res = evaluate_gate_30fps(p, calib, shader_profile=args.shader_profile)
             results.append(res)
@@ -2143,7 +2770,8 @@ def main():
                 print_gate_30fps(res)
         if args.json:
             print(json.dumps(results[0] if len(results) == 1 else results, indent=2))
-        return
+        overall_pass = bool(results) and (not missing_any) and all(r["overall_pass"] for r in results)
+        sys.exit(0 if overall_pass else 1)
 
     for p in logs:
         if p.is_file():

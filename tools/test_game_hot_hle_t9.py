@@ -6,6 +6,7 @@ Compiles runtime/hle/game_hot_hle_t9.c on the host (using real runtime/include/c
 guest_mem.h) and runs Unicorn UC_ARCH_ARM64 directly on the actual ACNH v1.0.0 `main` NSO bytes
 across 100+ randomized + targeted edge-case inputs for EVERY Tier-9A HLE function.
 """
+import os
 import ctypes
 import math
 import random
@@ -31,10 +32,7 @@ from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
 if not DEFAULT_MAIN_NSO.exists():
-    DEFAULT_MAIN_NSO = Path(
-        "../game/decrypted/"
-        "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-    )
+    DEFAULT_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000

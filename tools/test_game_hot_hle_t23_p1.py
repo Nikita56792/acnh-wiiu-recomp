@@ -20,6 +20,7 @@ Unicorn runs the REAL unstubbed ARM64 machine code from ACNH v1.0.0 `main` NSO
 Asserts 0 RAM diffs, 0 ULP float diffs, exact callee-saved register preservation,
 and exact external call logs.
 """
+import os
 import ctypes
 import math
 import random
@@ -47,10 +48,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -196,6 +194,7 @@ void guest_call(Cpu *c, uint64_t addr) {
 HLE_FN_NAMES = [
     "hle_game_010317f0",
     "hle_game_01030fe0",
+    "hle_game_017cbcc0",
     "hle_game_017cbe60",
     "hle_game_01044020",
     "hle_game_017bde90",
@@ -985,7 +984,420 @@ def test_017cbe60(r: DualRunner):
             handler=handler,
             label=f"017cbe60:{name}",
         )
-    print(f"  [OK] {len(cases)} cases passed")
+
+    # Extra 0-ULP test exercising REAL ARM64 0x02ad7820 (vfn_60) & 0x02ad76c0 (vfn_48) vs our inlined fast-paths!
+    skel1 = HEAP_BASE + 0x4100; barr1 = HEAP_BASE + 0x4200
+    skel2 = HEAP_BASE + 0x4500; barr2 = HEAP_BASE + 0x4600
+    skel3 = HEAP_BASE + 0x4900; barr3 = HEAP_BASE + 0x4A00
+    r.zero_heap(0, 0x5000)
+    r.wr64(comp + 0x48, s_actor)
+    r.wr32(comp + 0x948, 123)
+    r.wr8(comp + 0xdb0, 1); r.wr8(comp + 0xdd0, 1); r.wr8(comp + 0xdd1, 1)
+    r.wr16(comp + 0xdb4, 0); r.wr16(comp + 0xdb6, 1)
+    r.wr16(comp + 0xdb8, 1); r.wr16(comp + 0xdba, 2)
+    r.wr16(comp + 0xdbc, 0); r.wr16(comp + 0xdbe, 1)
+    r.wr64(comp + 0xdc0, mdl_src); r.wr64(comp + 0xdc8, mdl_dst)
+    r.wr64(s_actor + 0x60, s_c60); r.wr64(s_actor + 0x68, s_c68)
+    r.wr64(s_c68, s_c68_vt); r.wr64(s_c68_vt + 0x100, STUB_V100); r.wr64(s_c68_vt + 0x148, STUB_V148)
+    r.wr64(mdl_src + 0x38, arr_src); r.wr64(arr_src, slot1); r.wr64(arr_src + 8, slot2)
+    r.wr64(slot1, unit1); r.wr64(slot2, unit2)
+    r.wr64(mdl_dst + 0x38, arr_dst); r.wr64(arr_dst, slot3); r.wr64(slot3, unit3)
+    r.wr64(unit1, u_vt); r.wr64(unit2, u_vt); r.wr64(unit3, u_vt)
+    r.wr64(u_vt + 0x60, 0x02ad7820)  # REAL gsys::ModelNW::vfn_60!
+    r.wr64(u_vt + 0x48, 0x02ad76c0)  # REAL gsys::ModelNW::vfn_48!
+    r.wr64(unit1 + 0x110, skel1); r.wr64(skel1 + 0x18, barr1)
+    r.wr64(unit2 + 0x110, skel2); r.wr64(skel2 + 0x18, barr2)
+    r.wr64(unit3 + 0x110, skel3); r.wr64(skel3 + 0x18, barr3)
+    r.wr32(barr3 + 0x60 + 0x00, 0xFF123456)
+    for col in range(4):
+        for row in range(3):
+            r.wrf32(barr1 + 1 * 0x60 + 0x20 + col * 16 + row * 4, rng.uniform(-3.0, 3.0))
+            r.wrf32(barr2 + 2 * 0x60 + 0x20 + col * 16 + row * 4, rng.uniform(-3.0, 3.0))
+    for k in range(3):
+        r.wrf32(barr1 + 1 * 0x60 + 0x10 + k * 4, 1.0 + k * 0.25)
+        r.wrf32(barr2 + 2 * 0x60 + 0x10 + k * 4, 0.5 + k * 0.5)
+    def fast_handler(side, ctx, addr, log):
+        if addr == ADDR_0103FEF0:
+            r.wr64_side(side, ctx, r.get_x(side, ctx, 0), 0)
+            log.append(("0103fef0",))
+        elif addr == ADDR_017CBCC0:
+            log.append(("017cbcc0", r.get_x(side, ctx, 0)))
+    r.run_and_check(
+        ADDR_017CBE60, "hle_game_017cbe60",
+        x_regs={0: comp},
+        check_ranges=[(unit3, 0x2f0), (barr3, 0xc0), (mdl_dst, 0x290)],
+        handler=fast_handler,
+        label="017cbe60:real_02ad7820_02ad76c0_fastpath",
+    )
+    print(f"  [OK] {len(cases) + 1} cases passed (incl. real ARM64 02ad7820/02ad76c0 0-ULP parity!)")
+
+
+# ============================================================================
+# 3b. Tests for 0x017cbcc0 (AttachModelComponent::ensureBoneBinding)
+# ============================================================================
+def test_017cbcc0(main_img: bytes, lib):
+    print("Testing 0x017cbcc0 (AttachModelComponent::ensureBoneBinding)...")
+    # Dedicated Unicorn instance where 0x017cbcc0 is REAL unpatched ARM64 and its callees
+    # (0x0103fef0, 0x017cc070, 0x02ab6ad0) are stubbed symmetrically!
+    uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    uc.reg_write(UC_ARM64_REG_CPACR_EL1, 3 << 20)
+    uc.mem_map(RET_LR, 0x20000, UC_PROT_ALL)
+    uc.mem_write(RET_LR, ARM64_RET_INSN)
+    main_sz = max((len(main_img) + 0xFFF) & ~0xFFF, 0x04000000)
+    uc.mem_map(MAIN_BASE, main_sz, UC_PROT_ALL)
+    uc.mem_write(MAIN_BASE, main_img)
+    uc.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_ALL)
+    uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
+    for a in (ADDR_0103FEF0, 0x017CC070, 0x02AB6AD0):
+        uc.mem_write(a, ARM64_RET_INSN)
+
+    arena = (ctypes.c_uint8 * ARENA_SIZE)()
+    base_ptr = ctypes.addressof(arena)
+    ctypes.memmove(base_ptr + MAIN_BASE, main_img, len(main_img))
+
+    comp   = HEAP_BASE + 0x0000
+    s_act  = HEAP_BASE + 0x1000
+    s_c60  = HEAP_BASE + 0x1400
+    t_act  = HEAP_BASE + 0x2000
+    t_c60  = HEAP_BASE + 0x2400
+    info_o = HEAP_BASE + 0x3000
+
+    cases = [
+        ("already_bound_fast", 1, 0, 0, False, False, (0x00010000, 0x00020000, 0x00030000)),
+        ("dc0_null_lookup_fail", 0, 0, 0, False, True, (0, 0, 0)),
+        ("dc8_null_fail", 0, 0x06405000, 0, False, False, (0, 0, 0)),
+        ("full_valid_bones", 0, 0, 0, True, True, (0x00070000, 0x000C0001, 0x00030000)),
+        ("invalid_w0_lo_ffff", 0, 0x06405000, 0x06406000, False, False, (0x00070000, 0x000C0001, 0x0003FFFF)),
+        ("invalid_w0_hi_ffff", 0, 0x06405000, 0x06406000, False, False, (0x00070000, 0x000C0001, 0xFFFF0000)),
+        ("invalid_db8_neg1", 0, 0x06405000, 0x06406000, False, False, (0x0007FFFF, 0x000C0001, 0x00030000)),
+    ]
+    passed = 0
+    for (name, dd0, dc0, dc8, has_tgt, has_sc60, bone_rets) in cases:
+        zero_b = b"\x00" * 0x4000
+        uc.mem_write(HEAP_BASE, zero_b)
+        ctypes.memset(base_ptr + HEAP_BASE, 0, 0x4000)
+
+        def wr64(va, v):
+            b = struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF)
+            uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 8)
+        def wr32(va, v):
+            b = struct.pack("<I", v & 0xFFFFFFFF)
+            uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 4)
+        def wr8(va, v):
+            b = struct.pack("<B", v & 0xFF)
+            uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 1)
+
+        wr64(comp + 0x48, s_act); wr32(comp + 0x948, 0x55)
+        wr64(comp + 0xdc0, dc0); wr64(comp + 0xdc8, dc8); wr8(comp + 0xdd0, dd0)
+        wr32(s_act + 0x230, 0x77); wr64(s_act + 0x60, s_c60 if has_sc60 else 0)
+        wr64(s_c60 + 0x8a8, 0x06406000)
+        wr64(t_act + 0x60, t_c60); wr64(t_c60 + 0x8a8, 0x06405000)
+        wr64(info_o + 0x08, 0x03900100); wr64(info_o + 0x10, 0x03900200)
+
+        uc_log, c_log = [], []
+        uc_bi, c_bi = [0], [0]
+        def _do(addr, log, bi, gx, sx, rd, wr):
+            if addr == ADDR_0103FEF0:
+                log.append(("fef0", struct.unpack("<I", rd(gx(1), 4))[0], struct.unpack("<I", rd(gx(2), 4))[0]))
+                if has_tgt:
+                    wr(gx(0), struct.pack("<QBBB", t_act, 1, 1, 1))
+                else:
+                    wr(gx(0), struct.pack("<QBBB", 0, 0, 0, 0))
+            elif addr == 0x017CC070:
+                log.append(("c070",))
+                sx(0, info_o)
+            elif addr == 0x02AB6AD0:
+                sp_ss = gx(1)
+                idx = bi[0]; bi[0] += 1
+                log.append(("6ad0", gx(0), struct.unpack("<Q", rd(sp_ss + 8, 8))[0]))
+                sx(0, bone_rets[idx])
+
+        def _uc_hk(u, address, size, ud):
+            if address in (ADDR_0103FEF0, 0x017CC070, 0x02AB6AD0):
+                _do(address, uc_log, uc_bi,
+                    lambda r: u.reg_read([UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2][r]),
+                    lambda r, v: u.reg_write([UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2][r], v),
+                    lambda a, n: bytes(u.mem_read(a, n)),
+                    lambda a, b: u.mem_write(a, b))
+
+        hk = uc.hook_add(UC_HOOK_CODE, _uc_hk)
+        sp_init = STACK_BASE + STACK_SIZE - 0x400
+        uc.reg_write(UC_ARM64_REG_SP, sp_init)
+        uc.reg_write(UC_ARM64_REG_X30, RET_LR)
+        uc.reg_write(UC_ARM64_REG_X0, comp)
+        uc.emu_start(ADDR_017CBCC0, RET_LR, timeout=5_000_000)
+        uc.hook_del(hk)
+
+        cpu = Cpu()
+        cpu.mem = base_ptr; cpu.sp = sp_init; cpu.x[30] = RET_LR; cpu.x[0] = comp
+        def _c_cb(cp, addr):
+            c = cp.contents
+            _do(addr, c_log, c_bi,
+                lambda r: int(c.x[r]),
+                lambda r, v: setattr(c.x, str(r), v) if False else c.x.__setitem__(r, v & 0xFFFFFFFFFFFFFFFF),
+                lambda a, n: ctypes.string_at(base_ptr + a, n),
+                lambda a, b: ctypes.memmove(base_ptr + a, b, len(b)))
+        cb_ref = GUEST_CALL_CB(_c_cb)
+        lib.test_set_guest_callback(cb_ref)
+        lib.hle_game_017cbcc0(ctypes.byref(cpu))
+
+        assert cpu.sp == sp_init and cpu.x[30] == RET_LR
+        assert c_log == uc_log, f"[017cbcc0:{name}] log mismatch: C={c_log} UC={uc_log}"
+        ub = bytes(uc.mem_read(comp + 0xdb0, 0x28))
+        cb = ctypes.string_at(base_ptr + comp + 0xdb0, 0x28)
+        assert ub == cb, f"[017cbcc0:{name}] RAM mismatch: C={cb.hex()} UC={ub.hex()}"
+        passed += 1
+    print(f"  [OK] {passed} cases passed")
+    return passed
+
+
+def test_wave_j_e3_attach_static():
+    """Wave J J2-E.3: Bit-exact stationary AttachModelComp skips 0x02ab78e0 + 0x02ab7f90."""
+    harness_c = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cpu.h"
+#include "guest_mem.h"
+
+extern void hle_game_017cbe60(Cpu *c);
+extern void hle_game_01044020(Cpu *c);
+extern void hle_game_01030fe0(Cpu *c);
+extern void hle_game_010317f0(Cpu *c);
+
+uint8_t *g_guest_base = NULL;
+uint8_t *g_guest_arena = NULL;
+size_t   g_guest_arena_size = 0;
+
+static uint32_t g_static_mc = 0u;
+static bool     g_throttle_attach = false;
+static bool     g_will_skip_cloth = false;
+static uint32_t g_mc_hint_seen = 0u;
+static uint32_t g_mc_hint_last = 0u;
+static uint32_t g_calls_7990 = 0u;
+static uint32_t g_calls_7f90 = 0u;
+static uint32_t g_calls_55a0 = 0u;
+static uint32_t g_calls_wind = 0u;
+static uint32_t g_calls_fb90 = 0u;
+static uint32_t g_calls_fb80 = 0u;
+
+void acnh_perf_mark_attach_model_static(uint32_t mc_va) { g_static_mc = mc_va; }
+bool acnh_perf_last_msync_was_t1_static(uint32_t mc_va) {
+    if (g_static_mc != 0u && g_static_mc == mc_va) { g_static_mc = 0u; return true; }
+    return false;
+}
+bool acnh_perf_should_throttle_attach_model(const uint8_t *mem, uint32_t mc_va, uint32_t parent_mc_va) {
+    (void)mem; (void)mc_va; (void)parent_mc_va;
+    return g_throttle_attach;
+}
+bool acnh_perf_will_skip_phive_cloth(const uint8_t *mem, uint64_t cloth_obj, uint64_t mc_obj) {
+    (void)mem; (void)cloth_obj; (void)mc_obj;
+    return g_will_skip_cloth;
+}
+void acnh_perf_set_phive_cloth_mc_hint(uint32_t mc_va) {
+    if (mc_va != 0u) g_mc_hint_seen = mc_va;
+    g_mc_hint_last = mc_va;
+}
+
+void guest_call(Cpu *c, uint64_t addr) {
+    if (addr == 0x0103fef0ull) {
+        le_st64(c->mem + (uint32_t)c->x[0], 0ull);
+    } else if (addr == 0x017cbcc0ull) {
+        // already bound (dd0 == 1)
+    } else if (addr == 0x02ab7990ull) {
+        g_calls_7990++;
+    } else if (addr == 0x02ab7f90ull) {
+        g_calls_7f90++;
+    } else if (addr == 0x010455a0ull) {
+        g_calls_55a0++;
+    } else if (addr == 0x017cbe60ull) {
+        hle_game_017cbe60(c);
+    } else if (addr == 0x010317f0ull) {
+        hle_game_010317f0(c);
+    } else if (addr == 0x010b2730ull) {
+        g_calls_wind++;
+        c->x[0] = 0ull;
+    } else if (addr == 0x02f5fb90ull) {
+        g_calls_fb90++;
+    } else if (addr == 0x02f5fb80ull) {
+        g_calls_fb80++;
+    }
+}
+
+int main(void) {
+    uint8_t *mem = (uint8_t *)calloc(1, 0x06500000u);
+    assert(mem != NULL);
+    g_guest_base = mem;
+
+    uint32_t mc      = 0x06401000u;
+    uint32_t mc_vt   = 0x06402000u;
+    uint32_t actor   = 0x06402400u;
+    uint32_t c68     = 0x06402800u;
+    uint32_t mdl_src = 0x06403000u;
+    uint32_t mdl_dst = 0x06403400u;
+    uint32_t arr_s   = 0x06403800u;
+    uint32_t arr_d   = 0x06403900u;
+    uint32_t sl1 = 0x06403a00u, sl2 = 0x06403a20u, sl3 = 0x06403a40u;
+    uint32_t u1 = 0x06404000u, u2 = 0x06404400u, u3 = 0x06404800u;
+    uint32_t u_vt = 0x06404c00u;
+    uint32_t sk1 = 0x06405000u, b1 = 0x06405100u;
+    uint32_t sk2 = 0x06405400u, b2 = 0x06405500u;
+    uint32_t sk3 = 0x06405800u, b3 = 0x06405900u;
+
+    le_st64(mem + mc, mc_vt);
+    le_st64(mem + mc_vt + 0x1b8u, 0x01044c70ull);
+    le_st64(mem + mc_vt + 0x1c0u, 0x017cbe60ull);
+    le_st64(mem + mc_vt + 0x1d0u, 0x010455a0ull);
+    le_st64(mem + mc + 0x48u, actor);
+    le_st32(mem + mc + 0x170u, 0xffffffffu);
+    le_st64(mem + mc + 0x8a8u, mdl_dst);
+    le_st32(mem + mc + 0x948u, 1u);
+    le_st8(mem + mc + 0xdb0u, 1u);
+    le_st8(mem + mc + 0xdd0u, 1u);
+    le_st8(mem + mc + 0xdd1u, 1u);
+    le_st16(mem + mc + 0xdb4u, 0u); le_st16(mem + mc + 0xdb6u, 0u);
+    le_st16(mem + mc + 0xdb8u, 1u); le_st16(mem + mc + 0xdbau, 0u);
+    le_st16(mem + mc + 0xdbcu, 0u); le_st16(mem + mc + 0xdbeu, 0u);
+    le_st64(mem + mc + 0xdc0u, mdl_src);
+    le_st64(mem + mc + 0xdc8u, mdl_dst);
+    le_st32(mem + mc + 0xd50u, 0u);
+    le_st64(mem + actor + 0x68u, c68);
+
+    le_st64(mem + mdl_src + 0x38u, arr_s); le_st64(mem + arr_s, sl1); le_st64(mem + arr_s + 8u, sl2);
+    le_st64(mem + sl1, u1); le_st64(mem + sl2, u2);
+    le_st64(mem + mdl_dst + 0x38u, arr_d); le_st64(mem + arr_d, sl3); le_st64(mem + sl3, u3);
+    le_st32(mem + mdl_dst + 0x40u, 1u); le_st64(mem + mdl_dst + 0x48u, arr_d);
+    le_st8(mem + mdl_dst + 0x280u, 0u);
+
+    le_st64(mem + u1, u_vt); le_st64(mem + u2, u_vt); le_st64(mem + u3, u_vt);
+    le_st64(mem + u_vt + 0x60u, 0x02ad7820ull);
+    le_st64(mem + u_vt + 0x48u, 0x02ad76c0ull);
+    le_st64(mem + u1 + 0x110u, sk1); le_st64(mem + sk1 + 0x18u, b1);
+    le_st64(mem + u2 + 0x110u, sk2); le_st64(mem + sk2 + 0x18u, b2);
+    le_st64(mem + u3 + 0x110u, sk3); le_st64(mem + sk3 + 0x18u, b3);
+
+    // Put identity rotation + translation on u1 & u2
+    le_stf32(mem + b1 + 0x20u, 1.0f); le_stf32(mem + b1 + 0x34u, 1.0f); le_stf32(mem + b1 + 0x48u, 1.0f);
+    le_stf32(mem + b1 + 0x50u, 2.0f);
+    le_stf32(mem + b2 + 0x20u, 1.0f); le_stf32(mem + b2 + 0x34u, 1.0f); le_stf32(mem + b2 + 0x48u, 1.0f);
+    le_stf32(mem + b2 + 0x50u, 3.0f);
+    le_stf32(mem + b2 + 0x10u, 1.0f); le_stf32(mem + b2 + 0x14u, 1.0f); le_stf32(mem + b2 + 0x18u, 1.0f);
+
+    // Frame 1: u3 is not yet synced (flags_2e0 == 0) -> MUST run full 0x02ab78e0 (7990) + 0x02ab7f90!
+    Cpu cpu;
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = mc;
+    g_calls_7990 = 0u; g_calls_7f90 = 0u; g_calls_55a0 = 0u;
+    hle_game_01044020(&cpu);
+    assert(g_calls_7990 == 1u && g_calls_7f90 == 1u && g_calls_55a0 == 1u);
+    assert(le_ldf32(mem + b3 + 0x50u) == 5.0f);
+
+    // Simulate gsys having completed world matrix update on Frame 1: u3+0x2e0 = 0x02 (synced, !dirty_20)
+    le_st8(mem + u3 + 0x2e0u, 0x02u);
+
+    // Frame 2: Bit-exact stationary! MUST skip BOTH 0x02ab78e0 (7990) AND 0x02ab7f90, still run 0x010455a0!
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = mc;
+    g_calls_7990 = 0u; g_calls_7f90 = 0u; g_calls_55a0 = 0u;
+    hle_game_01044020(&cpu);
+    assert(g_calls_7990 == 0u && g_calls_7f90 == 0u && g_calls_55a0 == 1u);
+
+    // Frame 3: Perturb parent bone translation so output matrix (5.0f) changes by exactly 1 ULP -> MUST run full 7990 + 7f90!
+    le_st32(mem + b2 + 0x50u, le_ld32(mem + b2 + 0x50u) + 2u);
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = mc;
+    g_calls_7990 = 0u; g_calls_7f90 = 0u; g_calls_55a0 = 0u;
+    hle_game_01044020(&cpu);
+    assert(g_calls_7990 == 1u && g_calls_7f90 == 1u && g_calls_55a0 == 1u);
+    assert(le_ld32(mem + b3 + 0x50u) == 0x40a00001u);
+
+    // Wave L WL-P23-2a: When acnh_perf_should_throttle_attach_model() skips 0x017cbe60,
+    // it MUST mark static via acnh_perf_mark_attach_model_static(x19) so 0x01044020 ALSO skips 0x02ab7f90!
+    g_throttle_attach = true;
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = mc;
+    g_calls_7990 = 0u; g_calls_7f90 = 0u; g_calls_55a0 = 0u;
+    hle_game_01044020(&cpu);
+    assert(g_calls_7990 == 0u && g_calls_7f90 == 0u && g_calls_55a0 == 1u);
+    g_throttle_attach = false;
+
+    // Wave L WL-P23-2b: ClothComponent::calcPhase2 (0x01030fe0) skips wind FreeList + 0x010b2730 + 0x02f5fb90
+    // when acnh_perf_will_skip_phive_cloth() is true (and wind config bound & not settle loop),
+    // STILL calling 0x010317f0 -> 0x02f5fb80 with mc_hint set and cleared cleanly!
+    uint32_t cl_comp = 0x06410000u;
+    uint32_t cl_act  = 0x06410800u;
+    uint32_t cl_c60  = 0x06411000u;
+    uint32_t cl_c68  = 0x06411c00u;
+    uint32_t cl_obj  = 0x06412000u;
+    uint32_t cl_wcfg = 0x06412400u;
+    uint32_t wthr_sl = 0x06412800u;
+    uint32_t wthr_ob = 0x06413000u;
+    uint32_t zero_v  = 0x06412900u;
+    uint32_t scene_s = 0x06412940u;
+    le_st64(mem + 0x042d1a38u, wthr_sl); le_st64(mem + wthr_sl, wthr_ob);
+    le_st64(mem + 0x042d06b0u, zero_v);
+    le_st64(mem + 0x042d7b20u, scene_s); le_st16(mem + scene_s, 0xffffu);
+    le_st64(mem + 0x042d1a40u, wthr_sl);
+    le_stf32(mem + 0x039d5b54u, 1e-4f); le_stf32(mem + 0x039d6270u, -1e-4f);
+    le_stf32(mem + 0x039d4f84u, 1.0f / 30.0f);
+
+    le_st64(mem + cl_comp + 0x48u, cl_act);
+    le_st64(mem + cl_comp + 0x288u, cl_obj);
+    le_st64(mem + cl_comp + 0x298u, cl_wcfg);
+    le_st8(mem + cl_comp + 0x338u, 1u);
+    le_st8(mem + cl_comp + 0x33bu, 0u);
+    le_st8(mem + cl_comp + 0x33cu, 0u);
+    le_st32(mem + cl_act + 0x248u, 0x10u);
+    le_st64(mem + cl_act + 0x60u, cl_c60);
+    le_st64(mem + cl_act + 0x68u, cl_c68);
+    le_stf32(mem + cl_c68 + 0x2a0u, 1.0f);
+    le_stf32(mem + cl_c68 + 0x2a4u, 1.0f);
+    le_stf32(mem + cl_c68 + 0x2a8u, 1.0f);
+    le_st64(mem + cl_c60 + 0x8a8u, mdl_dst);
+    le_st64(mem + cl_obj + 0xc0u, cl_wcfg);
+
+    // Case A: will_skip == true, wind cfg bound, not settle -> skips 0x010b2730 + 0x02f5fb90, still calls 0x02f5fb80!
+    g_will_skip_cloth = true;
+    g_calls_wind = g_calls_fb90 = g_calls_fb80 = 0u; g_mc_hint_seen = g_mc_hint_last = 0u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = cl_comp; cpu.x[1] = 1ull;
+    hle_game_01030fe0(&cpu);
+    assert(g_calls_wind == 0u && g_calls_fb90 == 0u && g_calls_fb80 == 1u);
+    assert(g_mc_hint_seen == cl_c60 && g_mc_hint_last == 0u);
+
+    // Case B: will_skip == false -> runs full 0x010b2730 + 0x02f5fb90 + 0x02f5fb80!
+    g_will_skip_cloth = false;
+    g_calls_wind = g_calls_fb90 = g_calls_fb80 = 0u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = cl_comp; cpu.x[1] = 1ull;
+    hle_game_01030fe0(&cpu);
+    assert(g_calls_wind == 1u && g_calls_fb90 == 1u && g_calls_fb80 == 1u);
+
+    // Case C: will_skip == true BUT wind cfg changed ([cloth+0xc0] != [x19+0x298]) -> MUST run 0x02f5fb90!
+    g_will_skip_cloth = true;
+    le_st64(mem + cl_obj + 0xc0u, 0ull);
+    g_calls_wind = g_calls_fb90 = g_calls_fb80 = 0u;
+    memset(&cpu, 0, sizeof(cpu)); cpu.mem = mem; cpu.sp = 0x06318000ull; cpu.x[0] = cl_comp; cpu.x[1] = 1ull;
+    hle_game_01030fe0(&cpu);
+    assert(g_calls_wind == 1u && g_calls_fb90 == 1u && g_calls_fb80 == 1u);
+
+    printf("  [PASS] Wave J J2-E.3 + Wave L WL-P23-2a/2b (static/throttled AttachModelComp + ClothComp wind-skip)\n");
+    free(mem);
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="t23_wavej_test_") as td:
+        hpath = Path(td) / "wavej_t23.c"
+        binpath = Path(td) / "wavej_t23"
+        hpath.write_text(harness_c)
+        cmd = [
+            "cc", "-O2", "-ffp-contract=off",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
+            "-DGAME_HOT_HLE_STANDALONE", "-DGAME_HOT_HLE_TEST_WAVE_I_HOOKS=1", "-DGAME_HOT_HLE_TEST_WAVE_J_HOOKS=1",
+            f"-I{ROOT / 'runtime' / 'include'}",
+            str(ROOT / "runtime" / "hle" / "game_hot_hle_t23_p1.c"),
+            str(hpath), "-lm", "-o", str(binpath),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(binpath)], check=True)
+    return 7
 
 
 # ============================================================================
@@ -1505,6 +1917,234 @@ def test_018e0fd0(r: DualRunner):
     print(f"  [OK] {len(cases)} cases passed")
 
 
+# ============================================================================
+# Wave L WL-P23-2b Unicorn Differential Tests:
+#   - 0x010b2730 (LocalWindMgr::querySphere)
+#   - 0x02f5ec70 (PhiveCloth::calcInner)
+#   - 0x026681b0 (BoneCopyHelper::copyAndSync)
+# ============================================================================
+def test_wave_l_t23_hles(main_img: bytes, lib) -> int:
+    print("Testing Wave L WL-P23-2b HLEs (0x010b2730, 0x02f5ec70, 0x026681b0)...")
+    uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    uc.reg_write(UC_ARM64_REG_CPACR_EL1, 3 << 20)
+    uc.mem_map(0x00800000, 0x00100000, UC_PROT_ALL)
+    uc.mem_write(RET_LR, ARM64_RET_INSN)
+    img_len = (len(main_img) + 0xFFF) & ~0xFFF
+    uc.mem_map(MAIN_BASE, img_len, UC_PROT_ALL)
+    uc.mem_write(MAIN_BASE, main_img)
+    uc.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_ALL)
+    uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
+
+    stubs = [
+        0x010b2780,
+        0x02f5edb0, 0x02f5f360, 0x02f5f500, 0x02f5fa00,
+        ADDR_02AB7990,
+        STUB_BASE + 0x100, STUB_BASE + 0x110,
+        STUB_BASE + 0x120, STUB_BASE + 0x130,
+    ]
+    for sa in stubs:
+        uc.mem_write(sa, ARM64_RET_INSN)
+
+    arena = (ctypes.c_uint8 * ARENA_SIZE)()
+    base_ptr = ctypes.addressof(arena)
+    ctypes.memmove(base_ptr + MAIN_BASE, main_img, len(main_img))
+
+    def wr64(va, v):
+        b = struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF)
+        uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 8)
+    def wr32(va, v):
+        b = struct.pack("<I", v & 0xFFFFFFFF)
+        uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 4)
+    def wr16(va, v):
+        b = struct.pack("<H", v & 0xFFFF)
+        uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 2)
+    def wr8(va, v):
+        b = struct.pack("<B", v & 0xFF)
+        uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 1)
+    def wrf32(va, f):
+        b = struct.pack("<f", f)
+        uc.mem_write(va, b); ctypes.memmove(base_ptr + va, b, 4)
+
+    def run_cmp(fn_va, fn_name, x_in, s0_bits, stub_set, do_fn, check_ranges, tag):
+        uc_log, c_log = [], []
+        def _uc_hk(u, address, size, ud):
+            if address in stub_set:
+                def gx(r):
+                    regs = [UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3]
+                    return u.reg_read(regs[r])
+                def sx(r, v):
+                    regs = [UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3]
+                    u.reg_write(regs[r], v & 0xFFFFFFFFFFFFFFFF)
+                def gs0():
+                    return u.reg_read(UC_ARM64_REG_Q0) & 0xFFFFFFFF
+                do_fn(address, uc_log, gx, sx, gs0,
+                      lambda a, n: bytes(u.mem_read(a, n)),
+                      lambda a, b: u.mem_write(a, b))
+        hk = uc.hook_add(UC_HOOK_CODE, _uc_hk)
+        sp_init = STACK_BASE + STACK_SIZE - 0x800
+        uc.reg_write(UC_ARM64_REG_SP, sp_init)
+        uc.reg_write(UC_ARM64_REG_X30, RET_LR)
+        for idx, reg in enumerate((UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3)):
+            uc.reg_write(reg, x_in.get(idx, 0))
+        uc.reg_write(UC_ARM64_REG_Q0, s0_bits)
+        uc.emu_start(fn_va, RET_LR, timeout=5_000_000)
+        uc.hook_del(hk)
+        uc_x0 = uc.reg_read(UC_ARM64_REG_X0)
+
+        cpu = Cpu()
+        cpu.mem = base_ptr; cpu.sp = sp_init; cpu.x[30] = RET_LR
+        for k, v in x_in.items():
+            cpu.x[k] = v
+        struct.pack_into("<I", cpu.v[0].b, 0, s0_bits)
+        def _c_cb(cp, addr):
+            c = cp.contents
+            def gx(r): return int(c.x[r])
+            def sx(r, v): c.x[r] = v & 0xFFFFFFFFFFFFFFFF
+            def gs0(): return struct.unpack_from("<I", c.v[0].b, 0)[0]
+            do_fn(addr, c_log, gx, sx, gs0,
+                  lambda a, n: ctypes.string_at(base_ptr + a, n),
+                  lambda a, b: ctypes.memmove(base_ptr + a, b, len(b)))
+        cb_ref = GUEST_CALL_CB(_c_cb)
+        lib.test_set_guest_callback(cb_ref)
+        getattr(lib, fn_name)(ctypes.byref(cpu))
+
+        assert cpu.sp == sp_init and cpu.x[30] == RET_LR, f"[{tag}] sp/lr mismatch"
+        assert c_log == uc_log, f"[{tag}] log mismatch:\n  C ={c_log}\n  UC={uc_log}"
+        if fn_va == 0x010b2730:
+            assert (cpu.x[0] & 0xFFFFFFFF) == (uc_x0 & 0xFFFFFFFF), f"[{tag}] w0 mismatch: C={cpu.x[0]:#x} UC={uc_x0:#x}"
+        for (va, ln) in check_ranges:
+            ub = bytes(uc.mem_read(va, ln))
+            cb = ctypes.string_at(base_ptr + va, ln)
+            assert ub == cb, f"[{tag}] RAM mismatch at {va:#x} ({ln}B)"
+
+    passed = 0
+
+    # 1. 0x010b2730 (LocalWindMgr::querySphere)
+    pos_va = HEAP_BASE + 0x100
+    out_va = HEAP_BASE + 0x200
+    for name, px, py, pz, r_bits, ret_v in [
+        ("hit1",  1.5, -2.25, 3.75, struct.unpack("<I", struct.pack("<f", 4.5))[0], 1),
+        ("miss0", 0.0,  0.0,  0.0,  0x00000000, 0),
+        ("mask1", -9.0, 4.0, 12.5,  0x7fc00001, 0x12340003),
+        ("mask0", 10.0, 20.0, 30.0, 0x80000000, 0xdead0002),
+    ]:
+        wrf32(pos_va + 0, px); wrf32(pos_va + 4, py); wrf32(pos_va + 8, pz)
+        def do_2730(addr, log, gx, sx, gs0, rd, wr, rv=ret_v):
+            assert addr == 0x010b2780
+            sph = gx(1)
+            log.append(("2780", gx(0), gx(2), rd(sph, 0x18)))
+            sx(0, rv)
+        run_cmp(0x010b2730, "hle_game_010b2730",
+                {0: HEAP_BASE + 0x50, 1: pos_va, 2: out_va}, r_bits,
+                {0x010b2780}, do_2730, [], f"010b2730:{name}")
+        passed += 1
+
+    # 2. 0x02f5ec70 (PhiveCloth::calcInner — unstubbed 0x02990780!)
+    for name, parent, dt_f in [
+        ("no_parent",  0,                1.0 / 30.0),
+        ("with_parent", HEAP_BASE + 0x900, 1.0 / 15.0),
+        ("zero_dt",    HEAP_BASE + 0x940, 0.0),
+        ("subnorm_dt", 0,                1e-40),
+    ]:
+        dt_bits = struct.unpack("<I", struct.pack("<f", dt_f))[0]
+        def do_ec70(addr, log, gx, sx, gs0, rd, wr):
+            if addr == 0x02f5edb0:
+                log.append(("edb0", gx(0), gx(1) & 0xFFFFFFFF, gs0()))
+            elif addr == 0x02f5f360:
+                log.append(("f360", gx(0), gx(1)))
+            elif addr == 0x02f5f500:
+                log.append(("f500", gx(0), gx(1) & 0xFFFFFFFF, gx(2), gs0()))
+            elif addr == 0x02f5fa00:
+                ss = gx(1)
+                vt_s = struct.unpack("<Q", rd(ss, 8))[0]
+                bp   = struct.unpack("<Q", rd(ss + 8, 8))[0]
+                cap  = struct.unpack("<I", rd(ss + 16, 4))[0]
+                b0   = rd(bp, 1)[0]
+                b_end = rd(bp + cap - 1, 1)[0]
+                log.append(("fa00", gx(0), vt_s, cap, b0, b_end, gx(2) & 0xFFFFFFFF, gx(3), gs0()))
+        run_cmp(0x02f5ec70, "hle_game_02f5ec70",
+                {0: HEAP_BASE + 0x800, 1: 0, 2: parent}, dt_bits,
+                {0x02f5edb0, 0x02f5f360, 0x02f5f500, 0x02f5fa00},
+                do_ec70, [], f"02f5ec70:{name}")
+        passed += 1
+
+    # 3. 0x026681b0 (BoneCopyHelper::copyAndSync — unstubbed 026682f0, 02ad7820, 02ad76c0, 02ab78e0!)
+    bc  = HEAP_BASE + 0x2000
+    src = HEAP_BASE + 0x3000
+    dst = HEAP_BASE + 0x3400
+    sa  = HEAP_BASE + 0x3800; da = HEAP_BASE + 0x3840
+    ss0 = HEAP_BASE + 0x3880; ds0 = HEAP_BASE + 0x38a0
+    su0 = HEAP_BASE + 0x4000; du0 = HEAP_BASE + 0x4400
+    uvt = HEAP_BASE + 0x4800
+    ssk = HEAP_BASE + 0x5000; sba = HEAP_BASE + 0x5200
+    dsk = HEAP_BASE + 0x6000; dba = HEAP_BASE + 0x6200
+    cb_o = HEAP_BASE + 0x7000; cb_vt = HEAP_BASE + 0x7100
+
+    for name, st404, n_bones, upd_w, use_fast_vt, has_cb in [
+        ("st1_fast_exit",       1, 2, 1, True,  False),
+        ("st2_zero_bones_no_w", 2, 0, 0, True,  False),
+        ("st2_3bones_fast_w",   2, 3, 1, True,  False),
+        ("st2_2bones_cb_w",     2, 2, 1, True,  True),
+        ("st2_2bones_customvt", 2, 2, 1, False, False),
+    ]:
+        zero_h = b"\x00" * 0x6000
+        uc.mem_write(HEAP_BASE + 0x2000, zero_h)
+        ctypes.memset(base_ptr + HEAP_BASE + 0x2000, 0, 0x6000)
+
+        wr32(bc + 0x404, st404)
+        wr32(bc + 0x400, n_bones)
+        for bi in range(n_bones):
+            wr16(bc + bi * 8 + 0, 0)
+            wr16(bc + bi * 8 + 2, bi)
+            wr16(bc + bi * 8 + 4, 0)
+            wr16(bc + bi * 8 + 6, bi + 1)
+
+        for k in range(15):
+            wrf32(src + 0x238 + k * 4, float(k + 1) * 0.25)
+        wr8(dst + 0x280, 0x10)
+        wr64(src + 0x38, sa); wr64(sa, ss0); wr64(ss0, su0)
+        wr64(dst + 0x38, da); wr64(da, ds0); wr64(ds0, du0)
+        wr32(dst + 0x40, 1); wr64(dst + 0x48, da)
+        if has_cb:
+            wr64(dst + 0x58, cb_o); wr64(cb_o, cb_vt)
+            wr64(cb_vt + 0x08, STUB_BASE + 0x120)
+            wr64(cb_vt + 0x10, STUB_BASE + 0x130)
+
+        wr64(su0, uvt); wr64(du0, uvt)
+        wr64(uvt + 0x60, 0x02ad7820 if use_fast_vt else (STUB_BASE + 0x100))
+        wr64(uvt + 0x48, 0x02ad76c0 if use_fast_vt else (STUB_BASE + 0x110))
+        wr64(su0 + 0x110, ssk); wr64(ssk + 0x18, sba)
+        wr64(du0 + 0x110, dsk); wr64(dsk + 0x18, dba)
+        for bi in range(4):
+            bp = sba + bi * 0x60
+            for j in range(0x18):
+                wr32(bp + j * 4, 0x3f800000 + bi * 0x100 + j)
+            wr32(dba + (bi + 1) * 0x60, 0xdeadbeef)
+
+        def do_81b0(addr, log, gx, sx, gs0, rd, wr):
+            if addr == ADDR_02AB7990:
+                log.append(("7990", gx(0), gx(1)))
+            elif addr == STUB_BASE + 0x100:
+                log.append(("v60", gx(0), gx(3) & 0xFFFFFFFF))
+                wr(gx(1), bytes(range(48)))
+                wr(gx(2), bytes(range(12)))
+            elif addr == STUB_BASE + 0x110:
+                log.append(("v48", gx(0), gx(3) & 0xFFFFFFFF, rd(gx(1), 48), rd(gx(2), 12)))
+            elif addr == STUB_BASE + 0x120:
+                log.append(("cb_pre", gx(0), gx(1)))
+            elif addr == STUB_BASE + 0x130:
+                log.append(("cb_post", gx(0), gx(1)))
+
+        run_cmp(0x026681b0, "hle_game_026681b0",
+                {0: bc, 1: src, 2: dst, 3: upd_w}, 0,
+                {ADDR_02AB7990, STUB_BASE + 0x100, STUB_BASE + 0x110, STUB_BASE + 0x120, STUB_BASE + 0x130},
+                do_81b0, [(dst, 0x284), (du0, 0x2e4), (dba, 0x300)], f"026681b0:{name}")
+        passed += 1
+
+    print(f"  [OK] {passed} cases passed")
+    return passed
+
+
 def main():
     tmp, lib = build_c_lib()
     try:
@@ -1519,7 +2159,11 @@ def main():
         test_01da9420(runner)
         test_01e8be40(runner)
         test_018e0fd0(runner)
-        print(f"\nALL {runner.passed} UNICORN DIFFERENTIAL TESTS PASSED (100% BIT-EXACT)!")
+        n_cbcc0 = test_017cbcc0(main_img, lib)
+        n_wl    = test_wave_l_t23_hles(main_img, lib)
+        lib.test_set_guest_callback(runner._c_cb)
+        n_e3 = test_wave_j_e3_attach_static()
+        print(f"\nALL {runner.passed + n_cbcc0 + n_wl + n_e3} UNICORN DIFFERENTIAL + WAVE J/L TESTS PASSED (100% BIT-EXACT)!")
     finally:
         tmp.cleanup()
 

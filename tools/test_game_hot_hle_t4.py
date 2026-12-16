@@ -5,6 +5,7 @@ Compiles runtime/hle/game_hot_hle_t4.c on the host (using the real runtime/inclu
 guest_mem.h) and runs Unicorn UC_ARCH_ARM64 directly on the actual ACNH v1.0.0 `main` and `sdk`
 NSO bytes across 120 randomized + targeted edge-case inputs for EVERY Tier-4 HLE function.
 """
+import os
 import ctypes
 import math
 import random
@@ -30,14 +31,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
-DEFAULT_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
-DEFAULT_SDK_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/sdk"
-)
+DEFAULT_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
+DEFAULT_SDK_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/sdk"
 
 MAIN_BASE  = 0x01000000
 SDK_BASE   = 0x05000000
@@ -1359,12 +1354,10 @@ def test_05149d30(h: Harness, rng: random.Random) -> int:
     return n
 
 
+# Tiny 1-11 insn leaves (0x029c4870, 0x02904810, 0x029dad00, 0x02ce2d80, 0x010019c0) and the
+# high-guest_call dispatch loop (0x031fff60) were intentionally kept out of g_game_hot_hle_t4_table[]
+# so acnh_hot_0.rpl inlines/direct-calls them in 1-3 cycles; test every registered Tier-4 entry.
 ALL_TESTS = [
-    (0x029c4870, test_029c4870),
-    (0x02904810, test_02904810),
-    (0x029dad00, test_029dad00),
-    (0x02ce2d80, test_02ce2d80),
-    (0x010019c0, test_010019c0),
     (0x02b41700, test_02b41700),
     (0x02aa3e80, test_02aa3e80),
     (0x02a39990, test_02a39990),
@@ -1373,7 +1366,6 @@ ALL_TESTS = [
     (0x02aa6f60, test_02aa6f60),
     (0x02d5cf30, test_02d5cf30),
     (0x0201e810, test_0201e810),
-    (0x031fff60, test_031fff60),
     (0x05149d30, test_05149d30),
 ]
 

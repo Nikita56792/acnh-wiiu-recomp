@@ -14,6 +14,7 @@
   Inlined t3 Worker Draw Submit (runtime/hle/game_hot_hle_t3.c with -DGAME_HOT_HLE_T3_INLINE_TEST):
     7. 0x0166cf30  with inlined single-cosf 0x0173ca90 + inlined 0x0166d220 (direct 0x100 align + memcpy + fallback)
 """
+import os
 import ctypes
 import math
 import random
@@ -40,8 +41,7 @@ from nso import Nso, R_AARCH64_RELATIVE
 
 MAIN_NSO_CANDIDATES = [
     ROOT / "build" / "title" / "content" / "exefs" / "main",
-    Path("../game/decrypted/"
-         "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"),
+    Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main",
 ]
 
 MAIN_BASE  = 0x01000000

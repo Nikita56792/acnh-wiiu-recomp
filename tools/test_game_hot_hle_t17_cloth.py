@@ -9,6 +9,7 @@
       4. 0x03097330: hclWorld::step (0..3 instances, override reps, scratch pool, listeners, dbg)
       5. 0x01c8e620: Actor 2D/3D Sight/Range Sensor (all 8 octants, yaw wrap, vtbl checks, REAL leaves)
 """
+import os
 import ctypes
 import math
 import random
@@ -37,10 +38,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -2242,6 +2240,655 @@ def test_cloth_native_chain(main_nso: Path, tmpdir: Path) -> int:
     return cases
 
 
+def test_wave_f_wrappers(h: Harness) -> int:
+    print("[10/13] Testing 0x0318a350 / 0x030a3da0 / 0x030b20f0 (Wave F Bug #1 +0x20 vtable wrappers)...")
+    OP   = HEAP_BASE + 0x100
+    CTX  = HEAP_BASE + 0x200
+    INST = HEAP_BASE + 0x300
+    BUFS = HEAP_BASE + 0x400
+    XFS  = HEAP_BASE + 0x500
+    B0   = HEAP_BASE + 0x600
+    B1   = HEAP_BASE + 0x800
+    B2   = HEAP_BASE + 0xA00
+    XF0  = HEAP_BASE + 0xC00
+    XF1  = HEAP_BASE + 0xD00
+
+    cases = 0
+    for wrap_pc, target_pc, op_off, swap_args in [
+        (0x0318A350, 0x0318A380, 0x48, False),
+        (0x030A3DA0, 0x030A3DD0, 0x58, True),
+        (0x030B20F0, 0x030B2120, 0x68, True),
+    ]:
+        for i0, bidx, i1 in [(0, 0, 0), (0, 2, 1), (1, 0, 1)]:
+            op_b = bytearray(0x80)
+            struct.pack_into("<ii", op_b, op_off, i0, i1)
+            ctx_b = bytearray(0x40)
+            struct.pack_into("<Q", ctx_b, 0x10, INST)
+            inst_b = bytearray(0x40)
+            struct.pack_into("<Q", inst_b, 0x20, BUFS)
+            struct.pack_into("<Q", inst_b, 0x30, XFS)
+            b0_b = bytearray(0x120)
+            b1_b = bytearray(0x120)
+            struct.pack_into("<i", b0_b, 0x110, bidx)
+            struct.pack_into("<i", b1_b, 0x110, bidx)
+
+            def make_target_stub(exp_t):
+                def _st(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+                    log.append(("target", exp_t, gx(0), gx(1), gx(2)))
+                return _st
+
+            h.run_both(
+                pc=wrap_pc,
+                x_in={0: OP, 1: CTX},
+                s_in={},
+                mem_init={
+                    OP: bytes(op_b), CTX: bytes(ctx_b), INST: bytes(inst_b),
+                    BUFS: struct.pack("<3Q", B0, B1, B2),
+                    XFS:  struct.pack("<2Q", XF0, XF1),
+                    B0: bytes(b0_b), B1: bytes(b1_b),
+                },
+                check_ranges=[],
+                stubs={target_pc: make_target_stub(target_pc)},
+                label=f"wrap_{wrap_pc:#x}_i{i0}_b{bidx}_x{i1}",
+            )
+            cases += 1
+    print(f"      PASS: Wave F Bug #1 wrappers ({cases} cases across all 3 operators) — 100% bit-exact!")
+    return cases
+
+
+def test_0305cf70(h: Harness) -> int:
+    print("[11/13] Testing 0x0305cf70 (hclClothInstance pre-op + inlined 0x0305d310)...")
+    ms_key_va = struct.unpack_from("<Q", h.main_img_clean, 0x0432A848 - MAIN_BASE)[0]
+
+    INST   = HEAP_BASE + 0x0100
+    CTX    = HEAP_BASE + 0x0300
+    WORLD  = HEAP_BASE + 0x0400
+    CD     = HEAP_BASE + 0x0600
+    STATES = HEAP_BASE + 0x0700
+    ST0    = HEAP_BASE + 0x0800
+    OPS    = HEAP_BASE + 0x0900
+    OP0    = HEAP_BASE + 0x0A00
+    OP1    = HEAP_BASE + 0x0A80
+    VT_OP0 = HEAP_BASE + 0x0B00
+    VT_OP1 = HEAP_BASE + 0x0B80
+    BUFS   = HEAP_BASE + 0x0C00
+    BUF0   = HEAP_BASE + 0x0D00
+    BUF1   = HEAP_BASE + 0x0F00
+    VT_BUF = HEAP_BASE + 0x1100
+    XFS    = HEAP_BASE + 0x1200
+    XF0    = HEAP_BASE + 0x1280
+    VT_XF  = HEAP_BASE + 0x1300
+    BENT   = HEAP_BASE + 0x1400
+    XENT   = HEAP_BASE + 0x1500
+    OIDX   = HEAP_BASE + 0x1600
+    OV_ARR = HEAP_BASE + 0x1700
+    OV_OBJ = HEAP_BASE + 0x1780
+    OV_EX  = HEAP_BASE + 0x1800
+    OV_REP = HEAP_BASE + 0x1880
+    OV_B   = HEAP_BASE + 0x1900
+
+    STUB_BL28 = STUB_BASE + 0x600
+    STUB_BL30 = STUB_BASE + 0x610
+    STUB_XL20 = STUB_BASE + 0x620
+    STUB_OP20 = STUB_BASE + 0x630
+    STUB_OP48 = STUB_BASE + 0x640
+    STUB_OP50 = STUB_BASE + 0x650
+    STUB_OP58 = STUB_BASE + 0x660
+
+    cases = 0
+    for name, use_ov, lock_en, has_scr, cd90, shadow_diff, zero_mask, use_noop_op, mon_on in [
+        ("basic_no_scr",      False, 1, False, 0, False, 0,    True,  False),
+        ("shadow_all_zero",   False, 1, False, 0, True,  0x1F, True,  False),
+        ("shadow_partial",    False, 0, False, 0, True,  0x0A, True,  False),
+        ("with_scr_noop_ops", False, 1, True,  0, True,  0x15, True,  False),
+        ("with_scr_real_ops", False, 1, True,  0, False, 0,    False, False),
+        ("with_override_scr", True,  1, True,  1, True,  0x1F, False, True),
+    ]:
+        inst_b = bytearray(0x180)
+        struct.pack_into("<Q", inst_b, 0x18, CD)
+        struct.pack_into("<Q", inst_b, 0x20, BUFS)
+        struct.pack_into("<Q", inst_b, 0x30, XFS)
+        struct.pack_into("<i", inst_b, 0x134, 0)
+        if use_ov:
+            struct.pack_into("<Q", inst_b, 0x88, OV_ARR)
+            struct.pack_into("<i", inst_b, 0x90, 1)
+
+        ctx_b = bytearray(0x40)
+        struct.pack_into("<Q", ctx_b, 0x08, WORLD)
+        struct.pack_into("<Q", ctx_b, 0x10, INST)
+        struct.pack_into("<Q", ctx_b, 0x18, 0x06500000)
+        ctx_b[0x20] = lock_en
+        struct.pack_into("<I", ctx_b, 0x24, 0x12345678)
+
+        w_b = bytearray(0x120)
+        struct.pack_into("<i", w_b, 0xE8, 2 if has_scr else 0)
+
+        cd_b = bytearray(0xA0)
+        struct.pack_into("<Q", cd_b, 0x50, OPS)
+        struct.pack_into("<Q", cd_b, 0x60, STATES)
+        cd_b[0x90] = cd90
+
+        st_b = bytearray(0x60)
+        struct.pack_into("<Q", st_b, 0x20, OIDX)
+        struct.pack_into("<i", st_b, 0x28, 2)
+        struct.pack_into("<Q", st_b, 0x30, BENT)
+        struct.pack_into("<i", st_b, 0x38, 1)
+        struct.pack_into("<Q", st_b, 0x40, XENT)
+        struct.pack_into("<i", st_b, 0x48, 1)
+
+        vt0 = bytearray(0x68)
+        vt1 = bytearray(0x68)
+        # OP0 uses fast-pathed real Havok no-op vfuncs (0x0311c790 / 0x0311c7b0 / 0x0311c7c0 / 0x0311c7d0)
+        struct.pack_into("<Q", vt0, 0x20, 0x0311C790)
+        struct.pack_into("<Q", vt0, 0x48, 0x03120E40 if use_noop_op else 0x0311C7B0)
+        struct.pack_into("<Q", vt0, 0x50, 0x0311C7C0)
+        struct.pack_into("<Q", vt0, 0x58, 0x0311C7D0)
+        # OP1 uses either no-ops or custom stubs
+        struct.pack_into("<Q", vt1, 0x20, 0x0311C790 if use_noop_op else STUB_OP20)
+        struct.pack_into("<Q", vt1, 0x48, 0x0311C7B0 if use_noop_op else STUB_OP48)
+        struct.pack_into("<Q", vt1, 0x50, 0x0311C7C0 if use_noop_op else STUB_OP50)
+        struct.pack_into("<Q", vt1, 0x58, 0x0311C7D0 if use_noop_op else STUB_OP58)
+
+        vt_b = bytearray(0x48)
+        struct.pack_into("<Q", vt_b, 0x28, STUB_BL28)
+        struct.pack_into("<Q", vt_b, 0x30, STUB_BL30)
+
+        vt_x = bytearray(0x40)
+        struct.pack_into("<Q", vt_x, 0x20, STUB_XL20)
+
+        buf0_b = bytearray(0x120)
+        buf1_b = bytearray(0x120)
+        struct.pack_into("<Q", buf0_b, 0x00, VT_BUF)
+        struct.pack_into("<Q", buf1_b, 0x00, VT_BUF)
+        for off in range(0x18, 0x110, 4):
+            struct.pack_into("<I", buf0_b, off, 0xA0000000 | off)
+            struct.pack_into("<I", buf1_b, off, 0xB0000000 | off)
+        for bit, off in enumerate([0x38, 0x20, 0x48, 0x60, 0x78]):
+            struct.pack_into("<I", buf1_b, off, 0 if (zero_mask & (1 << bit)) else 7)
+
+        bent_b = struct.pack("<iiii", 0, 1, 2, 1 if shadow_diff else 0)
+        xent_b = struct.pack("<ii6I", 0, 0, 1, 2, 3, 4, 5, 6)
+
+        ov_arr_b = struct.pack("<iIQ", 0, 0, OV_OBJ)
+        ov_obj_b = bytearray(0x28)
+        struct.pack_into("<Q", ov_obj_b, 0x18, OV_EX)
+        ov_ex_b = bytearray(0x40)
+        struct.pack_into("<Q", ov_ex_b, 0x18, OV_REP)
+        struct.pack_into("<Q", ov_ex_b, 0x28, OV_B)
+        struct.pack_into("<i", ov_ex_b, 0x30, 1)
+        ov_rep_b = struct.pack("<ii", 0, 1) # skip op0, run op1
+
+        ms_ptr = HEAP_BASE + 0x2000 if mon_on else 0
+
+        def s_tls(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            sx(0, ms_ptr)
+        def s_mon(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("mon", addr, gx(0), gx(1)))
+        def s_mon1(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("mon1", addr, gx(0)))
+        def s_bl28(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("bl28", gx(0), gx(1)))
+            sx(0, gx(1) + 0x40)
+        def s_bl30(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("bl30", gx(0), gx(1)))
+        def s_xl20(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("xl20", gx(0), gx(1)))
+        def s_op20(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("op20", gx(0), gx(1)))
+        def s_op48(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("op48", gx(0), gx(1), gx(2), gx(3)))
+            sx(0, 0x80)
+        def s_op50(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("op50", gx(0), gx(1)))
+            sx(0, 0x100)
+        def s_op58(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("op58", gx(0), gx(1), gx(2)))
+
+        h.run_both(
+            pc=0x0305CF70,
+            x_in={0: INST, 1: CTX},
+            s_in={},
+            mem_init={
+                ms_key_va: struct.pack("<H", 7),
+                INST: bytes(inst_b), CTX: bytes(ctx_b), WORLD: bytes(w_b),
+                CD: bytes(cd_b), STATES: struct.pack("<Q", ST0), ST0: bytes(st_b),
+                OPS: struct.pack("<2Q", OP0, OP1),
+                OP0: struct.pack("<Q", VT_OP0), OP1: struct.pack("<Q", VT_OP1),
+                VT_OP0: bytes(vt0), VT_OP1: bytes(vt1),
+                BUFS: struct.pack("<2Q", BUF0, BUF1),
+                BUF0: bytes(buf0_b), BUF1: bytes(buf1_b), VT_BUF: bytes(vt_b),
+                XFS: struct.pack("<Q", XF0), XF0: struct.pack("<Q", VT_XF), VT_XF: bytes(vt_x),
+                BENT: bent_b, XENT: xent_b, OIDX: struct.pack("<ii", 0, 1),
+                OV_ARR: ov_arr_b, OV_OBJ: bytes(ov_obj_b), OV_EX: bytes(ov_ex_b),
+                OV_REP: ov_rep_b, OV_B: bent_b,
+            },
+            check_ranges=[(CTX, 0x40), (BUF0, 0x120), (BUF1, 0x120)],
+            stubs={
+                0x02F86E40: s_tls,
+                0x02FB7D70: s_mon, 0x02FB7DE0: s_mon, 0x02FB8100: s_mon, 0x02FB8130: s_mon1,
+                STUB_BL28: s_bl28, STUB_BL30: s_bl30, STUB_XL20: s_xl20,
+                STUB_OP20: s_op20, STUB_OP48: s_op48, STUB_OP50: s_op50, STUB_OP58: s_op58,
+            },
+            label=f"0305cf70/{name}",
+        )
+        cases += 1
+    print(f"      PASS: 0x0305cf70 ({cases} cases incl. shadow copy, scratch 0x0305d310, override, monitor) — 100% bit-exact!")
+    return cases
+
+
+def test_0305d5e0(h: Harness) -> int:
+    print("[12/13] Testing 0x0305d5e0 (hclClothInstance post-op + inlined 0x030971d0)...")
+    ms_key_va = struct.unpack_from("<Q", h.main_img_clean, 0x0432A848 - MAIN_BASE)[0]
+
+    INST   = HEAP_BASE + 0x0100
+    CTX    = HEAP_BASE + 0x0300
+    WORLD  = HEAP_BASE + 0x0400
+    CD     = HEAP_BASE + 0x0600
+    STATES = HEAP_BASE + 0x0700
+    ST0    = HEAP_BASE + 0x0800
+    BUFS   = HEAP_BASE + 0x0900
+    BUF0   = HEAP_BASE + 0x0A00
+    BUF1   = HEAP_BASE + 0x0C00
+    VT_BUF = HEAP_BASE + 0x0E00
+    XFS    = HEAP_BASE + 0x0F00
+    XF0    = HEAP_BASE + 0x0F80
+    VT_XF  = HEAP_BASE + 0x1000
+    BENT   = HEAP_BASE + 0x1100
+    XENT   = HEAP_BASE + 0x1200
+    SCR_A  = HEAP_BASE + 0x1300
+    USED_A = HEAP_BASE + 0x1340
+
+    STUB_BU38 = STUB_BASE + 0x670
+    STUB_XU28 = STUB_BASE + 0x680
+
+    cases = 0
+    for name, lock_en, shadow_diff, match_mask, has_scr, mon_on in [
+        ("basic_no_scr",     1, False, 0,    False, False),
+        ("shadow_all_match", 1, True,  0x1F, True,  False),
+        ("shadow_partial",   0, True,  0x0B, True,  True),
+        ("scr_not_found",    1, True,  0x00, True,  False),
+    ]:
+        inst_b = bytearray(0x180)
+        struct.pack_into("<Q", inst_b, 0x18, CD)
+        struct.pack_into("<Q", inst_b, 0x20, BUFS)
+        struct.pack_into("<Q", inst_b, 0x30, XFS)
+        struct.pack_into("<i", inst_b, 0x134, 0)
+
+        scr_val = 0x06500100 if name != "scr_not_found" else 0x06599999
+        ctx_b = bytearray(0x40)
+        struct.pack_into("<Q", ctx_b, 0x08, WORLD)
+        struct.pack_into("<Q", ctx_b, 0x10, INST)
+        struct.pack_into("<Q", ctx_b, 0x18, scr_val)
+        ctx_b[0x20] = lock_en
+        struct.pack_into("<I", ctx_b, 0x24, 0x00C0FFEE)
+
+        w_b = bytearray(0x140)
+        struct.pack_into("<Q", w_b, 0xE0, SCR_A)
+        struct.pack_into("<i", w_b, 0xE8, 3 if has_scr else 0)
+        struct.pack_into("<Q", w_b, 0xF0, USED_A)
+
+        cd_b = bytearray(0x80)
+        struct.pack_into("<Q", cd_b, 0x60, STATES)
+
+        st_b = bytearray(0x60)
+        struct.pack_into("<Q", st_b, 0x30, BENT)
+        struct.pack_into("<i", st_b, 0x38, 1)
+        struct.pack_into("<Q", st_b, 0x40, XENT)
+        struct.pack_into("<i", st_b, 0x48, 1)
+
+        vt_b = bytearray(0x48)
+        struct.pack_into("<Q", vt_b, 0x38, STUB_BU38)
+        vt_x = bytearray(0x40)
+        struct.pack_into("<Q", vt_x, 0x28, STUB_XU28)
+
+        buf0_b = bytearray(0x120)
+        buf1_b = bytearray(0x120)
+        struct.pack_into("<Q", buf0_b, 0x00, VT_BUF)
+        struct.pack_into("<Q", buf1_b, 0x00, VT_BUF)
+        struct.pack_into("<i", buf0_b, 0x110, 99)
+        for bit, (p_off, c_off) in enumerate([(0x30, 0x38), (0x18, 0x20), (0x40, 0x48), (0x58, 0x60), (0x70, 0x78)]):
+            struct.pack_into("<Q", buf0_b, p_off, 0x11110000 + p_off)
+            struct.pack_into("<Q", buf1_b, p_off, (0x11110000 + p_off) if (match_mask & (1 << bit)) else (0x22220000 + p_off))
+            struct.pack_into("<I", buf1_b, c_off, 55)
+
+        ms_ptr = HEAP_BASE + 0x2000 if mon_on else 0
+
+        def s_tls(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            sx(0, ms_ptr)
+        def s_mon(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("mon", addr, gx(0), gx(1)))
+        def s_mtx(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("mtx", addr, gx(0)))
+        def s_bu38(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("bu38", gx(0)))
+        def s_xu28(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("xu28", gx(0)))
+
+        h.run_both(
+            pc=0x0305D5E0,
+            x_in={0: INST, 1: CTX},
+            s_in={},
+            mem_init={
+                ms_key_va: struct.pack("<H", 7),
+                INST: bytes(inst_b), CTX: bytes(ctx_b), WORLD: bytes(w_b),
+                CD: bytes(cd_b), STATES: struct.pack("<Q", ST0), ST0: bytes(st_b),
+                BUFS: struct.pack("<2Q", BUF0, BUF1),
+                BUF0: bytes(buf0_b), BUF1: bytes(buf1_b), VT_BUF: bytes(vt_b),
+                XFS: struct.pack("<Q", XF0), XF0: struct.pack("<Q", VT_XF), VT_XF: bytes(vt_x),
+                BENT: struct.pack("<iiii", 0, 0, 0, 1 if shadow_diff else 0),
+                XENT: struct.pack("<8I", 0, 0, 0, 0, 0, 0, 0, 0),
+                SCR_A: struct.pack("<3Q", 0x06500000, 0x06500100, 0x06500200),
+                USED_A: bytes([1, 1, 1, 0]),
+            },
+            check_ranges=[(INST, 0x180), (CTX, 0x40), (BUF0, 0x120), (BUF1, 0x120), (USED_A, 4)],
+            stubs={
+                0x02F86E40: s_tls,
+                0x02FB7D70: s_mon, 0x02FB7DE0: s_mon,
+                0x0320E990: s_mtx, 0x0320E9D0: s_mtx,
+                STUB_BU38: s_bu38, STUB_XU28: s_xu28,
+            },
+            label=f"0305d5e0/{name}",
+        )
+        cases += 1
+    print(f"      PASS: 0x0305d5e0 ({cases} cases incl. un-alias, unlock, scratch release 0x030971d0) — 100% bit-exact!")
+    return cases
+
+
+def test_0311f850(h: Harness) -> int:
+    print("[13/13] Testing 0x0311f850 (hclSimulateOperator vertex normal recomputation)...")
+    rng = random.Random(1713)
+    ms_key_va = struct.unpack_from("<Q", h.main_img_clean, 0x0432A848 - MAIN_BASE)[0]
+
+    SIM_DATA = HEAP_BASE + 0x0100
+    SETUP    = HEAP_BASE + 0x0300
+    POS_BUF  = HEAP_BASE + 0x0600
+    NORM_BUF = HEAP_BASE + 0x1000
+    IDX_BUF  = HEAP_BASE + 0x1A00
+    FLIPS    = HEAP_BASE + 0x2000
+
+    cases = 0
+    for n_verts, n_tris, flip_pat, degen, mon_on in [
+        (0,  0,  0x00, False, False),
+        (3,  1,  0x00, False, False),
+        (3,  1,  0x80, False, False),
+        (6,  7,  0xAA, False, False),
+        (8,  8,  0xFF, False, False),
+        (9,  9,  0x55, False, True),
+        (15, 16, 0xC3, False, False),
+        (17, 17, 0x96, False, False),
+        (20, 25, 0x3C, False, False),
+        (12, 10, 0xF0, True,  False),
+    ]:
+        sim_b = bytearray(0x60)
+        struct.pack_into("<Q", sim_b, 0x18, SETUP)
+        struct.pack_into("<Q", sim_b, 0x20, POS_BUF)
+        struct.pack_into("<Q", sim_b, 0x40, NORM_BUF)
+
+        setup_b = bytearray(0x180)
+        struct.pack_into("<i", setup_b, 0x48, n_verts)
+        struct.pack_into("<Q", setup_b, 0x160, IDX_BUF)
+        struct.pack_into("<i", setup_b, 0x168, n_tris * 3)
+        struct.pack_into("<Q", setup_b, 0x170, FLIPS)
+
+        pos_b = bytearray(max(1, n_verts) * 16)
+        for v in range(n_verts):
+            if degen and v < 3:
+                px, py, pz, pw = 1.0, 2.0, 3.0, 1.0
+            else:
+                px, py, pz, pw = (f32(rng.uniform(-5, 5)) for _ in range(4))
+            struct.pack_into("<4f", pos_b, v * 16, px, py, pz, pw)
+
+        norm_b = bytes([0xCC] * (max(1, n_verts) * 16))
+        idx_b = bytearray(max(1, n_tris) * 6)
+        for t in range(n_tris):
+            if degen and t == 0:
+                a, b, c_i = 0, 1, 2
+            else:
+                a = t % n_verts
+                b = (t * 3 + 1) % n_verts
+                c_i = (t * 5 + 2) % n_verts
+            struct.pack_into("<3H", idx_b, t * 6, a, b, c_i)
+
+        flips_b = bytes([(flip_pat ^ (i * 0x1D)) & 0xFF for i in range(max(1, (n_tris + 7) // 8 + 1))])
+        ms_ptr = HEAP_BASE + 0x2800 if mon_on else 0
+
+        def s_tls(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            sx(0, ms_ptr)
+        def s_mon(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            log.append(("mon", addr, gx(0), gx(1)))
+        def s_memset(side, addr, gx, sx, gs0, ss0, rd, wr, log):
+            dst, val, cnt = gx(0), gx(1) & 0xFF, gx(2)
+            if cnt:
+                wr(dst, bytes([val]) * cnt)
+            sx(0, dst)
+
+        h.run_both(
+            pc=0x0311F850,
+            x_in={0: 0, 1: SIM_DATA},
+            s_in={},
+            mem_init={
+                ms_key_va: struct.pack("<H", 7),
+                SIM_DATA: bytes(sim_b), SETUP: bytes(setup_b),
+                POS_BUF: bytes(pos_b), NORM_BUF: norm_b,
+                IDX_BUF: bytes(idx_b), FLIPS: flips_b,
+            },
+            check_ranges=[(NORM_BUF, max(1, n_verts) * 16)],
+            stubs={0x02F86E40: s_tls, 0x02FB7D70: s_mon, 0x02FB7DE0: s_mon, 0x0320E440: s_memset},
+            label=f"0311f850/v{n_verts}_t{n_tris}_f{flip_pat:02x}",
+        )
+        cases += 1
+    print(f"      PASS: 0x0311f850 ({cases} cases across batch-8/rem, flips, degenerate, .w lane) — 0-ULP bit-exact!")
+    return cases
+
+
+def test_wave_t_cloth_lod_sync(tmpdir: Path) -> int:
+    """Wave T Fix 1: Verify Core-1 -> Core-2 cloth_lod synchronization across T17HclBatch fan-out."""
+    print("[14/14] Testing Wave T Fix 1 (Core-1/Core-2 cloth_lod sync in T17HclBatch fan-out)...")
+    t17_wrap = f"""
+#include "rt.h"
+#undef ACNH_HOT
+#define ACNH_HOT
+#include "{ROOT / 'runtime' / 'hle' / 'game_hot_hle_t17_cloth.c'}"
+"""
+    harness_src = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "cpu.h"
+#include "guest_mem.h"
+#include "game_hot_hle_t17_cloth.h"
+
+extern void hle_game_03097330_ex(Cpu *c, uint32_t alt_hcl_ctx);
+
+uint8_t *g_guest_base = NULL;
+uint8_t *g_guest_arena = NULL;
+size_t   g_guest_arena_size = 0;
+
+static uint32_t g_lod_by_core[4] = { 0u, 0u, 0u, 0u };
+static uint32_t g_cur_core = 1u;
+static uint32_t g_seen_lod[2] = { 0xffffffffu, 0xffffffffu };
+static uint32_t g_seen_core[2] = { 0xffffffffu, 0xffffffffu };
+static uint32_t g_op_calls = 0u;
+
+uint64_t wiiu_time_ns(void) { return 0ull; }
+void hle_override(uint64_t a, void (*fn)(Cpu *), const char *name) { (void)a; (void)fn; (void)name; }
+void hle_nn_os_lock_mutex(Cpu *c) { (void)c; }
+void hle_nn_os_unlock_mutex(Cpu *c) { (void)c; }
+uint32_t rt_current_core(const Cpu *c) { (void)c; return g_cur_core; }
+
+uint32_t acnh_perf_get_cloth_lod(uint32_t core_idx) { return g_lod_by_core[core_idx & 3u]; }
+void acnh_perf_set_cloth_lod(uint32_t core_idx, uint32_t lod) { g_lod_by_core[core_idx & 3u] = lod; }
+
+// Stubs for other non-standalone direct-call targets in t17_cloth.c
+void hle_game_02fb7d70(Cpu *c) { (void)c; }
+void hle_game_02fb7de0(Cpu *c) { (void)c; }
+void hle_game_030a3dd0(Cpu *c) { (void)c; }
+void hle_game_030b2120(Cpu *c) { (void)c; }
+void hle_game_0311cc80(Cpu *c) { (void)c; }
+void hle_game_03124910_nb(Cpu *c, ClothNativeBuf *nb) { (void)c; (void)nb; }
+void hle_game_031877e0_nb(Cpu *c, ClothNativeBuf *nb) { (void)c; (void)nb; }
+void hle_game_0318a380(Cpu *c) { (void)c; }
+
+void rt_dispatch(Cpu *c) {
+    if (c->pc == 0x03190000ull) {
+        if (g_op_calls < 2u) {
+            g_seen_core[g_op_calls] = g_cur_core;
+            g_seen_lod[g_op_calls]  = acnh_perf_get_cloth_lod(g_cur_core);
+        }
+        g_op_calls++;
+    }
+}
+
+uint32_t t12_amc_can_fanout_cloth(const Cpu *c) { (void)c; return 1u; }
+uint32_t t12_amc_try_fanout_cloth_insts(
+    Cpu *c,
+    uint32_t count,
+    void (*fn)(Cpu *c, uint32_t idx, void *user),
+    void *user) {
+    // Run idx 0 on Core 1 and idx 1 on Core 2!
+    if (count >= 1u) {
+        g_cur_core = 1u;
+        fn(c, 0u, user);
+    }
+    if (count >= 2u) {
+        g_cur_core = 2u;
+        fn(c, 1u, user);
+        g_cur_core = 1u;
+    }
+    return 1u;
+}
+
+int test_run_lod_sync(uint8_t *mem, uint32_t world, uint32_t arg1, uint32_t alt_ctx,
+                      uint32_t inst_arr, uint32_t c1_lod, uint32_t c2_stale_lod,
+                      uint32_t *out_c1_seen, uint32_t *out_c2_seen,
+                      uint32_t *out_c1_after, uint32_t *out_c2_after) {
+    g_guest_base = mem;
+    g_lod_by_core[1] = c1_lod;
+    g_lod_by_core[2] = c2_stale_lod;
+    g_cur_core = 1u;
+    g_op_calls = 0u;
+    g_seen_lod[0] = g_seen_lod[1] = 0xffffffffu;
+    g_seen_core[0] = g_seen_core[1] = 0xffffffffu;
+
+    Cpu c;
+    memset(&c, 0, sizeof c);
+    c.mem  = mem;
+    c.sp   = 0x06318000ull;
+    c.x[0] = (uint64_t)world;
+    c.x[1] = (uint64_t)arg1;
+    c.x[2] = (uint64_t)inst_arr;
+    float dt = 1.0f / 30.0f;
+    le_stf32(c.v[0].b, dt);
+
+    hle_game_03097330_ex(&c, alt_ctx);
+
+    *out_c1_seen  = g_seen_lod[0];
+    *out_c2_seen  = g_seen_lod[1];
+    *out_c1_after = g_lod_by_core[1];
+    *out_c2_after = g_lod_by_core[2];
+    return (g_op_calls == 2u && g_seen_core[0] == 1u && g_seen_core[1] == 2u) ? 1 : 0;
+}
+"""
+    wc = tmpdir / "t17_wave_t_wrap.c"
+    wc.write_text(t17_wrap)
+    hc = tmpdir / "t17_wave_t_harness.c"
+    hc.write_text(harness_src)
+    so = tmpdir / "libt17_wave_t.dylib"
+    cmd = [
+        "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
+        f"-I{ROOT / 'runtime' / 'include'}",
+        f"-I{ROOT / 'runtime' / 'hle'}",
+        str(wc), str(hc), "-lm", "-o", str(so),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Wave T t17 host compile failed:\n{res.stdout}\n{res.stderr}")
+    tlib = ctypes.CDLL(str(so))
+    u32p = ctypes.POINTER(ctypes.c_uint32)
+    tlib.test_run_lod_sync.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        u32p, u32p, u32p, u32p,
+    ]
+    tlib.test_run_lod_sync.restype = ctypes.c_int
+
+    mem = (ctypes.c_uint8 * ARENA_SIZE)()
+    mem_ptr = ctypes.addressof(mem)
+
+    def wr8(va, v):  mem[va] = v & 0xFF
+    def wr32(va, v): struct.pack_into("<I", mem, va, v & 0xFFFFFFFF)
+    def wr64(va, v): struct.pack_into("<Q", mem, va, v & 0xFFFFFFFFFFFFFFFF)
+
+    base     = HEAP_BASE + 0x10000
+    world    = base + 0x0000
+    arg1_ctx = base + 0x0400
+    alt_ctx  = base + 0x0500
+    inst_arr = base + 0x0600
+    arr_ptr  = base + 0x0620
+    inst0    = base + 0x0800
+    inst1    = base + 0x0A00
+    cd       = base + 0x0C00
+    states_a = base + 0x0D00
+    state0   = base + 0x0D40
+    op_idx_a = base + 0x0DC0
+    ops_arr  = base + 0x0E00
+    op_obj   = base + 0x0E40
+    op_vtbl  = base + 0x0E80
+
+    # Minimal valid hclWorld + 2 disjoint hclClothInstances each with 1 operator (0x03190000)
+    wr64(world + 0xc0, 0)
+    wr64(world + 0xc8, 0)
+    wr32(world + 0x58, 0)
+    wr8(world + 0x120, 0)
+
+    wr64(inst_arr + 0x00, arr_ptr)
+    wr32(inst_arr + 0x08, 2)
+    wr64(arr_ptr + 0x00, inst0)
+    wr64(arr_ptr + 0x08, inst1)
+
+    for inst in (inst0, inst1):
+        wr8(inst + 0x130, 1)    # enabled
+        wr32(inst + 0x134, 0)   # state_idx = 0
+        wr64(inst + 0x18, cd)   # cloth_data
+        wr32(inst + 0x28, 0)    # 0 buffers (trivially disjoint)
+        wr32(inst + 0x38, 0)    # 0 transform sets
+
+    wr64(cd + 0x50, ops_arr)
+    wr64(cd + 0x60, states_a)
+    wr64(states_a + 0x00, state0)
+    wr64(state0 + 0x20, op_idx_a)
+    wr32(state0 + 0x28, 1)      # num_ops = 1
+    wr32(op_idx_a + 0x00, 0)
+    wr64(ops_arr + 0x00, op_obj)
+    wr64(op_obj + 0x00, op_vtbl)
+    wr64(op_vtbl + 0x28, 0x03190000)
+
+    cases = 0
+    for c1_lod, c2_stale in [(0, 2), (1, 0), (1, 2), (0, 1), (2, 0), (2, 2)]:
+        c1_seen, c2_seen, c1_after, c2_after = (
+            ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint32()
+        )
+        ok = tlib.test_run_lod_sync(
+            mem_ptr, world, arg1_ctx, alt_ctx, inst_arr, c1_lod, c2_stale,
+            ctypes.byref(c1_seen), ctypes.byref(c2_seen),
+            ctypes.byref(c1_after), ctypes.byref(c2_after),
+        )
+        assert ok == 1, f"Fan-out did not run on both cores for ({c1_lod}, {c2_stale})"
+        assert c1_seen.value == c1_lod, f"Core 1 saw LOD {c1_seen.value}, expected {c1_lod}"
+        assert c2_seen.value == c1_lod, (
+            f"Core 2 saw stale LOD {c2_seen.value}, expected Core-1 LOD {c1_lod} (stale was {c2_stale})"
+        )
+        assert c1_after.value == c1_lod, f"Core 1 LOD mutated to {c1_after.value}"
+        assert c2_after.value == c2_stale, (
+            f"Core 2 LOD not restored: got {c2_after.value}, expected {c2_stale}"
+        )
+        cases += 1
+
+    print(f"      PASS: Wave T Fix 1 ({cases} C1/C2 cloth_lod sync + restore combinations) — 100% exact!")
+    return cases
+
+
 def main():
     main_nso = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     if not main_nso.exists():
@@ -2261,15 +2908,25 @@ def main():
         total += test_02f449b0(h)
         total += test_02f49150(h)
 
-        print("[8/9] Checking registration table entries...")
+        print("[8/13] Checking registration table entries...")
         n = lib.test_t17_count()
         pcs = [lib.test_t17_pc(i) for i in range(n)]
-        expected = {0x03139F40, 0x0311EDA0, 0x030C35E0, 0x03097330, 0x01C8E620, 0x02F449B0, 0x02F49150}
+        expected = {
+            0x03139F40, 0x0311EDA0, 0x030C35E0, 0x03097330,
+            0x0318A350, 0x030A3DA0, 0x030B20F0,
+            0x0305CF70, 0x0305D5E0, 0x0311F850,
+            0x01C8E620, 0x02F449B0, 0x02F49150,
+        }
         assert expected.issubset(set(pcs)), f"Missing entries: {[hex(x) for x in expected - set(pcs)]}"
         print(f"      PASS: {n} entries registered: {', '.join(f'{x:#010x}' for x in pcs)}")
 
         total += test_cloth_native_chain(main_nso, Path(tmp))
-        print(f"\nALL TIER-17 CLOTH, PHIVE IK, SENSOR & NATIVE-CHAIN TESTS PASSED ({total} CASES, 100% 0-ULP BIT-EXACT)!")
+        total += test_wave_f_wrappers(h)
+        total += test_0305cf70(h)
+        total += test_0305d5e0(h)
+        total += test_0311f850(h)
+        total += test_wave_t_cloth_lod_sync(Path(tmp))
+        print(f"\nALL TIER-17 CLOTH, PHIVE IK, SENSOR & WAVE-F/WAVE-T TESTS PASSED ({total} CASES, 100% 0-ULP BIT-EXACT)!")
 
 
 if __name__ == "__main__":

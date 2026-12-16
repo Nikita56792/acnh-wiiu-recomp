@@ -30,7 +30,8 @@ typedef int GX2InvalidateMode;
 static uint8_t guest[2*1024*1024];
 static size_t g_guest_arena_size=sizeof guest;
 static struct { uint64_t frame_count; bool initialized; } g_gx2={0,true};
-static uint32_t s_page_dirty_gen[32], s_noncoh_attr_clean_gen[32];
+static uint32_t s_page_dirty_gen[32];
+static uint32_t g_gx2_noncoh_attr_clean_gen[32];
 static uint32_t s_sub_flush_gen=1, s_sub_page_flushed_gen[32], g_guest_dirty_pages[1];
 static uint16_t s_sub_page_flushed_mask[32][3];
 static unsigned flushes, hashes;
@@ -75,12 +76,32 @@ int main(void) {
     gx2_flush_guest_buffer(ga,1024,GX2_INVALIDATE_MODE_UNIFORM_BLOCK);
     assert(flushes==3 && hashes==4);
     puts("PASS: production noncoherent UBO flush catches interior writes across same-frame submits, hashes once per submit");
-    unsigned h=hashes;
+    unsigned h=hashes, fa=flushes;
     gx2_flush_guest_buffer(ga,1024,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
+    assert(flushes==fa+1 && hashes==h && (last_mode & GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER));
+    // Next submit with identical page dirty_gen: 0 hashes, 0 flushes (restored s_noncoh_attr_clean_gen fast path).
     s_sub_flush_gen++;
     gx2_flush_guest_buffer(ga,1024,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
-    assert(hashes==h && flushes==4);
-    puts("PASS: static ATTRIBUTE_BUFFER dirty-generation fast path retains zero content scans");
+    assert(hashes==h && flushes==fa+1);
+    // Page dirty_gen++ invalidates clean_gen -> flushes full 64 KiB page once with 0 hashes!
+    s_page_dirty_gen[0]++;
+    dirty_gen++;
+    gx2_flush_guest_buffer(ga,1024,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
+    assert(hashes==h && flushes==fa+2 && (last_mode & GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER));
+    // Subsequent submit with unchanged dirty_gen skips again with 0 hashes and 0 flushes.
+    s_sub_flush_gen++;
+    gx2_flush_guest_buffer(ga,1024,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
+    assert(hashes==h && flushes==fa+2);
+    // Multi-page dirty span coalesces into a single GX2Invalidate run with 0 hashes.
+    uint64_t ga_mp=GUEST_LO+GUEST_PAGE_SIZE+4096;
+    gx2_flush_guest_buffer(ga_mp,GUEST_PAGE_SIZE+4096,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
+    assert(hashes==h && flushes==fa+3 && (last_mode & GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER));
+    gx2_flush_guest_buffer(ga_mp,GUEST_PAGE_SIZE+4096,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
+    assert(hashes==h && flushes==fa+3);
+    s_page_dirty_gen[2]++;
+    gx2_flush_guest_buffer(ga_mp,GUEST_PAGE_SIZE+4096,GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER);
+    assert(hashes==h && flushes==fa+4);
+    puts("PASS: non-coherent ATTRIBUTE_BUFFER uses zero-hash clean-gen fast path, flushes on dirty_gen++, and coalesces dirty pages");
     unsigned f=flushes; h=hashes;
     uint64_t ga2=GUEST_LO+8192;
     gx2_flush_guest_buffer(ga2,1024,GX2_INVALIDATE_MODE_UNIFORM_BLOCK);

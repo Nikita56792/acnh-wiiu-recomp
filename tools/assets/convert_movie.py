@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Transcode ACNH OpeningMovie.webm (VP9 + Vorbis) into Wii U hardware-decodable
-H.264 Main Level 4.0 1280x720@30fps Annex-B (.h264) + 48 kHz stereo PCM audio.
+H.264 Main Level 3.1 1280x720@30fps Annex-B (.h264) + 48 kHz stereo PCM audio.
 
 Wii U H264DEC hardware constraints satisfied:
-  - Profile: Main (Level 4.0, max 1280x720@30fps, yuv420p)
+  - Profile: Main (Level 3.1, max 1280x720@30fps, yuv420p; ~22 MiB vs ~36.5 MiB for L4.0)
   - No B-frames (-bf 0) so decode order == display order with minimal DPB memory
   - Annex-B byte-stream with explicit AUD + repeated SPS/PPS on every IDR (30-frame GOP)
   - Audio: 48 kHz stereo 16-bit big-endian PCM (.s16be.pcm for zero-swap AX DMA)
@@ -11,6 +11,7 @@ Wii U H264DEC hardware constraints satisfied:
 """
 from __future__ import annotations
 
+import os
 import argparse
 import json
 from pathlib import Path
@@ -18,13 +19,9 @@ import shutil
 import subprocess
 import sys
 
-DEFAULT_ROMFS = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/1"
-)
-DEFAULT_OUT_DIR = Path(
-    "build/romfs_wiiu/Movie"
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
+DEFAULT_OUT_DIR = REPO_ROOT / "build/romfs_wiiu/Movie"
 
 
 def find_bin(name: str) -> str:
@@ -55,7 +52,7 @@ def convert_movie(src: Path, out_dir: Path, bitrate: str = "4500k", maxrate: str
     out_pcm  = out_dir / f"{stem}.s16be.pcm"
     out_meta = out_dir / f"{stem}.json"
 
-    print(f"[movie] Transcoding video {src.name} -> {out_h264} (1280x720@30fps H.264 Main L4.0 Annex-B) ...", flush=True)
+    print(f"[movie] Transcoding video {src.name} -> {out_h264} (1280x720@30fps H.264 Main L3.1 Annex-B) ...", flush=True)
     vid_cmd = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "warning",
         "-i", str(src),
@@ -64,7 +61,7 @@ def convert_movie(src: Path, out_dir: Path, bitrate: str = "4500k", maxrate: str
         "-r", "30",
         "-c:v", "libx264",
         "-profile:v", "main",
-        "-level:v", "4.0",
+        "-level:v", "3.1",
         "-pix_fmt", "yuv420p",
         "-bf", "0",
         "-refs", "2",

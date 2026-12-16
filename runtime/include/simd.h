@@ -548,10 +548,12 @@ void  hot0_v_fidx_mul4(Cpu *c, int d, int n, int m, int idx);
 void  hot0_v_fidx_mla4(Cpu *c, int d, int n, int m, int idx);
 float hot0_fast_sinf(float x);
 float hot0_fast_cosf(float x);
+float hot0_fast_tanf(float x);
 float hot0_fast_acosf(float x);
 #else
 #define hot0_fast_sinf(x)  sinf(x)
 #define hot0_fast_cosf(x)  cosf(x)
+#define hot0_fast_tanf(x)  tanf(x)
 #define hot0_fast_acosf(x) acosf(x)
 #endif
 

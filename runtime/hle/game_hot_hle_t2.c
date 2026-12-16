@@ -18,8 +18,12 @@
 #include "guest_mem.h"
 
 #ifndef GAME_HOT_HLE_STANDALONE
+#include "nvn.h"
 #include "rt.h"
 #else
+#ifndef ACNH_HOT
+#define ACNH_HOT
+#endif
 void guest_call(Cpu *c, uint64_t addr);
 #endif
 
@@ -28,6 +32,7 @@ void guest_call(Cpu *c, uint64_t addr);
 // ============================================================================
 
 static inline uint8_t  m_ld8(const uint8_t *m, uint32_t a)  { return le_ld8(m + a); }
+static inline uint16_t m_ld16(const uint8_t *m, uint32_t a) { return le_ld16(m + a); }
 static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32(m + a); }
 static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64(m + a); }
 static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32(m + a); }
@@ -37,6 +42,113 @@ static inline void m_st8(uint8_t *m, uint32_t a, uint8_t v)   { le_st8(m + a, v)
 static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32(m + a, v); }
 static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64(m + a, v); }
 static inline void m_stf32(uint8_t *m, uint32_t a, float v)   { le_stf32(m + a, v); }
+
+// Fast guest call preserving caller's LR while setting exact AArch64 return address.
+static inline void t2_call(Cpu *c, uint64_t target, uint64_t ret_lr) {
+    uint64_t saved_lr = c->x[30];
+    c->x[30] = ret_lr;
+#ifdef GAME_HOT_HLE_STANDALONE
+    guest_call(c, target);
+#else
+    c->pc = target;
+    rt_dispatch(c);
+#endif
+    c->x[30] = saved_lr;
+}
+
+// Out-of-line ldx32/stx32 atomic OR (ZERO raw lwarx/stwcx. emitted in this TU).
+static inline uint32_t t2_atomic_or32(Cpu *c, uint32_t a, uint32_t bits) {
+#ifdef GAME_HOT_HLE_STANDALONE
+    uint32_t old = m_ld32(c->mem, a);
+    m_st32(c->mem, a, old | bits);
+    return old;
+#else
+    uint32_t old;
+    do {
+        old = (uint32_t)ldx32(c, (uint64_t)a);
+    } while (stx32(c, (uint64_t)a, (uint64_t)(old | bits)) != 0u);
+    return old;
+#endif
+}
+
+// ============================================================================
+// Direct NVN C bridge dispatch (Wave J P2.4: 0x029a9960, 0x029ca240, 0x029ca4a0)
+// ============================================================================
+
+#ifndef GAME_HOT_HLE_STANDALONE
+
+#define T2_NVN_PROCS(X) \
+    X(nvnCommandBufferSetScissor) \
+    X(nvnCommandBufferSetViewport) \
+    X(nvnCommandBufferSetDepthRange) \
+    X(nvnCommandBufferSetRenderEnableConditional) \
+    X(nvnCommandBufferSetRenderEnable) \
+    X(nvnCommandBufferClearBuffer) \
+    X(nvnCommandBufferReportValue) \
+    X(nvnCommandBufferReportCounter) \
+    X(nvnCommandBufferClearColor) \
+    X(nvnCommandBufferClearDepthStencil)
+
+#define T2_DECL_NVN(name) \
+    static HostFn   s_t2_fn_##name   = NULL; \
+    static uint32_t s_t2_va_##name   = 0u; \
+    static uint32_t s_t2_slot_##name = 0u;
+T2_NVN_PROCS(T2_DECL_NVN)
+#undef T2_DECL_NVN
+
+static inline uint32_t t2_ld32_relaxed(const uint32_t *p) {
+#ifdef __WIIU__
+    return *p;
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline void t2_st32_relaxed(uint32_t *p, uint32_t v) {
+#ifdef __WIIU__
+    *p = v;
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline uint32_t t2_nvn_resolve_slot(const uint8_t *m, uint32_t got_va,
+                                           uint32_t *slot_cache) {
+    uint32_t slot = t2_ld32_relaxed(slot_cache);
+    if (__builtin_expect(slot == 0u, 0)) {
+        slot = m_ldp32(m, got_va);
+        t2_st32_relaxed(slot_cache, slot);
+    }
+    return slot;
+}
+
+static inline void t2_call_nvn_direct(Cpu *c, uint32_t got_va, uint32_t *slot_cache,
+                                      uint32_t expected_va, HostFn direct_fn,
+                                      uint64_t ret_lr) {
+    const uint8_t *m = c->mem;
+    uint32_t slot = t2_nvn_resolve_slot(m, got_va, slot_cache);
+    uint32_t lo   = m_ld32(m, slot);
+    uint32_t hi   = m_ld32(m, slot + 4u);
+    if (__builtin_expect(direct_fn != NULL && expected_va != 0u &&
+                         lo == expected_va && hi == 0u, 1)) {
+        direct_fn(c);
+        return;
+    }
+    t2_call(c, ((uint64_t)hi << 32) | (uint64_t)lo, ret_lr);
+}
+
+#define T2_CALL_NVN(c, got_va, proc_name, ret_lr) \
+    t2_call_nvn_direct((c), (got_va), &s_t2_slot_##proc_name, s_t2_va_##proc_name, s_t2_fn_##proc_name, (ret_lr))
+
+#else
+
+#define T2_CALL_NVN(c, got_va, proc_name, ret_lr) \
+    do { \
+        uint32_t _sl = m_ldp32((c)->mem, (got_va)); \
+        t2_call((c), m_ld64((c)->mem, _sl), (ret_lr)); \
+    } while (0)
+
+#endif
 
 static inline float u32_to_f32(uint32_t u) {
     float f;
@@ -1248,30 +1360,181 @@ void hle_game_029a9960(Cpu *c) {
 
     uint64_t cmdbuf = m_ld64(m, x21 + 0xc0u);
 
-    // Call 1: nvnCommandBufferSetViewport (via global ptr @ 0x04317c60)
-    uint64_t fn1 = m_ld64(m, m_ldp32(m, 0x04317c60u));
+    // Call 1: nvnCommandBufferSetScissor (GOT 0x04317c60 -> direct C NVN bridge)
     c->x[0] = cmdbuf;
     c->x[1] = (uint64_t)(uint32_t)w1;
     c->x[2] = (uint64_t)(uint32_t)w2;
     c->x[3] = (uint64_t)w20_w;
     c->x[4] = (uint64_t)w22_h;
-    guest_call(c, fn1);
+    T2_CALL_NVN(c, 0x04317c60u, nvnCommandBufferSetScissor, 0x029a9a28ull);
 
-    // Call 2: nvnCommandBufferSetScissor (via global ptr @ 0x04318808)
-    uint64_t fn2 = m_ld64(m, m_ldp32(m, 0x04318808u));
+    // Call 2: nvnCommandBufferSetViewport (GOT 0x04318808 -> direct C NVN bridge)
     c->x[0] = cmdbuf;
     c->x[1] = (uint64_t)(uint32_t)w1;
     c->x[2] = (uint64_t)(uint32_t)w2;
     c->x[3] = (uint64_t)w20_w;
     c->x[4] = (uint64_t)w22_h;
-    guest_call(c, fn2);
+    T2_CALL_NVN(c, 0x04318808u, nvnCommandBufferSetViewport, 0x029a9a54ull);
 
-    // Call 3: nvnCommandBufferSetDepthRange (via global ptr @ 0x04317be8)
-    uint64_t fn3 = m_ld64(m, m_ldp32(m, 0x04317be8u));
+    // Call 3: nvnCommandBufferSetDepthRange (GOT 0x04317be8 -> direct C NVN bridge)
     c->x[0] = cmdbuf;
     v_set32(&c->v[0], m_ld32(m, x19 + 0x1cu));
     v_set32(&c->v[1], m_ld32(m, x19 + 0x20u));
-    guest_call(c, fn3);
+    T2_CALL_NVN(c, 0x04317be8u, nvnCommandBufferSetDepthRange, 0x029a9a6cull);
+}
+
+// ============================================================================
+// Cluster 7 (Wave J P2.4): agl::RenderTargetColor & agl::RenderTargetDepth
+// 0x029ca240 (152L) & 0x029ca4a0 (153L) — direct C NVN bridge + out-of-line atomic OR
+// ============================================================================
+
+static inline void t2_rt_report_mode(Cpu *c, uint32_t drv, uint64_t cmdbuf, uint64_t addr21,
+                                     uint64_t lr_clr, uint64_t lr_rep) {
+    uint8_t mode = m_ld8(c->mem, drv + 0x5ccu);
+    if (mode == 1u) {
+        c->x[0] = cmdbuf;
+        c->x[1] = addr21;
+        c->x[2] = 4ull;
+        c->x[3] = 0ull;
+        T2_CALL_NVN(c, 0x04318880u, nvnCommandBufferClearBuffer, lr_clr);
+    } else if (mode == 2u) {
+        c->x[0] = cmdbuf;
+        c->x[1] = 0ull;
+        c->x[2] = addr21;
+        T2_CALL_NVN(c, 0x043188b0u, nvnCommandBufferReportValue, lr_rep);
+    } else if (mode == 3u) {
+        c->x[0] = cmdbuf;
+        c->x[1] = 0ull;
+        c->x[2] = addr21;
+        T2_CALL_NVN(c, 0x043188a0u, nvnCommandBufferReportCounter, lr_rep);
+    } else if (mode == 4u) {
+        c->x[0] = cmdbuf;
+        c->x[1] = 0x10ull;
+        c->x[2] = addr21;
+        T2_CALL_NVN(c, 0x043188a0u, nvnCommandBufferReportCounter, lr_rep);
+    }
+}
+
+ACNH_HOT void hle_game_029ca240(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t drv     = (uint32_t)c->x[0];
+    uint32_t cmd_ctx = (uint32_t)c->x[1];
+    uint32_t w22     = (uint32_t)c->x[2];
+    uint32_t tex     = (uint32_t)c->x[3];
+
+    int64_t  idx  = (int64_t)(int32_t)m_ld32(m, tex + 0x58u)
+                  - (int64_t)(uint64_t)m_ld16(m, drv + 0x3dau);
+    uint32_t cnt  = m_ld32(m, drv + 0x368u);
+    uint64_t arr  = m_ld64(m, drv + 0x370u);
+    uint32_t elem = (uint32_t)((cnt > (uint32_t)idx) ? (arr + ((uint64_t)idx << 5)) : arr);
+
+    uint32_t old_fl = t2_atomic_or32(c, elem + 4u, 2u);
+    uint32_t drv_fl = m_ld32(m, drv + 0x5c8u);
+    if ((drv_fl & (1u << 6)) == 0u ||
+        (m_ld32(m, elem + 4u) & 1u) == 0u ||
+        ((old_fl & 2u) != 0u && (drv_fl & (1u << 20)) == 0u)) {
+        c->x[0] = 0ull;
+        return;
+    }
+
+    uint32_t p10    = m_ldp32(m, m_ldp32(m, elem + 0x10u));
+    uint32_t id_c4  = (uint32_t)m_ld16(m, p10 + 0xc4u);
+    uint64_t cmdbuf = m_ld64(m, cmd_ctx + 0xc0u);
+    uint64_t addr21 = m_ld64(m, drv + 0x638u) + ((uint64_t)id_c4 << 5);
+
+    if ((drv_fl & (1u << 20)) != 0u) {
+        c->x[0] = cmdbuf;
+        c->x[1] = 1ull;
+        c->x[2] = addr21;
+        T2_CALL_NVN(c, 0x043188c0u, nvnCommandBufferSetRenderEnableConditional, 0x029ca318ull);
+        if ((m_ld8(m, drv + 0x5cau) & 0x80u) != 0u) {
+            t2_rt_report_mode(c, drv, cmdbuf, addr21, 0x029ca368ull, 0x029ca3acull);
+        }
+    }
+
+    c->x[0] = cmdbuf;
+    c->x[1] = (uint64_t)w22;
+    c->x[2] = 0x04a73a08ull;
+    c->x[3] = 0xfull;
+    T2_CALL_NVN(c, 0x043187e8u, nvnCommandBufferClearColor, 0x029ca3d0ull);
+
+    uint32_t fl2 = m_ld32(m, drv + 0x5c8u);
+    if ((fl2 & (1u << 20)) != 0u) {
+        if ((fl2 & (1u << 21)) != 0u) {
+            c->x[0] = cmdbuf;
+            c->x[1] = 1ull;
+            T2_CALL_NVN(c, 0x043188b8u, nvnCommandBufferSetRenderEnable, 0x029ca3f4ull);
+            fl2 = m_ld32(m, drv + 0x5c8u);
+        }
+        if ((fl2 & (1u << 23)) == 0u) {
+            t2_rt_report_mode(c, drv, cmdbuf, addr21, 0x029ca444ull, 0x029ca488ull);
+        }
+    }
+
+    c->x[0] = 1ull;
+}
+
+ACNH_HOT void hle_game_029ca4a0(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t drv     = (uint32_t)c->x[0];
+    uint32_t cmd_ctx = (uint32_t)c->x[1];
+    uint32_t tex     = (uint32_t)c->x[2];
+
+    int64_t  idx  = (int64_t)(int32_t)m_ld32(m, tex + 0x58u)
+                  - (int64_t)(uint64_t)m_ld16(m, drv + 0x3dau);
+    uint32_t cnt  = m_ld32(m, drv + 0x368u);
+    uint64_t arr  = m_ld64(m, drv + 0x370u);
+    uint32_t elem = (uint32_t)((cnt > (uint32_t)idx) ? (arr + ((uint64_t)idx << 5)) : arr);
+
+    uint32_t old_fl = t2_atomic_or32(c, elem + 4u, 2u);
+    uint32_t drv_fl = m_ld32(m, drv + 0x5c8u);
+    if ((drv_fl & (1u << 7)) == 0u ||
+        (m_ld32(m, elem + 4u) & 1u) == 0u ||
+        ((old_fl & 2u) != 0u && (drv_fl & (1u << 20)) == 0u)) {
+        c->x[0] = 0ull;
+        return;
+    }
+
+    uint32_t p10    = m_ldp32(m, m_ldp32(m, elem + 0x10u));
+    uint32_t id_c4  = (uint32_t)m_ld16(m, p10 + 0xc4u);
+    uint64_t cmdbuf = m_ld64(m, cmd_ctx + 0xc0u);
+    uint64_t addr21 = m_ld64(m, drv + 0x638u) + ((uint64_t)id_c4 << 5);
+
+    if ((drv_fl & (1u << 20)) != 0u) {
+        c->x[0] = cmdbuf;
+        c->x[1] = 1ull;
+        c->x[2] = addr21;
+        T2_CALL_NVN(c, 0x043188c0u, nvnCommandBufferSetRenderEnableConditional, 0x029ca554ull);
+        if ((m_ld8(m, drv + 0x5cau) & 0x80u) != 0u) {
+            t2_rt_report_mode(c, drv, cmdbuf, addr21, 0x029ca5a4ull, 0x029ca5e8ull);
+        }
+    }
+
+    // Inlined 0x029d7a30(tex + 8): stencil present when format16 at +(8+0x98) in {0x5b, 0x5c}
+    uint32_t fmt16   = (uint32_t)m_ld16(m, tex + 0xa0u);
+    uint32_t st_mask = ((fmt16 - 0x5bu) < 2u) ? 0xffu : 0u;
+
+    c->x[0] = cmdbuf;
+    c->x[1] = 1ull;
+    c->x[2] = 0ull;
+    c->x[3] = (uint64_t)st_mask;
+    v_set32(&c->v[0], 0x3f800000u);
+    T2_CALL_NVN(c, 0x04317c68u, nvnCommandBufferClearDepthStencil, 0x029ca620ull);
+
+    uint32_t fl2 = m_ld32(m, drv + 0x5c8u);
+    if ((fl2 & (1u << 20)) != 0u) {
+        if ((fl2 & (1u << 21)) != 0u) {
+            c->x[0] = cmdbuf;
+            c->x[1] = 1ull;
+            T2_CALL_NVN(c, 0x043188b8u, nvnCommandBufferSetRenderEnable, 0x029ca644ull);
+            fl2 = m_ld32(m, drv + 0x5c8u);
+        }
+        if ((fl2 & (1u << 23)) == 0u) {
+            t2_rt_report_mode(c, drv, cmdbuf, addr21, 0x029ca694ull, 0x029ca6d8ull);
+        }
+    }
+
+    c->x[0] = 1ull;
 }
 
 // ============================================================================
@@ -1296,6 +1559,9 @@ static const GameHotHleEntry g_game_hot_hle_t2_table[] = {
     // Cluster 6: Viewport orientation transform & apply
     { 0x029a9a80u, hle_game_029a9a80, "game_029a9a80" },
     { 0x029a9960u, hle_game_029a9960, "game_029a9960" },
+    // Cluster 7 (Wave J P2.4): RenderTargetColor / RenderTargetDepth clear-on-bind
+    { 0x029ca240u, hle_game_029ca240, "game_029ca240_agl_RenderTargetColor" },
+    { 0x029ca4a0u, hle_game_029ca4a0, "game_029ca4a0_agl_RenderTargetDepth" },
 };
 
 const GameHotHleEntry *game_hot_hle_t2_entries(uint32_t *out_count) {
@@ -1307,6 +1573,13 @@ const GameHotHleEntry *game_hot_hle_t2_entries(uint32_t *out_count) {
 
 #ifndef GAME_HOT_HLE_STANDALONE
 void game_hot_hle_t2_register(void) {
+#define T2_CACHE_NVN(name) \
+    s_t2_fn_##name   = nvn_lookup_proc(#name); \
+    s_t2_va_##name   = (s_t2_fn_##name != NULL) ? (uint32_t)hle_register(#name, s_t2_fn_##name) : 0u; \
+    s_t2_slot_##name = 0u;
+    T2_NVN_PROCS(T2_CACHE_NVN)
+#undef T2_CACHE_NVN
+
     uint32_t n = 0u;
     const GameHotHleEntry *tbl = game_hot_hle_t2_entries(&n);
     for (uint32_t i = 0u; i < n; i++) {

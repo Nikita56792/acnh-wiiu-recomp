@@ -521,12 +521,67 @@ static void scan_bnsh_at(const uint8_t *d, size_t n, size_t b, const char *rel_f
     }
 }
 
+static void scan_bahs_at(const uint8_t *d, size_t n, size_t b, const char *rel_file) {
+    // Nintendo agl BAHS v9 (.sharcb) archive:
+    //   +0x00: "BAHS", +0x04: ver (9), +0x08: fileSize, +0x18: gpuPoolSize, +0x1C: gpuPoolOffset
+    //   +0x1150: binary section header (sec_sz, sec_cnt), entries starting at +0x1158
+    if (b + 0x1158 > n || rd32(d, b + 4) != 9u) return;
+    size_t fsz = rd32(d, b + 8);
+    size_t gpu_sz = rd32(d, b + 0x18);
+    size_t gpu_off = rd32(d, b + 0x1C);
+    if (fsz < 0x1158 || b + fsz > n) return;
+    if (gpu_off < 0x1158 || gpu_off > fsz || gpu_sz > fsz - gpu_off) return;
+
+    size_t sec_off = 0x1150;
+    size_t sec_sz = rd32(d, b + sec_off);
+    uint32_t sec_cnt = rd32(d, b + sec_off + 4);
+    if (sec_sz < 8 || sec_off + sec_sz > gpu_off) return;
+
+    // BAHS v9 (agl::ShaderType): 0=VS, 1=FS, 2=GS, 3=CS, 4=TCS, 5=TES
+    static const int bahs_stage_map[6] = {
+        STAGE_VERTEX, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_COMPUTE, STAGE_TESS_CTRL, STAGE_TESS_EVAL
+    };
+
+    size_t sec_end = sec_off + sec_sz;
+    size_t pos = sec_off + 8;
+    for (uint32_t idx = 0; idx < sec_cnt; idx++) {
+        if (pos + 0x20 > sec_end) break;
+        uint32_t ent_sz = rd32(d, b + pos);
+        uint32_t raw_stage = rd32(d, b + pos + 4);
+        if (ent_sz < 0x20 || ent_sz > sec_end - pos) break;
+        uint32_t gpu_rel = rd32(d, b + pos + 0x10);
+        uint32_t unk_hi = rd32(d, b + pos + 0x14);
+        uint32_t ctl_sz = rd32(d, b + pos + 0x18);
+        int32_t ctl_off = (int32_t)rd32(d, b + pos + 0x1C);
+        pos += ent_sz;
+
+        if (unk_hi != 0 || raw_stage >= 6u) continue;
+        int64_t ctl_rel_s = (int64_t)(pos - ent_sz + 0x10) + (int64_t)ctl_off;
+        if (ctl_rel_s < 0 || (uint64_t)ctl_rel_s + 0x750 > (uint64_t)fsz) continue;
+        size_t ctl_abs = (size_t)ctl_rel_s;
+        if (rd32(d, b + ctl_abs) != 0x98761234u) continue;
+
+        uint32_t cs = rd32(d, b + ctl_abs + 0x6FC);
+        uint32_t coff = rd32(d, b + ctl_abs + 0x700);
+        if (coff == 0 || (uint64_t)gpu_rel + (uint64_t)coff + (uint64_t)cs > (uint64_t)gpu_sz) continue;
+
+        uint32_t len = coff + cs;
+        size_t code_off = gpu_off + gpu_rel;
+        size_t pctl_len = (ctl_sz && ctl_abs + ctl_sz <= fsz) ? (size_t)ctl_sz : (fsz - ctl_abs);
+        emit_blob(d + b + code_off, len, coff, cs, bahs_stage_map[raw_stage], rel_file, b + code_off,
+                  "bahs", d + b + ctl_abs, pctl_len);
+    }
+}
+
 static void scan_buffer(const uint8_t *d, size_t n, const char *rel_file) {
-    // 1. Scan for BNSH containers (4-byte aligned to be safe)
+    // 1. Scan for BNSH and BAHS v9 containers (4-byte aligned to be safe)
     for (size_t i = 0; i + 8 <= n; i += 4) {
         if (d[i] == 'B' && d[i + 1] == 'N' && d[i + 2] == 'S' && d[i + 3] == 'H' &&
             d[i + 4] == 0 && d[i + 5] == 0 && d[i + 6] == 0 && d[i + 7] == 0) {
             scan_bnsh_at(d, n, i, rel_file);
+        } else if (d[i] == 'B' && d[i + 1] == 'A' && d[i + 2] == 'H' && d[i + 3] == 'S' &&
+                   rd32(d, i + 4) == 9u) {
+            scan_bahs_at(d, n, i, rel_file);
         }
     }
     // 2. Scan for raw NVN graphics shader magic (0x12345678) matching target prefix hashes
@@ -550,7 +605,7 @@ static void scan_buffer(const uint8_t *d, size_t n, const char *rel_file) {
 
 static bool interesting_ext(const char *name) {
     static const char *const exts[] = {
-        ".szs", ".sarc", ".bfsha", ".bshdat", ".ptcl", ".arc", ".pack", ".bnsh", ".bin", ".bfres", NULL
+        ".szs", ".sarc", ".bfsha", ".bshdat", ".sharcb", ".ptcl", ".arc", ".pack", ".bnsh", ".bin", ".bfres", NULL
     };
     size_t l = strlen(name);
     for (int i = 0; exts[i]; i++) {

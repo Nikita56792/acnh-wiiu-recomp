@@ -23,11 +23,17 @@ static uint32_t s_trace_seq, s_trace_bytes;
 void acnh_render_trace_init(void) {
     if (s_trace_checked) return;
     s_trace_checked = true;
-    int fd = open(ACNH_RENDER_TRACE_CONFIG, O_RDONLY);
     char config[64] = {0};
+#ifndef __WIIU__
+    const char *env = getenv("ACNH_RENDER_TRACE");
+    if (!env || env[0] != '1') return;
+    snprintf(config, sizeof config, "%s", env);
+#else
+    int fd = open(ACNH_RENDER_TRACE_CONFIG, O_RDONLY);
     if (fd < 0) return;
     int n = read(fd, config, sizeof config - 1u); close(fd);
     if (n <= 0 || config[0] != '1') return;
+#endif
     unsigned delay = 35u, duration = 1000u;
     sscanf(config + 1, "%u %u", &delay, &duration);
     if (delay > 3600u) delay = 3600u;
@@ -94,7 +100,15 @@ void acnh_render_trace_emit(uint32_t stage, uint32_t object, uint32_t aux,
         __atomic_store_n(&g_acnh_render_trace_active,0u,__ATOMIC_RELEASE);
         wiiu_atomic_unlock(61u); return;
     }
-    if (s_trace_fd < 0) s_trace_fd = open(ACNH_RENDER_TRACE_OUTPUT, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (s_trace_fd < 0) {
+#ifndef __WIIU__
+        const char *out_path = getenv("ACNH_RENDER_TRACE_OUT");
+        if (!out_path || !out_path[0]) out_path = "./acnh_render_trace.bin";
+        s_trace_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+#else
+        s_trace_fd = open(ACNH_RENDER_TRACE_OUTPUT, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+#endif
+    }
     if (s_trace_fd >= 0) {
         uint64_t us = wiiu_time_ns() / 1000ull;
         uint32_t fields[12] = {0x41545231u, stage, ++s_trace_seq,

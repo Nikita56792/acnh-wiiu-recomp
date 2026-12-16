@@ -425,6 +425,133 @@ void hle_game_0295a910(Cpu *c) {
     m_stf32(m, dst + 0x44u, prev_w + w);
 }
 
+#ifdef __WIIU__
+// Wave W-D #3: 0-ULP Espresso PPC750CL Paired-Singles SIMD for 0x0295bf10.
+// HARD INVARIANTS: GQR0 = 0 (never touched), ps1 strictly inside self-contained __asm__ blocks,
+// <=12 early-clobber "=&f" FPRs, aligned(16) native-BE stack buffers, NEVER ps_res/ps_rsqrte.
+// Dot4 & normalizations are STRICTLY UNFUSED (ps_mul/ps_muls* + ps_add + ps_sum0).
+// Cross products match AArch64 `fmls` (`fmaf(-a, b, c)`) 0-ULP INCLUDING signed zero via
+// `ps_neg` + `ps_madd` (avoiding PPC `ps_nmsub`'s post-negation `-0.0` hazard on exact cancel!).
+typedef union __attribute__((aligned(16))) {
+    float    f[4];
+    uint32_t u[4];
+} T8PsVec4;
+
+static inline void t8_ps_stage_in4(const uint8_t *m, uint32_t va, T8PsVec4 *dst) {
+    const uint8_t *p = m + va;
+    dst->u[0] = le_ld32(p + 0u);
+    dst->u[1] = le_ld32(p + 4u);
+    dst->u[2] = le_ld32(p + 8u);
+    dst->u[3] = le_ld32(p + 12u);
+}
+
+// Exact AArch64 pairwise dot4: ((v[2]^2 + v[0]^2) + (v[3]^2 + v[1]^2)) (2 FPRs, UNFUSED)
+static inline float t8_ps_dot4(const T8PsVec4 *v) {
+    T8PsVec4 out;
+    double a0, a1;
+    __asm__ volatile(
+        "psq_l   %[a0], 0(%[v]),   0, 0\n\t"
+        "psq_l   %[a1], 8(%[v]),   0, 0\n\t"
+        "ps_mul  %[a0], %[a0], %[a0]\n\t"
+        "ps_mul  %[a1], %[a1], %[a1]\n\t"
+        "ps_add  %[a0], %[a1], %[a0]\n\t"
+        "ps_sum0 %[a0], %[a0], %[a0], %[a0]\n\t"
+        "psq_st  %[a0], 0(%[out]), 1, 0"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1), "=m"(out)
+        : [v] "b"(v), [out] "b"(&out), "m"(*v));
+    return out.f[0];
+}
+
+// Compute v7 = cross4(v2, v1) via exact fmaf(-a, b, c) (ps_neg + ps_madd) and pairwise sq7 = dot4(v7, v7)
+// (10 early-clobber FPRs, zero spills).
+static inline float t8_ps_cross_dot4(T8PsVec4 *out_v7, const T8PsVec4 *v2, const T8PsVec4 *v1) {
+    T8PsVec4 sq_out;
+    double a0, a1, b0, b1, p0, p1, n0, n1, s0, s1;
+    __asm__ volatile(
+        "psq_l      %[a0],  0(%[v1]),  0, 0\n\t"       // (v1_0, v1_1)
+        "psq_l      %[a1],  8(%[v1]),  0, 0\n\t"       // (v1_2, v1_3)
+        "psq_l      %[b0],  0(%[v2]),  0, 0\n\t"       // (v2_0, v2_1)
+        "psq_l      %[b1],  8(%[v2]),  0, 0\n\t"       // (v2_2, v2_3)
+        // Pair 0 (v7_0, v7_1): fmaf((-v2_2,-v2_0), (v1_1,v1_2), (v2_1,v2_2)*(v1_2,v1_0))
+        "ps_merge10 %[p0],  %[b0], %[b1]\n\t"          // (v2_1, v2_2)
+        "ps_merge00 %[s0],  %[a1], %[a0]\n\t"          // (v1_2, v1_0)
+        "ps_mul     %[p0],  %[p0], %[s0]\n\t"          // (v2_1*v1_2, v2_2*v1_0)
+        "ps_merge00 %[n0],  %[b1], %[b0]\n\t"          // (v2_2, v2_0)
+        "ps_merge10 %[s0],  %[a0], %[a1]\n\t"          // (v1_1, v1_2)
+        "ps_neg     %[n0],  %[n0]\n\t"                 // (-v2_2, -v2_0)
+        "ps_madd    %[p0],  %[n0], %[s0], %[p0]\n\t"   // (v7_0, v7_1)
+        // Pair 1 (v7_2, v7_3): fmaf((-v2_1,-v2_3), (v1_0,v1_3), (v2_0,v2_3)*(v1_1,v1_3))
+        "ps_merge01 %[p1],  %[b0], %[b1]\n\t"          // (v2_0, v2_3)
+        "ps_merge11 %[s1],  %[a0], %[a1]\n\t"          // (v1_1, v1_3)
+        "ps_mul     %[p1],  %[p1], %[s1]\n\t"          // (v2_0*v1_1, v2_3*v1_3)
+        "ps_merge11 %[n1],  %[b0], %[b1]\n\t"          // (v2_1, v2_3)
+        "ps_merge01 %[s1],  %[a0], %[a1]\n\t"          // (v1_0, v1_3)
+        "ps_neg     %[n1],  %[n1]\n\t"                 // (-v2_1, -v2_3)
+        "ps_madd    %[p1],  %[n1], %[s1], %[p1]\n\t"   // (v7_2, v7_3)
+        "psq_st     %[p0],  0(%[out]), 0, 0\n\t"
+        "psq_st     %[p1],  8(%[out]), 0, 0\n\t"
+        // Exact pairwise sq7 = ((v7_2^2 + v7_0^2) + (v7_3^2 + v7_1^2))
+        "ps_mul     %[p0],  %[p0], %[p0]\n\t"
+        "ps_mul     %[p1],  %[p1], %[p1]\n\t"
+        "ps_add     %[p0],  %[p1], %[p0]\n\t"
+        "ps_sum0    %[p0],  %[p0], %[p0], %[p0]\n\t"
+        "psq_st     %[p0],  0(%[sq]),  1, 0"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1), [b0] "=&f"(b0), [b1] "=&f"(b1),
+          [p0] "=&f"(p0), [p1] "=&f"(p1), [n0] "=&f"(n0), [n1] "=&f"(n1),
+          [s0] "=&f"(s0), [s1] "=&f"(s1),
+          "=m"(*out_v7), "=m"(sq_out)
+        : [v1] "b"(v1), [v2] "b"(v2), [out] "b"(out_v7), [sq] "b"(&sq_out),
+          "m"(*v1), "m"(*v2));
+    return sq_out.f[0];
+}
+
+// Normalize u1 = v1 * inv1 (out[1]), u0 = v7 * inv7 (out[2]) via ps_muls0/ps_muls1,
+// then compute u4 = cross(u1, u0) (out[0]) via exact ps_neg + ps_madd (10 early-clobber FPRs).
+static inline void t8_ps_norm_and_cross(T8PsVec4 out[3], const T8PsVec4 *v1,
+                                        const T8PsVec4 *v7, const T8PsVec4 *invs) {
+    double a0, a1, b0, b1, p0, p1, n0, n1, s0, s1;
+    __asm__ volatile(
+        "psq_l      %[p0],   0(%[invs]), 0, 0\n\t"     // (inv1, inv7)
+        "psq_l      %[a0],   0(%[v1]),   0, 0\n\t"
+        "psq_l      %[a1],   8(%[v1]),   0, 0\n\t"
+        "psq_l      %[b0],   0(%[v7]),   0, 0\n\t"
+        "psq_l      %[b1],   8(%[v7]),   0, 0\n\t"
+        "ps_muls0   %[a0],  %[a0], %[p0]\n\t"          // (u1_0, u1_1)
+        "ps_muls0   %[a1],  %[a1], %[p0]\n\t"          // (u1_2, u1_3)
+        "ps_muls1   %[b0],  %[b0], %[p0]\n\t"          // (u0_0, u0_1)
+        "ps_muls1   %[b1],  %[b1], %[p0]\n\t"          // (u0_2, u0_3)
+        "psq_st     %[a0],  16(%[out]),  0, 0\n\t"
+        "psq_st     %[a1],  24(%[out]),  0, 0\n\t"
+        "psq_st     %[b0],  32(%[out]),  0, 0\n\t"
+        "psq_st     %[b1],  40(%[out]),  0, 0\n\t"
+        // u4 = cross(u1, u0):
+        // (u4_0, u4_1) = fmaf((-u1_2,-u1_0), (u0_1,u0_2), (u1_1,u1_2)*(u0_2,u0_0))
+        "ps_merge10 %[p0],  %[a0], %[a1]\n\t"          // (u1_1, u1_2)
+        "ps_merge00 %[s0],  %[b1], %[b0]\n\t"          // (u0_2, u0_0)
+        "ps_mul     %[p0],  %[p0], %[s0]\n\t"          // (u1_1*u0_2, u1_2*u0_0)
+        "ps_merge00 %[n0],  %[a1], %[a0]\n\t"          // (u1_2, u1_0)
+        "ps_merge10 %[s0],  %[b0], %[b1]\n\t"          // (u0_1, u0_2)
+        "ps_neg     %[n0],  %[n0]\n\t"                 // (-u1_2, -u1_0)
+        "ps_madd    %[p0],  %[n0], %[s0], %[p0]\n\t"   // (u4_0, u4_1)
+        // (u4_2, u4_3) = fmaf((-u1_1,-u1_3), (u0_0,u0_3), (u1_0,u1_3)*(u0_1,u0_3))
+        "ps_merge01 %[p1],  %[a0], %[a1]\n\t"          // (u1_0, u1_3)
+        "ps_merge11 %[s1],  %[b0], %[b1]\n\t"          // (u0_1, u0_3)
+        "ps_mul     %[p1],  %[p1], %[s1]\n\t"          // (u1_0*u0_1, u1_3*u0_3)
+        "ps_merge11 %[n1],  %[a0], %[a1]\n\t"          // (u1_1, u1_3)
+        "ps_merge01 %[s1],  %[b0], %[b1]\n\t"          // (u0_0, u0_3)
+        "ps_neg     %[n1],  %[n1]\n\t"                 // (-u1_1, -u1_3)
+        "ps_madd    %[p1],  %[n1], %[s1], %[p1]\n\t"   // (u4_2, u4_3)
+        "psq_st     %[p0],   0(%[out]),  0, 0\n\t"
+        "psq_st     %[p1],   8(%[out]),  0, 0"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1), [b0] "=&f"(b0), [b1] "=&f"(b1),
+          [p0] "=&f"(p0), [p1] "=&f"(p1), [n0] "=&f"(n0), [n1] "=&f"(n1),
+          [s0] "=&f"(s0), [s1] "=&f"(s1),
+          "=m"(*(T8PsVec4 (*)[3])out)
+        : [v1] "b"(v1), [v7] "b"(v7), [invs] "b"(invs), [out] "b"(out),
+          "m"(*v1), "m"(*v7), "m"(*invs));
+}
+#endif
+
 // ============================================================================
 // 3. 0x0295bf10: g3d::SkeletalAnimObj bone basis cross-product orthonormalizer
 //    (2.3% Airport PC, pure leaf — eliminates ~40 sv_tbl calls per bone!)
@@ -458,6 +585,41 @@ void hle_game_0295bf10(Cpu *c) {
         m_st32(m, dst + 0x08u, m_ld32(m, src + 0x18u));
         m_st32(m, dst + 0x0cu, m_ld32(m, src + 0x1cu));
 
+#ifdef __WIIU__
+        T8PsVec4 v1, v2, v7, invs, out[3];
+        t8_ps_stage_in4(m, src + 0x30u, &v1);
+        float sq1 = t8_ps_dot4(&v1);
+        if (sq1 == 0.0f) continue;
+
+        t8_ps_stage_in4(m, src + 0x20u, &v2);
+        float sq7 = t8_ps_cross_dot4(&v7, &v2, &v1);
+        if (sq7 == 0.0f) continue;
+
+        float l1   = arm_fsqrt_f32(c, sq1);
+        float l7   = arm_fsqrt_f32(c, sq7);
+        invs.f[0]  = 1.0f / l1;
+        invs.f[1]  = 1.0f / l7;
+        invs.u[2]  = 0u;
+        invs.u[3]  = 0u;
+
+        t8_ps_norm_and_cross(out, &v1, &v7, &invs);
+
+        // Store 4 columns (each with lane3 = 0): out[0]=u4, out[1]=u1, out[2]=u0
+        m_st32(m, dst - 0x30u, out[0].u[0]);
+        m_st32(m, dst - 0x2cu, out[1].u[0]);
+        m_st32(m, dst - 0x28u, out[2].u[0]);
+        m_st32(m, dst - 0x24u, 0u);
+
+        m_st32(m, dst - 0x20u, out[0].u[1]);
+        m_st32(m, dst - 0x1cu, out[1].u[1]);
+        m_st32(m, dst - 0x18u, out[2].u[1]);
+        m_st32(m, dst - 0x14u, 0u);
+
+        m_st32(m, dst - 0x10u, out[0].u[2]);
+        m_st32(m, dst - 0x0cu, out[1].u[2]);
+        m_st32(m, dst - 0x08u, out[2].u[2]);
+        m_st32(m, dst - 0x04u, 0u);
+#else
         // Load v1 from src + 0x30 and compute exact pairwise dot(v1, v1)
         float v1_0 = m_ldf32(m, src + 0x30u);
         float v1_1 = m_ldf32(m, src + 0x34u);
@@ -509,6 +671,7 @@ void hle_game_0295bf10(Cpu *c) {
         m_stf32(m, dst - 0x0cu, u1_2);
         m_stf32(m, dst - 0x08u, u0_2);
         m_st32(m,  dst - 0x04u, 0u);
+#endif
 
         // Lane 3 of translation at dst + 0x0c is cleared to 0
         m_st32(m,  dst + 0x0cu, 0u);
@@ -965,24 +1128,39 @@ void hle_game_01172740(Cpu *c) {
         cell = b_cell + q_tri_off[quad];
     }
 
-    float y0 = m_ldf32(m, cell + 0x0u);
-    float y1 = m_ldf32(m, cell + 0x4u);
-    float y2 = m_ldf32(m, cell + 0x8u);
+    uint32_t uy0 = m_ld32(m, cell + 0x0u);
+    uint32_t uy1 = m_ld32(m, cell + 0x4u);
+    uint32_t uy2 = m_ld32(m, cell + 0x8u);
 
-    float v1x, v1z, v2x, v2z;
-    if (quad == 0u) {
-        v1x = cell_sz; v1z = 0.0f;    v2x = 0.0f;    v2z = 0.0f;
-    } else if (quad == 1u) {
-        v1x = 0.0f;    v1z = 0.0f;    v2x = 0.0f;    v2z = cell_sz;
-    } else if (quad == 2u) {
-        v1x = cell_sz; v1z = cell_sz; v2x = cell_sz; v2z = 0.0f;
+    float h;
+    if (__builtin_expect(uy0 == uy1 && uy1 == uy2 &&
+                         ((uy0 & 0x7f800000u) < 0x7f800000u) &&
+                         cell_sz == 5.0f && cell_h == 2.5f, 1)) {
+        // Exact flat-tile fast path (~95% of island tiles): 0 sqrtf, 0 fdiv!
+        // For cell_sz=5.0f, cell_h=2.5f, e1y=e2y=0 => nx=nz=0, ny=12.5f,
+        // (1.0f/12.5f)*12.5f == 1.0f bit-exactly, d = -(0 + y0 + 0),
+        // and plane_eval_y returns -d == (y0 == -0.0f ? +0.0f : y0).
+        h = (uy0 == 0x80000000u) ? 0.0f : u32_to_f32(uy0);
     } else {
-        v1x = 0.0f;    v1z = cell_sz; v2x = cell_sz; v2z = cell_sz;
-    }
+        float y0 = u32_to_f32(uy0);
+        float y1 = u32_to_f32(uy1);
+        float y2 = u32_to_f32(uy2);
 
-    float pl[4];
-    helper_compute_tri_plane(c, cell_h, y0, cell_h, v1x, y1, v1z, v2x, y2, v2z, pl);
-    float h = helper_0101a480_plane_eval_y(m, pl, dx, dz);
+        float v1x, v1z, v2x, v2z;
+        if (quad == 0u) {
+            v1x = cell_sz; v1z = 0.0f;    v2x = 0.0f;    v2z = 0.0f;
+        } else if (quad == 1u) {
+            v1x = 0.0f;    v1z = 0.0f;    v2x = 0.0f;    v2z = cell_sz;
+        } else if (quad == 2u) {
+            v1x = cell_sz; v1z = cell_sz; v2x = cell_sz; v2z = 0.0f;
+        } else {
+            v1x = 0.0f;    v1z = cell_sz; v2x = cell_sz; v2z = cell_sz;
+        }
+
+        float pl[4];
+        helper_compute_tri_plane(c, cell_h, y0, cell_h, v1x, y1, v1z, v2x, y2, v2z, pl);
+        h = helper_0101a480_plane_eval_y(m, pl, dx, dz);
+    }
 
     m_st32(m, x19, mat);
     v_set32(&c->v[0], f32_to_u32(h));

@@ -58,12 +58,16 @@ void acnh_render_trace_emit(uint32_t s,uint32_t o,uint32_t a,uint32_t sl,uint32_
 #include "acnh_ui_trace.inc"
 static void marker(const char *mode) {
     remove(ACNH_UI_TRACE_PATH);
+    unsetenv("ACNH_UI_TRACE");
+    unsetenv("ACNH_RENDER_TRACE");
     if (!strcmp(mode, "missing")) return;
     FILE *f = fopen(ACNH_UI_TRACE_PATH, "wb"); assert(f);
-    if (!strcmp(mode, "on") || !strcmp(mode, "pipeline")) fputc('1', f);
-    if (!strcmp(mode, "delay")) fputs("1 35", f);
-    if (!strcmp(mode, "zero")) fputc('0', f);
-    if (!strcmp(mode, "nul")) fputc(0, f);
+    if (!strcmp(mode, "on")) { fputc('1', f); setenv("ACNH_UI_TRACE", "1", 1); }
+    if (!strcmp(mode, "pipeline")) { fputc('1', f); setenv("ACNH_UI_TRACE", "1", 1); setenv("ACNH_RENDER_TRACE", "1", 1); }
+    if (!strcmp(mode, "delay")) { fputs("1 35", f); setenv("ACNH_UI_TRACE", "1 35", 1); }
+    if (!strcmp(mode, "zero")) { fputc('0', f); setenv("ACNH_UI_TRACE", "0", 1); }
+    if (!strcmp(mode, "empty")) { setenv("ACNH_UI_TRACE", "", 1); }
+    if (!strcmp(mode, "nul")) { fputc(0, f); setenv("ACNH_UI_TRACE", "", 1); }
     fclose(f);
 }
 int main(int argc, char **argv) {

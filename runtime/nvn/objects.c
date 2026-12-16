@@ -26,10 +26,15 @@ volatile uint32_t g_nvn_window_origin      = 0u;
 volatile uint32_t g_nvn_depth_mode         = 0u;
 volatile uint32_t g_nvn_tex_pool_write_gen = 2u; // even = idle, odd = writer active
 volatile uint32_t g_nvn_smp_pool_write_gen = 2u; // even = idle, odd = writer active
+volatile uint32_t g_nvn_has_no_access_pool = 0u; // R3a: 1 iff any CPU_NO_ACCESS pool initialized
 #ifdef __WIIU__
 static OSFastMutex s_pool_lock;
 static OSFastMutex s_vpool_lock;
 static bool        s_locks_inited = false;
+// Wave Q17: Weak fallback for Core-1 active wait accounting (strong def in acnh_perf_hooks.c; 0 undef weak relocs!)
+__attribute__((weak)) void acnh_c1_record_wait_ns(uint64_t dt_ns) {
+    (void)dt_ns;
+}
 #else
 static WiiuMutex  *s_pool_lock    = NULL;
 static WiiuMutex  *s_vpool_lock   = NULL;
@@ -405,15 +410,51 @@ NVN_FN(nvnSyncWait) {
     KThread *kt = kernel_current_thread();
     bool prev_sleep = kt ? kt->sleeping : false;
     uint64_t start_ns = wiiu_time_ns();
+    uint32_t stuck_sleeps = 0u;
     while (__atomic_load_n(&s->pending, __ATOMIC_ACQUIRE)) {
+#ifdef __WIIU__
+        if (__builtin_expect(__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE) != 0, 0)) {
+            if (kt) kt->sleeping = prev_sleep;
+            RET(2);
+            return;
+        }
+#endif
         if (kt) kt->sleeping = true;
         uint64_t target = s->batch_seq;
         if (target && target > backend_batch_done_seq()) {
             backend_wait_batch_seq(target);
         } else {
-            // No batch has published the fence yet. In particular, never treat
-            // global submit==done==0 as completion of a recorded, unsubmitted fence.
+            // No batch has published the fence yet (batch_seq == 0 unsubmitted cmdbuf fence,
+            // or batch already retired without signaling). Never treat global submit==done==0
+            // as completion, and bound infinite waits so an unsubmitted fence cannot hang forever.
+#ifdef __WIIU__
+            bool is_main = (kt != NULL && (kt->is_main || kt->id <= 1ull));
+            uint64_t t_sl0 = is_main ? wiiu_time_ns() : 0ull;
             wiiu_sleep_ns(100000ull);
+            if (is_main) {
+                uint64_t t_sl1 = wiiu_time_ns();
+                if (t_sl1 > t_sl0) {
+                    acnh_c1_record_wait_ns(t_sl1 - t_sl0);
+                }
+            }
+#else
+            wiiu_sleep_ns(100000ull);
+#endif
+            stuck_sleeps++;
+            if (timeout == ~0ull) {
+                if (stuck_sleeps == 10000u) {
+                    LOG("[nvn] nvnSyncWait: pending fence unresolved after ~1s (sync=0x%llx batch_seq=%llu done=%llu)\n",
+                        (unsigned long long)A(0), (unsigned long long)target,
+                        (unsigned long long)backend_batch_done_seq());
+                } else if (stuck_sleeps >= 50000u && __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE)) {
+                    LOG("[nvn] nvnSyncWait: breaking stuck unsubmitted/orphaned fence after ~5s (sync=0x%llx batch_seq=%llu done=%llu)\n",
+                        (unsigned long long)A(0), (unsigned long long)target,
+                        (unsigned long long)backend_batch_done_seq());
+                    if (kt) kt->sleeping = prev_sleep;
+                    RET(2);
+                    return;
+                }
+            }
         }
         if (timeout != ~0ull && wiiu_time_ns() - start_ns >= timeout &&
             __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE)) {
@@ -422,6 +463,13 @@ NVN_FN(nvnSyncWait) {
             return;
         }
     }
+#ifdef __WIIU__
+    if (__builtin_expect(__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if (kt) kt->sleeping = prev_sleep;
+        RET(2);
+        return;
+    }
+#endif
     // The pending acquire pairs with nvn_sync_set_seq's release publication.
     // Load the GPU sequence AFTER any CPU batch wait, not its earlier zero value.
     uint64_t seq = s->seq;
@@ -476,21 +524,158 @@ static int      s_pool_cap   = 0;
 static NvnPool           s_pools_fast[POOL_FAST_CAP];
 static volatile int      s_npools_fast = 0;
 static volatile uint32_t s_pool_seq    = 0u; // even = stable, odd = writer in progress
-// Pure GPU-only virtual address space for NVN_MEMORY_POOL_FLAGS_VIRTUAL (0x200):
-// never CPU-mapped, zero RAM cost; Latte GX2 render targets live in MEM1/MEM2 surfaces.
-static uint64_t s_vpool_next = 0x80000000ull;
+// Pure GPU-only virtual address space for NVN_MEMORY_POOL_FLAGS_VIRTUAL (0x200) and
+// redirected CPU_NO_ACCESS render-target pools (0x189, 0xa1, 0x91, swapchain):
+// never CPU-mapped, zero physical guest RAM; Latte GX2 surfaces live in MEM1/MEM2.
+// Growable coalescing free-list over [NVN_VPOOL_LO, NVN_VPOOL_HI) recycles scene pools
+// cleanly without ever silently dropping freed GPU VA in long sessions!
+#define VPOOL_FREE_INIT_CAP 512
+typedef struct {
+    uint64_t base;
+    uint64_t size;
+} VpoolRange;
+static VpoolRange  s_vpool_free_init[VPOOL_FREE_INIT_CAP];
+static VpoolRange *s_vpool_free   = s_vpool_free_init;
+static int         s_vpool_cap    = VPOOL_FREE_INIT_CAP;
+static int         s_vpool_nfree  = 0;
+static bool        s_vpool_inited = false;
 
-static uint64_t vpool_alloc(uint64_t size) {
+static void vpool_init_locked(void) {
+    if (s_vpool_inited) return;
+    s_vpool_free         = s_vpool_free_init;
+    s_vpool_cap          = VPOOL_FREE_INIT_CAP;
+    s_vpool_free[0].base = NVN_VPOOL_LO;
+    s_vpool_free[0].size = NVN_VPOOL_HI - NVN_VPOOL_LO;
+    s_vpool_nfree        = 1;
+    s_vpool_inited       = true;
+}
+
+static bool vpool_ensure_cap_locked(int need) {
+    if (need <= s_vpool_cap) return true;
+    int new_cap = s_vpool_cap ? (s_vpool_cap * 2) : VPOOL_FREE_INIT_CAP;
+    while (new_cap < need) new_cap *= 2;
+    VpoolRange *grown;
+    if (s_vpool_free == s_vpool_free_init) {
+        grown = (VpoolRange *)malloc((size_t)new_cap * sizeof(VpoolRange));
+        if (grown && s_vpool_nfree > 0) {
+            memcpy(grown, s_vpool_free_init, (size_t)s_vpool_nfree * sizeof(VpoolRange));
+        }
+    } else {
+        grown = (VpoolRange *)realloc(s_vpool_free, (size_t)new_cap * sizeof(VpoolRange));
+    }
+    if (!grown) return false;
+    s_vpool_free = grown;
+    s_vpool_cap  = new_cap;
+    return true;
+}
+
+static void vpool_insert_coalesce_locked(uint64_t base, uint64_t size) {
+    if (!size || base < NVN_VPOOL_LO || base >= NVN_VPOOL_HI) return;
+    if (base + size > NVN_VPOOL_HI) size = NVN_VPOOL_HI - base;
+    int pos = 0;
+    while (pos < s_vpool_nfree && s_vpool_free[pos].base < base) pos++;
+    // Guard against double-free / overlapping range
+    if (pos > 0 && s_vpool_free[pos - 1].base + s_vpool_free[pos - 1].size > base) return;
+    if (pos < s_vpool_nfree && base + size > s_vpool_free[pos].base) return;
+    bool merge_prev = (pos > 0 && s_vpool_free[pos - 1].base + s_vpool_free[pos - 1].size == base);
+    bool merge_next = (pos < s_vpool_nfree && base + size == s_vpool_free[pos].base);
+    if (merge_prev && merge_next) {
+        s_vpool_free[pos - 1].size += size + s_vpool_free[pos].size;
+        memmove(&s_vpool_free[pos], &s_vpool_free[pos + 1],
+                (size_t)(s_vpool_nfree - pos - 1) * sizeof(VpoolRange));
+        s_vpool_nfree--;
+    } else if (merge_prev) {
+        s_vpool_free[pos - 1].size += size;
+    } else if (merge_next) {
+        s_vpool_free[pos].base = base;
+        s_vpool_free[pos].size += size;
+    } else if (vpool_ensure_cap_locked(s_vpool_nfree + 1)) {
+        memmove(&s_vpool_free[pos + 1], &s_vpool_free[pos],
+                (size_t)(s_vpool_nfree - pos) * sizeof(VpoolRange));
+        s_vpool_free[pos].base = base;
+        s_vpool_free[pos].size = size;
+        s_vpool_nfree++;
+    } else if (s_vpool_nfree > 0) {
+        // OOM fallback: never drop a large freed range in favor of a smaller fragment.
+        int min_idx = 0;
+        for (int k = 1; k < s_vpool_nfree; k++) {
+            if (s_vpool_free[k].size < s_vpool_free[min_idx].size) min_idx = k;
+        }
+        if (size > s_vpool_free[min_idx].size) {
+            memmove(&s_vpool_free[min_idx], &s_vpool_free[min_idx + 1],
+                    (size_t)(s_vpool_nfree - min_idx - 1) * sizeof(VpoolRange));
+            s_vpool_nfree--;
+            if (min_idx < pos) pos--;
+            memmove(&s_vpool_free[pos + 1], &s_vpool_free[pos],
+                    (size_t)(s_vpool_nfree - pos) * sizeof(VpoolRange));
+            s_vpool_free[pos].base = base;
+            s_vpool_free[pos].size = size;
+            s_vpool_nfree++;
+        }
+    }
+}
+
+uint64_t nvn_vpool_alloc(uint64_t size, uint64_t align) {
+    if (size == 0) size = 0x10000ull;
+    size = (size + 0xFFFFull) & ~0xFFFFull;
+    if (align < 0x10000ull) align = 0x10000ull;
+    // Round align up to power of 2
+    if (align & (align - 1ull)) {
+        uint64_t p = 0x10000ull;
+        while (p < align && p < (1ull << 24)) p <<= 1;
+        align = p;
+    }
+    vpool_mtx_lock();
+    vpool_init_locked();
+    for (int i = 0; i < s_vpool_nfree; i++) {
+        uint64_t b = s_vpool_free[i].base;
+        uint64_t e = b + s_vpool_free[i].size;
+        uint64_t a = (b + align - 1ull) & ~(align - 1ull);
+        if (a < b || a + size < a || a + size > e) continue;
+        uint64_t lead  = a - b;
+        uint64_t trail = e - (a + size);
+        if (lead == 0 && trail == 0) {
+            memmove(&s_vpool_free[i], &s_vpool_free[i + 1],
+                    (size_t)(s_vpool_nfree - i - 1) * sizeof(VpoolRange));
+            s_vpool_nfree--;
+        } else if (lead == 0) {
+            s_vpool_free[i].base = a + size;
+            s_vpool_free[i].size = trail;
+        } else if (trail == 0) {
+            s_vpool_free[i].size = lead;
+        } else if (vpool_ensure_cap_locked(s_vpool_nfree + 1)) {
+            s_vpool_free[i].size = lead;
+            memmove(&s_vpool_free[i + 2], &s_vpool_free[i + 1],
+                    (size_t)(s_vpool_nfree - i - 1) * sizeof(VpoolRange));
+            s_vpool_free[i + 1].base = a + size;
+            s_vpool_free[i + 1].size = trail;
+            s_vpool_nfree++;
+        } else if (trail > lead) {
+            // OOM fallback: retain the larger remainder instead of dropping trail.
+            s_vpool_free[i].base = a + size;
+            s_vpool_free[i].size = trail;
+        } else {
+            s_vpool_free[i].size = lead;
+        }
+        vpool_mtx_unlock();
+        return a;
+    }
+    vpool_mtx_unlock();
+    FATAL("nvn: virtual memory pools exceeded 1024 MiB GPU VA range");
+    return 0;
+}
+
+void nvn_vpool_free(uint64_t base, uint64_t size) {
+    if (base < NVN_VPOOL_LO || base >= NVN_VPOOL_HI || size == 0) return;
     size = (size + 0xFFFFull) & ~0xFFFFull;
     vpool_mtx_lock();
-    uint64_t a = s_vpool_next;
-    if (a + size > 0xC0000000ull) {
-        vpool_mtx_unlock();
-        FATAL("nvn: virtual memory pools exceeded 1024 MiB GPU VA range");
-    }
-    s_vpool_next += size;
+    vpool_init_locked();
+    vpool_insert_coalesce_locked(base, size);
     vpool_mtx_unlock();
-    return a;
+}
+
+static uint64_t vpool_alloc(uint64_t size) {
+    return nvn_vpool_alloc(size, 0x10000ull);
 }
 
 NVN_FN(nvnMemoryPoolInitialize) {
@@ -530,6 +715,9 @@ NVN_FN(nvnMemoryPoolInitialize) {
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&s_pool_seq, seq + 2u, __ATOMIC_RELAXED);
+    if ((p->flags & 0x01u) && !(p->flags & 0x06u)) {
+        __atomic_store_n(&g_nvn_has_no_access_pool, 1u, __ATOMIC_RELEASE);
+    }
     pool_mtx_unlock();
     // Mark initial pool pages dirty (and invalidate cached coherency bits) lazily without stalling
     // init on a synchronous 30 MiB DCFlushRange: first bind of each 64 KiB page flushes once!
@@ -619,14 +807,22 @@ int nvn_pool_range_coherency(uint64_t start, uint64_t size) {
     return any_coh ? 1 : 0;
 }
 
+#ifndef __WIIU__
+__attribute__((weak)) void gx2_tex_evict_guest_range(uint64_t base, uint64_t size) {
+    (void)base;
+    (void)size;
+}
+#endif
+
 NVN_FN(nvnMemoryPoolFinalize) {
     NvnPool *p = HOST(NvnPool, A(0));
     if (p) {
-        // Drain Core 0 replay FIFO so no queued CmdRec still references overflow segments
-        // in this pool, without stalling scene transitions on synchronous GX2DrawDone()!
-        backend_drain_fifo();
+        extern bool nvn_cmdbuf_has_overflow_in_range(uint64_t base, uint64_t size);
         extern void nvn_cmdbuf_free_overflow_range(uint64_t base, uint64_t size);
-        if (p->storage && p->size) {
+        if (p->storage && p->size && nvn_cmdbuf_has_overflow_in_range(p->storage, p->size)) {
+            // Drain Core 0 replay FIFO ONLY when this pool actually backs cmdbuf overflow
+            // segments (skips synchronous Core 0 stalls on >95% of BFRES texture/mesh pools!).
+            backend_drain_fifo();
             nvn_cmdbuf_free_overflow_range(p->storage, p->size);
         }
         pool_mtx_lock();
@@ -649,16 +845,23 @@ NVN_FN(nvnMemoryPoolFinalize) {
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&s_pool_seq, seq + 2u, __ATOMIC_RELAXED);
         pool_mtx_unlock();
+        if (p->storage && p->size) {
+            extern void gx2_tex_evict_guest_range(uint64_t base, uint64_t size);
+            gx2_tex_evict_guest_range(p->storage, p->size);
+        }
         if (!(p->flags & 0x200u) && p->storage >= GUEST_LO && p->storage < GUEST_HI && p->size > 0) {
             extern void gx2_guest_pool_changed(uint64_t guest_addr, uint64_t size) __attribute__((weak));
             if (gx2_guest_pool_changed) gx2_guest_pool_changed(p->storage, p->size);
+        }
+        if (p->storage >= NVN_VPOOL_LO && p->storage < NVN_VPOOL_HI && p->size > 0) {
+            nvn_vpool_free(p->storage, p->size);
         }
         free(p);
     }
     SET_HOST(A(0), NULL);
 }
 NVN_FN(nvnMemoryPoolSetDebugLabel)     { (void)c; }
-NVN_FN(nvnMemoryPoolMap)               { NvnPool *p = HOST(NvnPool, A(0)); RET((p && !(p->flags & 0x200u)) ? p->storage : 0); }
+NVN_FN(nvnMemoryPoolMap)               { NvnPool *p = HOST(NvnPool, A(0)); RET((p && !(p->flags & 0x200u) && p->storage < NVN_VPOOL_LO) ? p->storage : 0); }
 NVN_FN(nvnMemoryPoolGetBufferAddress)  { NvnPool *p = HOST(NvnPool, A(0)); RET(p ? p->storage : 0); }
 NVN_FN(nvnMemoryPoolGetSize)           { NvnPool *p = HOST(NvnPool, A(0)); RET(p ? p->size : 0); }
 NVN_FN(nvnMemoryPoolGetFlags)          { NvnPool *p = HOST(NvnPool, A(0)); RET(p ? p->flags : 0); }
@@ -716,7 +919,7 @@ NVN_FN(nvnBufferInitialize) {
 NVN_FN(nvnBufferFinalize)         { (void)c; }
 NVN_FN(nvnBufferSetDebugLabel)    { (void)c; }
 NVN_FN(nvnBufferMap)              { RET(g_ld64(A(0) + 0x00)); }
-NVN_FN(nvnBufferGetAddress)       { RET(g_ld64(A(0) + 0x00)); }
+NVN_PUB_FN(nvnBufferGetAddress)   { RET(g_ld64(A(0) + 0x00)); }
 NVN_FN(nvnBufferGetMemoryPool)    { RET(g_ld64(A(0) + 0x08)); }
 NVN_FN(nvnBufferGetMemoryOffset)  { RET(g_ld64(A(0) + 0x10)); }
 NVN_FN(nvnBufferGetSize)          { RET(g_ld64(A(0) + 0x18)); }
@@ -867,6 +1070,7 @@ NVN_FN(nvnTextureBuilderGetStorageAlignment) { RET(is_linear_builder(A(0)) ? 32u
 
 static NvnTexture *texture_from_builder(uint64_t b) {
     NvnTexture *t = (NvnTexture *)calloc(1, sizeof *t);
+    if (!t) return NULL;
     t->target  = g_ld32(b + 0x0C);
     t->flags   = g_ld32(b + 0x08);
     t->width   = g_ld32(b + 0x10);
@@ -883,6 +1087,7 @@ static NvnTexture *texture_from_builder(uint64_t b) {
     uint64_t pool_ga = g_ld64(b + 0x38);
     t->pool        = (pool_ga >= GUEST_LO && pool_ga + 8 <= GUEST_HI) ? NVN_HOST(NvnPool, pool_ga) : NULL;
     t->pool_offset = g_ld64(b + 0x40);
+    t->pool_flags  = t->pool ? t->pool->flags : 0u;
     t->addr        = t->pool ? (t->pool->storage + t->pool_offset) : 0ull;
     builder_layout(b, &t->layout);
     t->debug_id    = s_next_debug_id++;
@@ -895,16 +1100,17 @@ static void pool_entries_forget(NvnTexture *t);
 NVN_FN(nvnTextureInitialize) {
     NvnTexture *t = texture_from_builder(A(1));
     SET_HOST(A(0), t);
-    RET(1);
+    RET(t ? 1 : 0);
 }
 NVN_FN(nvnTextureFinalize) {
     NvnTexture *t = HOST(NvnTexture, A(0));
-    if (t) {
-        pool_entries_forget(t);
-        backend_texture_destroyed(t);
-        free(t);
-    }
+    // Immediately clear the guest 128-byte blob pointer on Core 1 so the guest can safely
+    // reuse that memory for a fresh NvnTexture right away, while deferring pool unlinking,
+    // backend destruction, and free(t) onto Core 0's FIFO-ordered descriptor op queue.
     SET_HOST(A(0), NULL);
+    if (t) {
+        backend_desc_finalize_tex(t);
+    }
 }
 NVN_FN(nvnTextureSetDebugLabel) {
     NvnTexture *t = HOST(NvnTexture, A(0));
@@ -1046,7 +1252,7 @@ NVN_FN(nvnTextureViewCompare) {
 
 static void texture_write_texels_common(NvnTexture *t, uint64_t view_ga, uint64_t region_ga,
                                         uint64_t data_ga, uint64_t row_stride, uint64_t img_stride) {
-    if (!t || !region_ga || !data_ga || !t->addr) return;
+    if (!t || !region_ga || !data_ga || t->addr < GUEST_LO || t->addr >= GUEST_HI) return;
     int32_t r[6];
     for (int i = 0; i < 6; i++) r[i] = (int32_t)g_ld32(region_ga + (uint64_t)i * 4ull);
     if (r[3] <= 0 || r[4] <= 0) return;
@@ -1103,6 +1309,7 @@ static void texture_write_texels_common(NvnTexture *t, uint64_t view_ga, uint64_
             layer_stride = (max_layers > 1u) ? ((cur + 511ull) & ~511ull) : cur;
         }
         if (x0 + wb > ll.wb || y0 + hb > ll.hb) return;
+        bool wrote_lin = false;
         for (uint32_t z = 0; z < rd; z++) {
             uint8_t *zdst;
             if (is_3d) {
@@ -1118,9 +1325,13 @@ static void texture_write_texels_common(NvnTexture *t, uint64_t view_ga, uint64_
                 memcpy(zdst + (size_t)(y0 + y) * dst_row_pitch + (size_t)x0 * bpb,
                        zsrc + (size_t)y * src_row_stride, copy_bytes);
             }
+            wrote_lin = true;
         }
-        uint64_t tsz = texture_storage_size(t);
-        if (tsz) backend_pool_written(t->addr, tsz);
+        if (wrote_lin) {
+            uint64_t tsz = texture_storage_size(t);
+            if (tsz) backend_pool_written(t->addr, tsz);
+            backend_texture_written(t);
+        }
         return;
     }
 
@@ -1164,7 +1375,134 @@ static void texture_write_texels_common(NvnTexture *t, uint64_t view_ga, uint64_
         }
     }
     free(tmp);
-    if (wrote) backend_pool_written(t->addr, tegra_total_size(&t->layout));
+    if (wrote) {
+        backend_pool_written(t->addr, tegra_total_size(&t->layout));
+        backend_texture_written(t);
+    }
+}
+
+static void texture_read_texels_common(NvnTexture *t, uint64_t view_ga, uint64_t region_ga,
+                                       uint64_t data_ga, uint64_t row_stride, uint64_t img_stride) {
+    if (!t || !region_ga || !data_ga) return;
+    if (region_ga < GUEST_LO || region_ga + 24ull > GUEST_HI) return;
+    if (data_ga < GUEST_LO || data_ga >= GUEST_HI) return;
+
+    int32_t r[6];
+    for (int i = 0; i < 6; i++) r[i] = (int32_t)g_ld32(region_ga + (uint64_t)i * 4ull);
+    if (r[3] <= 0 || r[4] <= 0) return;
+    uint32_t rx = (r[0] > 0) ? (uint32_t)r[0] : 0u;
+    uint32_t ry = (r[1] > 0) ? (uint32_t)r[1] : 0u;
+    uint32_t rz = (r[2] > 0) ? (uint32_t)r[2] : 0u;
+    uint32_t rw = (uint32_t)r[3];
+    uint32_t rh = (uint32_t)r[4];
+    uint32_t rd = (r[5] > 0) ? (uint32_t)r[5] : 1u;
+
+    uint32_t mip = 0u;
+    uint32_t base_layer = 0u;
+    if (view_ga) {
+        NvnTextureView view;
+        nvn_read_texture_view(view_ga, &view);
+        if (view.setmask & 1u) mip = view.base_level;
+        if (view.setmask & 2u) base_layer = view.min_layer;
+    }
+    uint32_t max_levels = t->layout.levels ? t->layout.levels : 1u;
+    if (mip >= max_levels) return;
+    uint32_t max_layers = t->layout.layers ? t->layout.layers : 1u;
+    bool is_3d = (t->target == 2u);
+
+    const FormatInfo *f = t->layout.fmt ? t->layout.fmt : nvn_format_info(t->format);
+    uint32_t bw  = f->bw ? f->bw : 1u;
+    uint32_t bh  = f->bh ? f->bh : 1u;
+    uint32_t bpb = f->bpb ? f->bpb : 4u;
+    uint32_t wb  = (rw + bw - 1u) / bw;
+    uint32_t hb  = (rh + bh - 1u) / bh;
+    if (wb == 0u || hb == 0u) return;
+    uint32_t copy_bytes   = wb * bpb;
+    size_t dst_row_stride = row_stride ? (size_t)row_stride : (size_t)copy_bytes;
+    size_t dst_img_stride = img_stride ? (size_t)img_stride : (dst_row_stride * (size_t)hb);
+    size_t row_copy_bytes = ((size_t)copy_bytes <= dst_row_stride) ? (size_t)copy_bytes : dst_row_stride;
+    size_t slice_need     = (hb > 1u ? (size_t)(hb - 1u) * dst_row_stride : 0u) + row_copy_bytes;
+
+    LevelLayout ll = tegra_level(&t->layout, mip);
+    uint32_t max_slices = is_3d ? (ll.d ? ll.d : 1u) : max_layers;
+
+#ifdef __WIIU__
+    extern void gx2_tex_readback_linear_region(NvnTexture *src_tex, uint8_t *dst_bytes,
+                                               uint32_t dst_row_pitch, uint32_t x, uint32_t y,
+                                               uint32_t w, uint32_t h, uint32_t mip, uint32_t slice);
+    for (uint32_t z = 0u; z < rd; z++) {
+        uint32_t slice = is_3d ? (rz + z) : (base_layer + rz + z);
+        if (slice >= max_slices) break;
+        uint64_t zdst_ga = data_ga + (uint64_t)z * (uint64_t)dst_img_stride;
+        if (zdst_ga < GUEST_LO || zdst_ga >= GUEST_HI ||
+            slice_need > (size_t)(GUEST_HI - zdst_ga)) break;
+        gx2_tex_readback_linear_region(t, (uint8_t *)g_ptr(zdst_ga), (uint32_t)dst_row_stride,
+                                       rx, ry, rw, rh, mip, slice);
+    }
+#else
+    if (t->addr < GUEST_LO || t->addr >= GUEST_HI) return;
+    uint32_t x0 = rx / bw;
+    uint32_t y0 = ry / bh;
+    if (x0 >= ll.wb || y0 >= ll.hb) return;
+    uint32_t rwb = (wb > ll.wb - x0) ? (ll.wb - x0) : wb;
+    uint32_t rhb = (hb > ll.hb - y0) ? (ll.hb - y0) : hb;
+    uint32_t rcb = rwb * bpb;
+    if ((size_t)rcb > dst_row_stride) rcb = (uint32_t)dst_row_stride;
+    const uint8_t *src_base = (const uint8_t *)g_cptr(t->addr);
+
+    if (NVN_TEX_LINEAR(t->flags)) {
+        bool preconv_linear = (t->packaged_layout || max_levels > 1u || max_layers > 1u ||
+                               nvn_format_is_compressed(t->format) || t->stride == 0ull);
+        uint32_t src_row_pitch = (!preconv_linear && mip == 0u && t->stride)
+                               ? (uint32_t)t->stride : (ll.wb * bpb);
+        uint64_t mip_off = 0ull;
+        uint64_t layer_stride = (uint64_t)src_row_pitch * (uint64_t)ll.hb * (uint64_t)(ll.d ? ll.d : 1u);
+        if (preconv_linear) {
+            uint64_t cur = 0ull;
+            for (uint32_t m = 0u; m < max_levels; m++) {
+                cur = (cur + 63ull) & ~63ull;
+                if (m == mip) mip_off = cur;
+                LevelLayout lm = tegra_level(&t->layout, m);
+                cur += (uint64_t)lm.wb * (uint64_t)lm.hb * (uint64_t)(lm.d ? lm.d : 1u) * (uint64_t)bpb;
+            }
+            layer_stride = (max_layers > 1u) ? ((cur + 511ull) & ~511ull) : cur;
+        }
+        for (uint32_t z = 0u; z < rd; z++) {
+            uint32_t slice = is_3d ? (rz + z) : (base_layer + rz + z);
+            if (slice >= max_slices) break;
+            uint64_t zdst_ga = data_ga + (uint64_t)z * (uint64_t)dst_img_stride;
+            if (zdst_ga < GUEST_LO || zdst_ga >= GUEST_HI ||
+                slice_need > (size_t)(GUEST_HI - zdst_ga)) break;
+            uint8_t *zdst = (uint8_t *)g_ptr(zdst_ga);
+            const uint8_t *zsrc = is_3d
+                ? (src_base + mip_off + (size_t)slice * (size_t)ll.hb * (size_t)src_row_pitch)
+                : (src_base + (uint64_t)slice * layer_stride + mip_off);
+            for (uint32_t y = 0u; y < rhb; y++) {
+                memcpy(zdst + (size_t)y * dst_row_stride,
+                       zsrc + (size_t)(y0 + y) * src_row_pitch + (size_t)x0 * bpb,
+                       rcb);
+            }
+        }
+        return;
+    }
+
+    if (!t->layout.fmt) return;
+    uint64_t layer_stride = tegra_layer_size(&t->layout);
+    for (uint32_t z = 0u; z < rd; z++) {
+        uint32_t slice = is_3d ? (rz + z) : (base_layer + rz + z);
+        if (slice >= max_slices) break;
+        uint64_t zdst_ga = data_ga + (uint64_t)z * (uint64_t)dst_img_stride;
+        if (zdst_ga < GUEST_LO || zdst_ga >= GUEST_HI ||
+            slice_need > (size_t)(GUEST_HI - zdst_ga)) break;
+        uint8_t *zdst = (uint8_t *)g_ptr(zdst_ga);
+        const uint8_t *src_mip = is_3d
+            ? (src_base + ll.offset)
+            : (src_base + (uint64_t)slice * layer_stride + ll.offset);
+        tegra_deswizzle_region(src_mip, zdst, ll.wb, ll.hb, bpb,
+                               ll.block_height_log2, ll.block_depth_log2,
+                               x0, y0, is_3d ? slice : 0u, rwb, rhb, 1u, dst_row_stride);
+    }
+#endif
 }
 
 NVN_FN(nvnTextureWriteTexels) {
@@ -1173,8 +1511,12 @@ NVN_FN(nvnTextureWriteTexels) {
 NVN_FN(nvnTextureWriteTexelsStrided) {
     texture_write_texels_common(HOST(NvnTexture, A(0)), A(1), A(2), A(3), A(4), A(5));
 }
-NVN_FN(nvnTextureReadTexels)         { (void)c; }
-NVN_FN(nvnTextureReadTexelsStrided)  { (void)c; }
+NVN_FN(nvnTextureReadTexels) {
+    texture_read_texels_common(HOST(NvnTexture, A(0)), A(1), A(2), A(3), 0ull, 0ull);
+}
+NVN_FN(nvnTextureReadTexelsStrided) {
+    texture_read_texels_common(HOST(NvnTexture, A(0)), A(1), A(2), A(3), A(4), A(5));
+}
 
 // ================================================================== samplers
 // SamplerBuilder guest layout (all LE):
@@ -1362,28 +1704,29 @@ NVN_FN(nvnTexturePoolInitialize) {
     desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnTexEntry), g_texture_pools);
     RET(1);
 }
-NVN_FN(nvnTexturePoolFinalize)        { (void)c; }
+NVN_FN(nvnTexturePoolFinalize) {
+    NvnDescPool *d = HOST(NvnDescPool, A(0));
+    SET_HOST(A(0), NULL);
+    if (d) {
+        backend_desc_finalize_tex_pool(d);
+    }
+}
 NVN_FN(nvnTexturePoolSetDebugLabel)   { (void)c; }
 NVN_FN(nvnTexturePoolGetMemoryPool)   { RET(g_ld64(A(0) + 8)); }
 NVN_FN(nvnTexturePoolGetMemoryOffset) { RET(g_ld64(A(0) + 16)); }
 NVN_FN(nvnTexturePoolGetSize)         { RET(g_ld32(A(0) + 24)); }
 
-static void register_texture(Cpu * __restrict c) {
-    NvnDescPool *d = HOST(NvnDescPool, A(0));
-    int id = (int)A(1);
-    if (!d || id < 0 || id >= d->count) return;
-    NvnTexEntry *e = &((NvnTexEntry *)d->entries)[id];
-    NvnTexture *new_tex = HOST(NvnTexture, A(2));
-    NvnTextureView tmp_view;
-    bool has_view = (A(3) != 0);
-    if (has_view) {
-        nvn_read_texture_view(A(3), &tmp_view);
-        nvn_texture_note_view(new_tex, &tmp_view);
+void nvn_desc_apply_reg_tex(NvnDescPool *d, int id, NvnTexture *new_tex,
+                            const NvnTextureView *view, bool has_view) {
+    if (!d || !d->entries || id < 0 || id >= d->count) return;
+    if (has_view && view) {
+        nvn_texture_note_view(new_tex, view);
     }
+    NvnTexEntry *e = &((NvnTexEntry *)d->entries)[id];
     pool_mtx_lock();
     uint32_t pg = g_nvn_tex_pool_write_gen;
     __atomic_store_n(&g_nvn_tex_pool_write_gen, pg + 1u, __ATOMIC_RELEASE);
-    // Even/odd seqlock on e->view_gen so Core 0 never reads a torn or NULL te->tex
+    // Even/odd seqlock on e->view_gen so readers never observe a torn entry
     uint32_t g = e->view_gen;
     __atomic_store_n(&e->view_gen, g + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1411,13 +1754,26 @@ static void register_texture(Cpu * __restrict c) {
 
     e->dead_format = 0;
     e->has_view    = has_view;
-    if (has_view) e->view = tmp_view;
+    if (has_view && view) e->view = *view;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&e->view_gen, g + 2u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     uint32_t pg_done = pg + 2u;
     __atomic_store_n(&g_nvn_tex_pool_write_gen, pg_done ? pg_done : 2u, __ATOMIC_RELEASE);
     pool_mtx_unlock();
+}
+
+static void register_texture(Cpu * __restrict c) {
+    NvnDescPool *d = HOST(NvnDescPool, A(0));
+    int id = (int)A(1);
+    if (!d || id < 0 || id >= d->count) return;
+    NvnTexture *new_tex = HOST(NvnTexture, A(2));
+    NvnTextureView tmp_view;
+    bool has_view = (A(3) != 0);
+    if (has_view) {
+        nvn_read_texture_view(A(3), &tmp_view);
+    }
+    backend_desc_reg_tex(d, id, new_tex, has_view ? &tmp_view : NULL, has_view);
 }
 
 static void pool_entries_forget(NvnTexture *t) {
@@ -1450,6 +1806,51 @@ static void pool_entries_forget(NvnTexture *t) {
     pool_mtx_unlock();
 }
 
+void nvn_desc_apply_finalize_tex(NvnTexture *t) {
+    if (!t) return;
+    backend_forget_nvn_tex(t);
+    pool_entries_forget(t);
+    backend_texture_destroyed(t);
+    free(t);
+}
+
+void nvn_desc_apply_finalize_tex_pool(NvnDescPool *d) {
+    if (!d) return;
+    backend_forget_tex_pool(d);
+    pool_mtx_lock();
+    for (int i = 0; i < 64; i++) {
+        if (g_texture_pools[i] == d) { g_texture_pools[i] = NULL; break; }
+    }
+    uint32_t pg = g_nvn_tex_pool_write_gen;
+    __atomic_store_n(&g_nvn_tex_pool_write_gen, pg + 1u, __ATOMIC_RELEASE);
+    if (d->entries) {
+        NvnTexEntry *arr = (NvnTexEntry *)d->entries;
+        for (int i = 0; i < d->count; i++) {
+            NvnTexEntry *e = &arr[i];
+            NvnTexture *old_tex = e->tex;
+            if (old_tex) {
+                if (e->tex_prev) e->tex_prev->tex_next = e->tex_next;
+                else if (old_tex->pool_entry_head == e) old_tex->pool_entry_head = e->tex_next;
+                if (e->tex_next) e->tex_next->tex_prev = e->tex_prev;
+                e->tex_prev = NULL;
+                e->tex_next = NULL;
+                e->tex      = NULL;
+                if (old_tex->pool_refs) old_tex->pool_refs--;
+            }
+            if (e->view_cache) {
+                free(e->view_cache);
+                e->view_cache = NULL;
+            }
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t pg_done = pg + 2u;
+    __atomic_store_n(&g_nvn_tex_pool_write_gen, pg_done ? pg_done : 2u, __ATOMIC_RELEASE);
+    pool_mtx_unlock();
+    free(d->entries);
+    free(d);
+}
+
 void nvn_dead_slot_sampled(const NvnTexEntry *e, uint32_t slot) {
     static int s_nlog = 0;
     if (s_nlog < 8) {
@@ -1466,33 +1867,70 @@ NVN_FN(nvnSamplerPoolInitialize) {
     desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), g_sampler_pools);
     RET(1);
 }
-NVN_FN(nvnSamplerPoolFinalize)        { (void)c; }
+NVN_FN(nvnSamplerPoolFinalize) {
+    NvnDescPool *d = HOST(NvnDescPool, A(0));
+    SET_HOST(A(0), NULL);
+    if (d) {
+        backend_desc_finalize_smp_pool(d);
+    }
+}
 NVN_FN(nvnSamplerPoolSetDebugLabel)   { (void)c; }
 NVN_FN(nvnSamplerPoolGetMemoryPool)   { RET(g_ld64(A(0) + 8)); }
 NVN_FN(nvnSamplerPoolGetMemoryOffset) { RET(g_ld64(A(0) + 16)); }
 NVN_FN(nvnSamplerPoolGetSize)         { RET(g_ld32(A(0) + 24)); }
+
+void nvn_desc_apply_reg_smp(NvnDescPool *d, int id, const NvnSamplerDesc *src) {
+    if (!d || !d->entries || !src || id < 0 || id >= d->count) return;
+    pool_mtx_lock();
+    uint32_t pg = g_nvn_smp_pool_write_gen;
+    __atomic_store_n(&g_nvn_smp_pool_write_gen, pg + 1u, __ATOMIC_RELEASE);
+    NvnSamplerDesc *dst = &((NvnSamplerDesc *)d->entries)[id];
+    uint32_t g = dst->gen;
+    __atomic_store_n(&dst->gen, g + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    void *old_be = dst->backend;
+    dst->backend = NULL;
+    memcpy(dst, src, offsetof(NvnSamplerDesc, backend));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&dst->gen, g + 2u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t pg_done = pg + 2u;
+    __atomic_store_n(&g_nvn_smp_pool_write_gen, pg_done ? pg_done : 2u, __ATOMIC_RELEASE);
+    pool_mtx_unlock();
+    if (old_be) backend_sampler_destroyed(old_be);
+}
+
+void nvn_desc_apply_finalize_smp_pool(NvnDescPool *d) {
+    if (!d) return;
+    backend_forget_smp_pool(d);
+    pool_mtx_lock();
+    for (int i = 0; i < 64; i++) {
+        if (g_sampler_pools[i] == d) { g_sampler_pools[i] = NULL; break; }
+    }
+    uint32_t pg = g_nvn_smp_pool_write_gen;
+    __atomic_store_n(&g_nvn_smp_pool_write_gen, pg + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t pg_done = pg + 2u;
+    __atomic_store_n(&g_nvn_smp_pool_write_gen, pg_done ? pg_done : 2u, __ATOMIC_RELEASE);
+    pool_mtx_unlock();
+    if (d->entries) {
+        NvnSamplerDesc *arr = (NvnSamplerDesc *)d->entries;
+        for (int i = 0; i < d->count; i++) {
+            void *old_be = arr[i].backend;
+            arr[i].backend = NULL;
+            if (old_be) backend_sampler_destroyed(old_be);
+        }
+    }
+    free(d->entries);
+    free(d);
+}
+
 NVN_FN(nvnSamplerPoolRegisterSampler) {
     NvnDescPool *d = HOST(NvnDescPool, A(0));
     NvnSamplerDesc *src = HOST(NvnSamplerDesc, A(2));
     int id = (int)A(1);
     if (d && src && id >= 0 && id < d->count) {
-        pool_mtx_lock();
-        uint32_t pg = g_nvn_smp_pool_write_gen;
-        __atomic_store_n(&g_nvn_smp_pool_write_gen, pg + 1u, __ATOMIC_RELEASE);
-        NvnSamplerDesc *dst = &((NvnSamplerDesc *)d->entries)[id];
-        uint32_t g = dst->gen;
-        __atomic_store_n(&dst->gen, g + 1u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        void *old_be = dst->backend;
-        dst->backend = NULL;
-        memcpy(dst, src, offsetof(NvnSamplerDesc, backend));
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_store_n(&dst->gen, g + 2u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        uint32_t pg_done = pg + 2u;
-        __atomic_store_n(&g_nvn_smp_pool_write_gen, pg_done ? pg_done : 2u, __ATOMIC_RELEASE);
-        pool_mtx_unlock();
-        if (old_be) backend_sampler_destroyed(old_be);
+        backend_desc_reg_smp(d, id, src);
     }
 }
 NVN_FN(nvnSamplerPoolRegisterSamplerBuilder) {
@@ -1500,24 +1938,9 @@ NVN_FN(nvnSamplerPoolRegisterSamplerBuilder) {
     int id = (int)A(1);
     if (d && A(2) && id >= 0 && id < d->count) {
         NvnSamplerDesc tmp;
+        memset(&tmp, 0, sizeof tmp);
         read_sampler_builder(A(2), &tmp);
-        pool_mtx_lock();
-        uint32_t pg = g_nvn_smp_pool_write_gen;
-        __atomic_store_n(&g_nvn_smp_pool_write_gen, pg + 1u, __ATOMIC_RELEASE);
-        NvnSamplerDesc *dst = &((NvnSamplerDesc *)d->entries)[id];
-        uint32_t g = dst->gen;
-        __atomic_store_n(&dst->gen, g + 1u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        void *old_be = dst->backend;
-        dst->backend = NULL;
-        memcpy(dst, &tmp, offsetof(NvnSamplerDesc, backend));
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_store_n(&dst->gen, g + 2u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        uint32_t pg_done = pg + 2u;
-        __atomic_store_n(&g_nvn_smp_pool_write_gen, pg_done ? pg_done : 2u, __ATOMIC_RELEASE);
-        pool_mtx_unlock();
-        if (old_be) backend_sampler_destroyed(old_be);
+        backend_desc_reg_smp(d, id, &tmp);
     }
 }
 

@@ -862,6 +862,12 @@ static void hid_applet_resource(HleService *s, HleIpcReq *req, HleIpcResp *resp)
     }
 }
 
+static void hid_active_vibration_list(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
+    (void)s; (void)req;
+    // Cmd 0: ActivateVibrationDevice(VibrationDeviceHandle) -> RES_OK
+    resp->result = RES_OK;
+}
+
 static uint32_t g_hid_ev40;
 static uint32_t g_hid_ev106;
 
@@ -880,7 +886,15 @@ static void hid_service_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
     case 101: ipc_out_u32(resp, 0, 0x1Fu); break; // GetSupportedNpadStyleSet
     case 121: ipc_out_i64(resp, 0, 0); break;     // GetNpadJoyHoldType
     case 129: ipc_out_i64(resp, 0, 0); break;     // GetNpadHandheldActivationMode
-    case 200: memset(resp->data, 0, 0x10); ipc_out_u32(resp, 0, 1u); ipc_resp_size(resp, 0x10); break;
+    case 200: { // GetVibrationDeviceInfo
+        memset(resp->data, 0, 0x10);
+        ipc_out_u32(resp, 0, 1u); // VibrationDeviceType::LinearResonantActuator
+        int side = (req->data_size >= 4u) ? wiiu_rumble_side(ipc_in_u32(req, 0)) : -1;
+        uint32_t pos = (side >= 0) ? ((side == 0) ? 1u : 2u) : 0u;
+        ipc_out_u32(resp, 4, pos); // VibrationDevicePosition: 0=None, 1=Left, 2=Right
+        ipc_resp_size(resp, 0x10);
+        break;
+    }
     case 201: { // SendVibrationValue
         if (req->data_size < 20) { resp->result = 0xD401; break; }
         uint32_t h = ipc_in_u32(req, 0);
@@ -900,7 +914,12 @@ static void hid_service_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
         ipc_out_f32(resp, 12, v.high_hz);
         break;
     }
-    case 204: wiiu_rumble_permit((ipc_in_u8(req, 0) & 1u) != 0); break;
+    case 203: // CreateActiveVibrationDeviceList -> IActiveVibrationDeviceList
+        hle_ipc_return_object(resp, hle_service_new("IActiveVibrationDeviceList", hid_active_vibration_list, NULL));
+        break;
+    case 204:
+        if (req->data_size >= 1u) wiiu_rumble_permit((ipc_in_u8(req, 0) & 1u) != 0);
+        break;
     case 205: ipc_out_u8(resp, 0, wiiu_rumble_permitted() ? 1u : 0u); break;
     case 206: { // SendVibrationValues
         HleIpcBuf *hb = ipc_in_buf(req, 0), *vb = ipc_in_buf(req, 1);

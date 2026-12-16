@@ -14,6 +14,7 @@ across randomized + targeted edge-case inputs for EVERY Tier-11 HLE function:
   8. 0x031ff0e0: JobPool barrier spin-wait drainer (0-spin, 1-spin, multi-spin >= 2 logging, all skip modes)
   9. 0x0152fef0: ItemLayerCacheUpdate (early-out + active/null/bit0-filtered layer sweeps)
 """
+import os
 import ctypes
 import math
 import random
@@ -37,10 +38,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -138,15 +136,16 @@ int test_invoke(uint32_t pc, Cpu *c) {
 """
 
 
-def compile_host_lib(tmpdir: Path) -> ctypes.CDLL:
+def compile_host_lib(tmpdir: Path, extra_cflags: list[str] = None, lib_name: str = "libgame_hot_hle_t11_test.dylib") -> ctypes.CDLL:
     harness_c = tmpdir / "harness.c"
     harness_c.write_text(HARNESS_C)
-    lib_path = tmpdir / "libgame_hot_hle_t11_test.dylib"
+    lib_path = tmpdir / lib_name
     cmd = [
         "cc", "-O2", "-shared", "-fPIC",
         "-Wall", "-Wextra", "-Werror",
         "-Wno-unused-parameter",
         "-DGAME_HOT_HLE_STANDALONE",
+        *(extra_cflags or []),
         f"-I{ROOT / 'runtime' / 'include'}",
         f"-I{ROOT / 'runtime' / 'hle'}",
         str(ROOT / "runtime" / "hle" / "game_hot_hle_t11.c"),
@@ -1091,6 +1090,122 @@ def test_0152fef0(h: Harness, rng: random.Random) -> int:
     return n_cases
 
 
+def test_031ff0e0_lockfree_wakeup(h_lf: Harness, rng: random.Random) -> int:
+    """Verify Wave I lock-free pending-wakeup check in 0x031ff0e0 skips hle_sead_mq_peek (0x029a2950)
+    whenever w->mq (+0x50/+0x58/+0x5c/+0x60) already holds head msg in {1, 2, 3, *(w+0xc0)},
+    while falling through to peek cleanly for empty/non-wakeup/invalid queues and matching Unicorn 100%."""
+    h_lf.clear_stubs()
+    pool      = HEAP_BASE + 0x50000
+    pool_vt   = HEAP_BASE + 0x50100
+    w_arr     = HEAP_BASE + 0x50200
+    w_base    = HEAP_BASE + 0x51000
+    mq_bufs   = HEAP_BASE + 0x54000
+    w_vt      = HEAP_BASE + 0x50300
+    tls_pp    = HEAP_BASE + 0x50400
+    tls_obj   = HEAP_BASE + 0x50500
+    lock_fn   = STUB_BASE + 0x2000
+    unlock_fn = STUB_BASE + 0x2010
+    drain_fn  = STUB_BASE + 0x2020
+
+    h_lf.write_u64_both(0x042d1f90, tls_pp)
+    h_lf.write_u64_both(tls_pp, tls_obj)
+    h_lf.write_u32_both(tls_obj + 0x68, 7)
+    h_lf.write_u64_both(pool, pool_vt)
+    h_lf.write_u64_both(pool_vt + 0x20, lock_fn)
+    h_lf.write_u64_both(pool_vt + 0x28, unlock_fn)
+    h_lf.write_u64_both(w_vt + 0x18, drain_fn)
+    h_lf.write_u64_both(pool + 0x70, w_arr)
+
+    n_cases = 32
+    lf_skipped_total = 0
+    for t in range(n_cases):
+        n_workers = rng.randint(1, 5)
+        h_lf.write_u8_both(pool + 8, 1)
+        h_lf.write_u32_both(pool + 0x68, n_workers)
+
+        workers = [w_base + i * 0x200 for i in range(n_workers)]
+        cur_worker = w_base + 0x2000
+
+        peek_vals = {}
+        expect_lf_skip = set()
+        for i, w in enumerate(workers):
+            h_lf.write_u64_both(w_arr + i * 8, w)
+            h_lf.write_u64_both(w, w_vt)
+            h_lf.write_u8_both(w + 0x104, 0x00)
+            tag_c0 = 0x7FFFFFF0 + i
+            h_lf.write_u64_both(w + 0xc0, tag_c0)
+
+            cap = rng.choice([1, 4, 8])
+            off = rng.randint(0, cap - 1)
+            cnt = rng.choice([0, 1, 2])
+            if cnt > cap:
+                cnt = cap
+            head_msg = rng.choice([1, 2, 3, tag_c0, 0x4242]) if cnt > 0 else 0
+            buf_va = mq_bufs + i * 0x80
+            h_lf.write_u64_both(w + 0x50, buf_va)
+            h_lf.write_u32_both(w + 0x58, cap)
+            h_lf.write_u32_both(w + 0x5C, cnt)
+            h_lf.write_u32_both(w + 0x60, off)
+            if cnt > 0:
+                h_lf.write_u64_both(buf_va + off * 8, head_msg)
+            peek_vals[w + 0x30] = head_msg
+            if cnt > 0 and head_msg in (1, 2, 3, tag_c0):
+                expect_lf_skip.add(w + 0x30)
+
+        uc_events, c_events = [], []
+        c_peeked = []
+
+        def c_get_tls(cpu):
+            cpu.x[0] = cur_worker
+        h_lf.stub_plt(0x0320e5c0, lambda uc: uc.reg_write(UC_ARM64_REG_X0, cur_worker), c_get_tls)
+
+        def uc_try_peek(uc):
+            out_p = uc.reg_read(UC_ARM64_REG_X0)
+            mq_p  = uc.reg_read(UC_ARM64_REG_X1)
+            val = peek_vals.get(mq_p, 0)
+            uc.mem_write(out_p, struct.pack("<Q", val))
+            uc.reg_write(UC_ARM64_REG_X0, 1 if val != 0 else 0)
+        h_lf.stub_plt(0x032105c0, uc_try_peek, lambda cpu: None)
+
+        def c_mq_peek(cpu):
+            mq_p = cpu.x[0]
+            c_peeked.append(mq_p)
+            assert mq_p not in expect_lf_skip, (
+                f"Lock-free pending-wakeup check FAILED to skip peek on mq=0x{mq_p:x} (val={peek_vals.get(mq_p)})!"
+            )
+            cpu.x[0] = peek_vals.get(mq_p, 0)
+        h_lf.c_stubs[0x029a2950] = c_mq_peek
+
+        h_lf.stub_plt(0x0320f7d0, lambda uc: uc_events.append(("yield",)), lambda cpu: None)
+        h_lf.c_stubs[0x029a2fb0] = lambda cpu: c_events.append(("yield",))
+        h_lf.stub_vfn(
+            lock_fn,
+            lambda uc: uc_events.append(("lock", uc.reg_read(UC_ARM64_REG_X0))),
+            lambda cpu: c_events.append(("lock", cpu.x[0])),
+        )
+        h_lf.stub_vfn(
+            unlock_fn,
+            lambda uc: uc_events.append(("unlock", uc.reg_read(UC_ARM64_REG_X0))),
+            lambda cpu: c_events.append(("unlock", cpu.x[0])),
+        )
+        def uc_drain(uc):
+            w = uc.reg_read(UC_ARM64_REG_X0)
+            uc_events.append(("drain", w))
+            uc.reg_write(UC_ARM64_REG_X0, 1)
+        def c_drain(cpu):
+            w = cpu.x[0]
+            c_events.append(("drain", w))
+            cpu.x[0] = 1
+        h_lf.stub_vfn(drain_fn, uc_drain, c_drain)
+
+        h_lf.run_both(0x031ff0e0, {0: pool})
+        assert uc_events == c_events, f"lockfree t={t} mismatch: uc={uc_events} c={c_events}"
+        lf_skipped_total += len(expect_lf_skip)
+
+    assert lf_skipped_total > 0, "Expected at least one lock-free wakeup skip!"
+    return n_cases
+
+
 def main():
     main_nso = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     if not main_nso.exists():
@@ -1125,7 +1240,17 @@ def main():
             total += cnt
             print(f"  [PASS] {label:<56s} ({cnt:3d}/{cnt:3d} 0-ULP bit-exact)")
 
-        print(f"\nALL TIER-11 UNICORN TESTS PASSED: {total}/{total} cases across {len(tests)}/{n_entries} functions (0-ULP bit-exact)!")
+        lib_lf = compile_host_lib(
+            Path(td),
+            extra_cflags=["-DT11_ENABLE_LOCKFREE_WAKEUP_TEST"],
+            lib_name="libgame_hot_hle_t11_lf_test.dylib",
+        )
+        h_lf = Harness(main_nso, lib_lf)
+        cnt_lf = test_031ff0e0_lockfree_wakeup(h_lf, rng)
+        total += cnt_lf
+        print(f"  [PASS] {'0x031ff0e0 Wave-I lock-free pending-wakeup skip':<56s} ({cnt_lf:3d}/{cnt_lf:3d} 0-ULP bit-exact)")
+
+        print(f"\nALL TIER-11 UNICORN TESTS PASSED: {total}/{total} cases across {len(tests)}/{n_entries} functions + lock-free wakeup (0-ULP bit-exact)!")
 
 
 if __name__ == "__main__":

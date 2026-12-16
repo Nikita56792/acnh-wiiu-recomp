@@ -124,20 +124,21 @@ static void load_shared_fonts_once(void) {
 #ifdef __WIIU__
     void *ptr = NULL;
     uint32_t sz = 0;
-    // Always reserve >= 512 KiB in HLE_HEAP for movie_wiiu.c (2x256 KiB) + vi/misc runtime structs.
+    // Always reserve >= 512 KiB in HLE_HEAP for FONT_STANDARD and >= 1024 KiB for optional CJK fonts
+    // so optional fonts can never starve movie_wiiu.c (2x256 KiB) or SMP workers/vi/misc runtime structs.
     // On retail Wii U, FONT_CHINESE/TAIWANESE are ~13 MiB each; aliasing them to FONT_STANDARD (2.44 MiB)
     // prevents HLE_HEAP exhaustion and saves ~28 MiB of MEM2!
     if (OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &ptr, &sz) && ptr && sz) {
         load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_STANDARD], "CafeOS FONT_STANDARD", 512u * 1024u);
     }
     if (OSGetSharedData(OS_SHAREDDATATYPE_FONT_CHINESE, 0, &ptr, &sz) && ptr && sz) {
-        load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_ZH_CN], "CafeOS FONT_CHINESE", 768u * 1024u);
+        load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_ZH_CN], "CafeOS FONT_CHINESE", 1024u * 1024u);
     }
     if (OSGetSharedData(OS_SHAREDDATATYPE_FONT_TAIWANESE, 0, &ptr, &sz) && ptr && sz) {
-        load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_ZH_TW], "CafeOS FONT_TAIWANESE", 768u * 1024u);
+        load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_ZH_TW], "CafeOS FONT_TAIWANESE", 1024u * 1024u);
     }
     if (OSGetSharedData(OS_SHAREDDATATYPE_FONT_KOREAN, 0, &ptr, &sz) && ptr && sz) {
-        load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_KO], "CafeOS FONT_KOREAN", 768u * 1024u);
+        load_font_from_memory(ptr, sz, &g_fonts[PL_FONT_KO], "CafeOS FONT_KOREAN", 1024u * 1024u);
     }
 #else
     static const char *const kHostFonts[] = {

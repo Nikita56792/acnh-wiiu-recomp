@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <limits.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "acnh_bot.h"
 #include "guest_mem.h"
 #include "ipc.h"
 #include "kernel.h"
@@ -40,6 +42,28 @@ uint8_t *g_guest_arena      = NULL;
 size_t   g_guest_arena_size = 0;
 uint64_t g_heap_max         = HEAP_MAX;
 
+static volatile uint32_t s_host_oob_guard_count = 0u;
+static void host_oob_log_impl(uint32_t kind, uint32_t ea, uint64_t pc, uint64_t lr) {
+    uint32_t n = __atomic_fetch_add(&s_host_oob_guard_count, 1u, __ATOMIC_RELAXED);
+    if (n < 48u || (n & 4095u) == 0u) {
+        LOG("[oob-guard #%u] %s%u ea=0x%08x pc=0x%08llx lr=0x%08llx\n",
+            (unsigned)(n + 1u), (kind & 0x100u) ? "WR" : "RD", (unsigned)(kind & 0xFFu),
+            (unsigned)ea, (unsigned long long)pc, (unsigned long long)lr);
+    }
+}
+uint32_t g_simd_arena_size = (uint32_t)GUEST_SIZE;
+void (*g_simd_oob_log)(uint32_t kind, uint32_t ea, uint64_t pc, uint64_t lr) = host_oob_log_impl;
+
+// Direct sead::CriticalSection lock/unlock forwarders (defined in rt_rpl_stub.c on Wii U)
+extern void hle_sead_cs_lock(Cpu *c);
+extern void hle_sead_cs_unlock(Cpu *c);
+void rt_sead_cs_lock(Cpu *c) {
+    hle_sead_cs_lock(c);
+}
+void rt_sead_cs_unlock(Cpu *c) {
+    hle_sead_cs_unlock(c);
+}
+
 const char *g_exefs_dir       = ACNH_HOST_DEFAULT_CONTENT_DIR "/exefs";
 const char *g_romfs_dir       = ACNH_HOST_DEFAULT_CONTENT_DIR "/romfs";
 const char *g_save_dir        = ACNH_HOST_DEFAULT_SAVE_DIR;
@@ -47,12 +71,18 @@ const char *g_shader_pak_path = ACNH_HOST_DEFAULT_CONTENT_DIR "/wiiu_shaders.pak
 
 static uint64_t g_boot_t0_ns = 0;
 
+static bool host_turbo_enabled(void) {
+    const char *env = getenv("ACNH_HOST_TURBO");
+    if (!env || env[0] == '\0') return true;
+    return strcmp(env, "0") != 0;
+}
+
 static double boot_elapsed_s(void) {
     return (double)(wiiu_time_ns() - g_boot_t0_ns) * 1e-9;
 }
 
 // ============================================================================
-// All 11 statically linked GameLibModule parts (main_p0..p8 + sdk_p0..p1)
+// All 11 statically linked gen_turbo GameLibModule parts (main_p0..p8 + hot_0 + sdk)
 // ============================================================================
 extern const GameLibModule main_p0_module;
 extern const GameLibModule main_p1_module;
@@ -63,14 +93,15 @@ extern const GameLibModule main_p5_module;
 extern const GameLibModule main_p6_module;
 extern const GameLibModule main_p7_module;
 extern const GameLibModule main_p8_module;
-extern const GameLibModule sdk_p0_module;
-extern const GameLibModule sdk_p1_module;
+extern const GameLibModule hot_0_module;
+extern const GameLibModule sdk_module;
 
 extern void hle_register_all(void);
 extern void services_register_all(void);
 extern void nvn_wiiu_init(void);
 extern void nvn_wiiu_shutdown(void);
 extern void nvn_wiiu_frame_pump(void);
+extern void game_hot_hle_t22_render_smp_shutdown(void);
 extern void acnh_install_diag_overrides(void);
 
 static void register_all_gamelib_parts(void) {
@@ -84,8 +115,8 @@ static void register_all_gamelib_parts(void) {
         &main_p6_module,
         &main_p7_module,
         &main_p8_module,
-        &sdk_p0_module,
-        &sdk_p1_module,
+        &hot_0_module,
+        &sdk_module,
     };
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
         gamelib_register_part(parts[i]);
@@ -166,6 +197,26 @@ static void allocate_guest_arena(void) {
         FATAL("mmap(%zu MiB) for guest span failed: %s",
               total_span >> 20, strerror(errno));
     }
+    // NOTE on [MAIN_BASE .. GUEST_LO) (0x01000000..0x03200000, reclaimed main .text):
+    // On real Wii U hardware this window is unmapped (reads < GUEST_LO cause a DSI).
+    // loader.c and game_hot_hle_t23_world.c no longer read < GUEST_LO, HOWEVER a couple of
+    // non-WiiU / HLE fast-paths still peek at main .text on host (game_hot_hle_t22_render_smp.c:1036
+    // `#else /* !__WIIU__ */` ret-opcode check and game_hot_hle_t10.c:2735). Keeping default
+    // PROT_READ preserves host boot/tests until those callers switch to >= GUEST_LO / static
+    // whitelists; set ACNH_STRICT_GUEST_LO=1 to keep [0 .. GUEST_LO) strictly PROT_NONE on host
+    // so any stray < GUEST_LO read traps deterministically with SIGSEGV + guest PC/LR dump!
+    const char *strict_lo_env = getenv("ACNH_STRICT_GUEST_LO");
+    bool strict_guest_lo = (strict_lo_env && strcmp(strict_lo_env, "1") == 0);
+    if (!strict_guest_lo) {
+        if (mprotect((uint8_t *)base + (uintptr_t)MAIN_BASE,
+                     (size_t)(GUEST_LO - MAIN_BASE), PROT_READ) != 0) {
+            FATAL("mprotect(%zu MiB) for read-only main .text window failed: %s",
+                  (size_t)((GUEST_LO - MAIN_BASE) >> 20), strerror(errno));
+        }
+    } else {
+        LOG("[mem] strict < GUEST_LO guard active (ACNH_STRICT_GUEST_LO=1): [0..0x%llx) PROT_NONE\n",
+            (unsigned long long)GUEST_LO);
+    }
     void *arena = (uint8_t *)base + (uintptr_t)GUEST_LO;
     if (mprotect(arena, (size_t)GUEST_SIZE, PROT_READ | PROT_WRITE) != 0) {
         FATAL("mprotect(%zu MiB) for guest arena failed: %s",
@@ -173,8 +224,20 @@ static void allocate_guest_arena(void) {
     }
     g_guest_arena      = (uint8_t *)arena;
     g_guest_arena_size = (size_t)GUEST_SIZE;
+    g_simd_arena_size  = (uint32_t)GUEST_SIZE;
     g_guest_base       = (uint8_t *)base;
-    g_heap_max         = HEAP_MAX;
+    // Match retail Wii U 736 MiB arena (heap_max = 684 MiB) by default so loader.c runs
+    // the exact watermark-backed retail-adaptive memory trims (e.g. -20.95 MiB cGfx cmdbuf).
+    // Override via ACNH_HOST_HEAP_MB (e.g. 786) if needed.
+    uint64_t heap_max  = 684ull << 20;
+    const char *h_env  = getenv("ACNH_HOST_HEAP_MB");
+    if (h_env && h_env[0]) {
+        unsigned long mb = strtoul(h_env, NULL, 0);
+        if (mb >= 256ul && ((uint64_t)mb << 20) <= HEAP_MAX) {
+            heap_max = ((uint64_t)mb << 20) & ~0x1FFFFFull;
+        }
+    }
+    g_heap_max         = heap_max;
 
     LOG("[mem] host guest arena: host=%p base=%p size=%zu MiB (heap_max=%llu MiB, guard=[0..0x%llx))\n",
         (void *)g_guest_arena, (void *)g_guest_base,
@@ -364,8 +427,10 @@ int main(int argc, char **argv) {
     if (!wiiu_platform_init()) {
         return 1;
     }
+    acnh_bot_init();
     g_boot_t0_ns = wiiu_time_ns();
     install_signal_handlers();
+    const bool turbo = host_turbo_enabled();
 
     const char *content_root = ACNH_HOST_DEFAULT_CONTENT_DIR;
     const char *save_root    = ACNH_HOST_DEFAULT_SAVE_DIR;
@@ -413,8 +478,8 @@ int main(int argc, char **argv) {
     }
 
     LOG("=== Animal Crossing: New Horizons Wii U -> Native macOS ARM64 Host Runner ===\n");
-    LOG("[boot] paths: content=%s exefs=%s romfs=%s save=%s\n",
-        content_root, g_exefs_dir, g_romfs_dir, g_save_dir);
+    LOG("[boot] paths: content=%s exefs=%s romfs=%s save=%s turbo=%d\n",
+        content_root, g_exefs_dir, g_romfs_dir, g_save_dir, turbo ? 1 : 0);
 
     allocate_guest_arena();
     register_all_gamelib_parts();
@@ -443,12 +508,17 @@ int main(int argc, char **argv) {
             kernel_dump_threads("[host-timeout]");
             break;
         }
-        wiiu_sleep_ns(4000000ull);
+        if (!turbo) {
+            wiiu_sleep_ns(4000000ull);
+        } else {
+            sched_yield();
+        }
     }
 
     LOG("[boot] host runner exiting cleanly at +%.3fs (frames=%llu, main_done=%d)\n",
         boot_elapsed_s(), (unsigned long long)g_nvn_presents, (int)kernel_main_finished());
     kernel_stop_threads();
+    game_hot_hle_t22_render_smp_shutdown();
     nvn_wiiu_shutdown();
     if (g_guest_base) {
         munmap(g_guest_base, (size_t)GUEST_LO + g_guest_arena_size);

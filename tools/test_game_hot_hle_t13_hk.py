@@ -8,6 +8,7 @@
       5. 0x030a3dd0: hclBoneSpaceSkinPOperator   (4 outer modes x all 4 chunk types + skip + LIFO fast/slow + usedBones)
       6. 0x030b2120: hclObjectSpaceSkinPOperator (4 outer modes x all 9+ chunk types + REAL unstubbed 0x030a0a50 & 0x0309fa40!)
 """
+import os
 import ctypes
 import random
 import struct
@@ -32,10 +33,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000

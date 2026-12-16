@@ -30,7 +30,7 @@ static inline int64_t word_diff(uint32_t wa, uint32_t wb) {
     return (int64_t)((wa >> shift) & 0xFFu) - (int64_t)((wb >> shift) & 0xFFu);
 }
 
-static int64_t fast_memcmp_exact(const uint8_t *a, const uint8_t *b, size_t n) {
+static ACNH_HOT int64_t fast_memcmp_exact(const uint8_t *a, const uint8_t *b, size_t n) {
     while (n >= 8u) {
         uint32_t wa0 = *(const acnh_u32u *)(a + 0);
         uint32_t wb0 = *(const acnh_u32u *)(b + 0);
@@ -115,7 +115,7 @@ static inline void check_guest_range(const char *op, uint64_t ga, uint64_t n, ui
 
 #ifdef __WIIU__
 // Espresso PPC750CL L1 D-cache line zeroing (dcbz = 32 bytes/line, avoids read-allocate from MEM2)
-static void espresso_memset_zero(void *dst, size_t n) {
+static ACNH_HOT void espresso_memset_zero(void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;
     // Align up to 32-byte cache line boundary
     uintptr_t mis = (uintptr_t)p & 31u;
@@ -149,7 +149,7 @@ static void espresso_memset_zero(void *dst, size_t n) {
 
 // Espresso PPC750CL non-overlapping fast copy using 64-bit lfd/stfd (8-byte aligned!;
 // no dcbt prefetch because Cemu 2.6 PPC JIT does not decode dcbt)
-static void espresso_memcpy_fast(void *dst, const void *src, size_t n) {
+static ACNH_HOT void espresso_memcpy_fast(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if ((((uintptr_t)d ^ (uintptr_t)s) & 7u) != 0u) {
@@ -200,7 +200,7 @@ static void espresso_memcpy_fast(void *dst, const void *src, size_t n) {
 }
 #endif
 
-void hle_memcpy(Cpu *c) {
+ACNH_HOT void hle_memcpy(Cpu *c) {
     size_t n = (size_t)c->x[2];
     if (!n || c->x[0] == c->x[1]) return;
     check_guest_range("memcpy.dst", c->x[0], c->x[2], c->x[30]);
@@ -225,7 +225,7 @@ void hle_memcpy(Cpu *c) {
     memmove(dst, src, n);
 }
 
-void hle_memmove(Cpu *c) {
+ACNH_HOT void hle_memmove(Cpu *c) {
     size_t n = (size_t)c->x[2];
     if (!n || c->x[0] == c->x[1]) return;
     check_guest_range("memmove.dst", c->x[0], c->x[2], c->x[30]);
@@ -250,7 +250,7 @@ void hle_memmove(Cpu *c) {
     memmove(dst, src, n);
 }
 
-void hle_memset(Cpu *c) {
+ACNH_HOT void hle_memset(Cpu *c) {
     size_t n = (size_t)c->x[2];
     if (!n) return;
     check_guest_range("memset.dst", c->x[0], c->x[2], c->x[30]);
@@ -269,7 +269,7 @@ void hle_memset(Cpu *c) {
     memset(dst, (int)val, n);
 }
 
-void hle_memcmp(Cpu *c) {
+ACNH_HOT void hle_memcmp(Cpu *c) {
     size_t n = (size_t)c->x[2];
     if (!n || c->x[0] == c->x[1]) {
         c->x[0] = 0;
@@ -303,7 +303,7 @@ void hle_bcmp(Cpu *c) {
     c->x[0] = (uint64_t)(memcmp(g_cptr(c->x[0]), g_cptr(c->x[1]), n) != 0);
 }
 
-void hle_strlen(Cpu *c) {
+ACNH_HOT void hle_strlen(Cpu *c) {
     if (!guest_ptr_in_arena(c->x[0], 1ull)) {
         LOG("[oob-guard] strlen OOB ptr=0x%llx lr=0x%llx\n",
             (unsigned long long)c->x[0], (unsigned long long)c->x[30]);
@@ -313,7 +313,7 @@ void hle_strlen(Cpu *c) {
     c->x[0] = (uint64_t)strlen((const char *)g_cptr(c->x[0]));
 }
 
-void hle_strcmp(Cpu *c) {
+ACNH_HOT void hle_strcmp(Cpu *c) {
     if (c->x[0] == c->x[1]) { c->x[0] = 0; return; }
     if (!guest_ptr_in_arena(c->x[0], 1ull) || !guest_ptr_in_arena(c->x[1], 1ull)) {
         LOG("[oob-guard] strcmp OOB a=0x%llx b=0x%llx lr=0x%llx\n",
@@ -353,12 +353,15 @@ void hle_strncmp(Cpu *c) {
 }
 
 void hle_memchr(Cpu *c) {
-    size_t n = (size_t)c->x[2];
-    if (!n || !guest_ptr_in_arena(c->x[0], c->x[2])) {
+    uint64_t ga = c->x[0];
+    uint64_t req = c->x[2];
+    if (!req || !guest_ptr_in_arena(ga, 1ull)) {
         c->x[0] = 0;
         return;
     }
-    const void *hit = memchr(g_cptr(c->x[0]), (int)(uint8_t)c->x[1], n);
+    uint64_t avail = guest_arena_hi() - ga;
+    if (req > avail) req = avail;
+    const void *hit = memchr(g_cptr(ga), (int)(uint8_t)c->x[1], (size_t)req);
     c->x[0] = hit ? g_to_guest(hit) : 0;
 }
 
@@ -598,21 +601,29 @@ static uint32_t s_aes_te0[256];
 static uint32_t s_aes_te1[256];
 static uint32_t s_aes_te2[256];
 static uint32_t s_aes_te3[256];
-static bool     s_aes_tables_ready = false;
+static volatile uint32_t s_aes_tables_state = 0u; // 0=uninit, 1=initializing, 2=ready (SMP-safe)
 
-static void aes128_init_tables(void) {
-    if (s_aes_tables_ready) return;
-    for (int i = 0; i < 256; i++) {
-        uint32_t s  = kAesSbox[i];
-        uint32_t s2 = xtime((uint8_t)s);
-        uint32_t s3 = s2 ^ s;
-        uint32_t t0 = (s2 << 24) | (s << 16) | (s << 8) | s3;
-        s_aes_te0[i] = t0;
-        s_aes_te1[i] = (t0 >> 8)  | (t0 << 24);
-        s_aes_te2[i] = (t0 >> 16) | (t0 << 16);
-        s_aes_te3[i] = (t0 >> 24) | (t0 << 8);
+static __attribute__((noinline)) void aes128_init_tables(void) {
+    if (__builtin_expect(__atomic_load_n(&s_aes_tables_state, __ATOMIC_ACQUIRE) == 2u, 1)) return;
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&s_aes_tables_state, &expected, 1u,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 256; i++) {
+            uint32_t s  = kAesSbox[i];
+            uint32_t s2 = xtime((uint8_t)s);
+            uint32_t s3 = s2 ^ s;
+            uint32_t t0 = (s2 << 24) | (s << 16) | (s << 8) | s3;
+            s_aes_te0[i] = t0;
+            s_aes_te1[i] = (t0 >> 8)  | (t0 << 24);
+            s_aes_te2[i] = (t0 >> 16) | (t0 << 16);
+            s_aes_te3[i] = (t0 >> 24) | (t0 << 8);
+        }
+        __atomic_store_n(&s_aes_tables_state, 2u, __ATOMIC_RELEASE);
+        return;
     }
-    s_aes_tables_ready = true;
+    while (__atomic_load_n(&s_aes_tables_state, __ATOMIC_ACQUIRE) != 2u) {
+        /* brief spin (~2 us) while winner populates 4 KiB AES T-tables */
+    }
 }
 
 static inline uint32_t aes_ld_be32(const uint8_t *p) {
@@ -634,22 +645,23 @@ static inline void aes128_unpack_rk(const uint8_t rk[176], uint32_t rkw[44]) {
 
 // Fast 4 KiB T-table AES-128 block encryption (~6-8x faster than scalar xtime on PPC750,
 // fits comfortably in Espresso's 32 KiB L1D cache; 100% BE & LE portable).
-static void aes128_encrypt_block_rkw(const uint32_t rkw[44], const uint8_t in[16], uint8_t out[16]) {
-    if (__builtin_expect(!s_aes_tables_ready, 0)) aes128_init_tables();
+// Caller MUST have called aes128_init_tables() at least once on this thread prior to entry.
+static inline __attribute__((always_inline)) void
+aes128_encrypt_block_rkw_inited(const uint32_t rk[44], const uint8_t in[16], uint8_t out[16]) {
     const uint32_t *te0 = s_aes_te0;
     const uint32_t *te1 = s_aes_te1;
     const uint32_t *te2 = s_aes_te2;
     const uint32_t *te3 = s_aes_te3;
 
-    uint32_t s0 = aes_ld_be32(in +  0) ^ rkw[0];
-    uint32_t s1 = aes_ld_be32(in +  4) ^ rkw[1];
-    uint32_t s2 = aes_ld_be32(in +  8) ^ rkw[2];
-    uint32_t s3 = aes_ld_be32(in + 12) ^ rkw[3];
+    uint32_t s0 = aes_ld_be32(in +  0) ^ rk[0];
+    uint32_t s1 = aes_ld_be32(in +  4) ^ rk[1];
+    uint32_t s2 = aes_ld_be32(in +  8) ^ rk[2];
+    uint32_t s3 = aes_ld_be32(in + 12) ^ rk[3];
     uint32_t t0, t1, t2, t3;
 
     // Rounds 1..8 (2 rounds per iteration, zero temporary array copies)
     for (int r = 1; r <= 7; r += 2) {
-        const uint32_t *k = rkw + r * 4;
+        const uint32_t *k = rk + r * 4;
         t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xFFu] ^ te2[(s2 >> 8) & 0xFFu] ^ te3[s3 & 0xFFu] ^ k[0];
         t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xFFu] ^ te2[(s3 >> 8) & 0xFFu] ^ te3[s0 & 0xFFu] ^ k[1];
         t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xFFu] ^ te2[(s0 >> 8) & 0xFFu] ^ te3[s1 & 0xFFu] ^ k[2];
@@ -662,10 +674,10 @@ static void aes128_encrypt_block_rkw(const uint32_t rkw[44], const uint8_t in[16
     }
 
     // Round 9
-    t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xFFu] ^ te2[(s2 >> 8) & 0xFFu] ^ te3[s3 & 0xFFu] ^ rkw[36];
-    t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xFFu] ^ te2[(s3 >> 8) & 0xFFu] ^ te3[s0 & 0xFFu] ^ rkw[37];
-    t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xFFu] ^ te2[(s0 >> 8) & 0xFFu] ^ te3[s1 & 0xFFu] ^ rkw[38];
-    t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 0xFFu] ^ te2[(s1 >> 8) & 0xFFu] ^ te3[s2 & 0xFFu] ^ rkw[39];
+    t0 = te0[s0 >> 24] ^ te1[(s1 >> 16) & 0xFFu] ^ te2[(s2 >> 8) & 0xFFu] ^ te3[s3 & 0xFFu] ^ rk[36];
+    t1 = te0[s1 >> 24] ^ te1[(s2 >> 16) & 0xFFu] ^ te2[(s3 >> 8) & 0xFFu] ^ te3[s0 & 0xFFu] ^ rk[37];
+    t2 = te0[s2 >> 24] ^ te1[(s3 >> 16) & 0xFFu] ^ te2[(s0 >> 8) & 0xFFu] ^ te3[s1 & 0xFFu] ^ rk[38];
+    t3 = te0[s3 >> 24] ^ te1[(s0 >> 16) & 0xFFu] ^ te2[(s1 >> 8) & 0xFFu] ^ te3[s2 & 0xFFu] ^ rk[39];
 
     // Round 10 (SubBytes + ShiftRows + AddRoundKey, no MixColumns)
     s0 = ((uint32_t)kAesSbox[t0 >> 24] << 24) | ((uint32_t)kAesSbox[(t1 >> 16) & 0xFFu] << 16) |
@@ -677,10 +689,16 @@ static void aes128_encrypt_block_rkw(const uint32_t rkw[44], const uint8_t in[16
     s3 = ((uint32_t)kAesSbox[t3 >> 24] << 24) | ((uint32_t)kAesSbox[(t0 >> 16) & 0xFFu] << 16) |
          ((uint32_t)kAesSbox[(t1 >> 8) & 0xFFu] << 8) | (uint32_t)kAesSbox[t2 & 0xFFu];
 
-    aes_st_be32(out +  0, s0 ^ rkw[40]);
-    aes_st_be32(out +  4, s1 ^ rkw[41]);
-    aes_st_be32(out +  8, s2 ^ rkw[42]);
-    aes_st_be32(out + 12, s3 ^ rkw[43]);
+    aes_st_be32(out +  0, s0 ^ rk[40]);
+    aes_st_be32(out +  4, s1 ^ rk[41]);
+    aes_st_be32(out +  8, s2 ^ rk[42]);
+    aes_st_be32(out + 12, s3 ^ rk[43]);
+}
+
+static __attribute__((noinline)) void
+aes128_encrypt_block_rkw(const uint32_t rk[44], const uint8_t in[16], uint8_t out[16]) {
+    aes128_init_tables();
+    aes128_encrypt_block_rkw_inited(rk, in, out);
 }
 
 static void aes128_encrypt_block(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16]) {
@@ -769,8 +787,19 @@ static void hle_aes128_decrypt_block(Cpu *c) {
 }
 
 static inline void ctr128_inc_be(uint8_t ctr[16]) {
-    for (int i = 15; i >= 0; i--) {
-        if (++ctr[i] != 0) break;
+    uint32_t lo = aes_ld_be32(ctr + 12) + 1u;
+    aes_st_be32(ctr + 12, lo);
+    if (__builtin_expect(lo == 0u, 0)) {
+        uint32_t w2 = aes_ld_be32(ctr + 8) + 1u;
+        aes_st_be32(ctr + 8, w2);
+        if (w2 == 0u) {
+            uint32_t w1 = aes_ld_be32(ctr + 4) + 1u;
+            aes_st_be32(ctr + 4, w1);
+            if (w1 == 0u) {
+                uint32_t w0 = aes_ld_be32(ctr + 0) + 1u;
+                aes_st_be32(ctr + 0, w0);
+            }
+        }
     }
 }
 
@@ -789,16 +818,34 @@ static inline void ctr128_add_u64_be(uint8_t ctr[16], uint64_t add) {
     }
 }
 
-static inline void cbcmac_xor_encrypt_block(const uint32_t rkw[44], uint8_t mac[16], const uint8_t blk[16]) {
-    uint8_t tmp[16];
-    const acnh_u32u *m32 = (const acnh_u32u *)mac;
-    const acnh_u32u *b32 = (const acnh_u32u *)blk;
-    acnh_u32u       *t32 = (acnh_u32u *)tmp;
-    t32[0] = m32[0] ^ b32[0];
-    t32[1] = m32[1] ^ b32[1];
-    t32[2] = m32[2] ^ b32[2];
-    t32[3] = m32[3] ^ b32[3];
-    aes128_encrypt_block_rkw(rkw, tmp, mac);
+static __attribute__((noinline)) void aes128_cbcmac_blocks(const uint32_t rkw[44], uint8_t mac[16],
+                                                           const uint8_t *src, uint64_t nblocks) {
+    if (nblocks == 0) return;
+    aes128_init_tables();
+    const int aligned4 = ((((uintptr_t)mac | (uintptr_t)src) & 3u) == 0u);
+    uint8_t tmp[16] __attribute__((aligned(4)));
+    for (uint64_t b = 0; b < nblocks; b++) {
+        if (__builtin_expect(aligned4, 1)) {
+            const uint8_t *m_al = (const uint8_t *)__builtin_assume_aligned(mac, 4);
+            const uint8_t *s_al = (const uint8_t *)__builtin_assume_aligned(src, 4);
+            uint32_t m0, m1, m2, m3, s0, s1, s2, s3;
+            memcpy(&m0, m_al +  0, 4); memcpy(&s0, s_al +  0, 4);
+            memcpy(&m1, m_al +  4, 4); memcpy(&s1, s_al +  4, 4);
+            memcpy(&m2, m_al +  8, 4); memcpy(&s2, s_al +  8, 4);
+            memcpy(&m3, m_al + 12, 4); memcpy(&s3, s_al + 12, 4);
+            m0 ^= s0; m1 ^= s1; m2 ^= s2; m3 ^= s3;
+            memcpy(tmp +  0, &m0, 4);
+            memcpy(tmp +  4, &m1, 4);
+            memcpy(tmp +  8, &m2, 4);
+            memcpy(tmp + 12, &m3, 4);
+        } else {
+            for (int i = 0; i < 16; i++) {
+                tmp[i] = (uint8_t)(mac[i] ^ src[i]);
+            }
+        }
+        aes128_encrypt_block_rkw_inited(rkw, tmp, mac);
+        src += 16;
+    }
 }
 
 // nn::crypto::detail::CbcMacImpl::Update<nn::crypto::AesEncryptor<16>>(const void *data, size_t dataSize)
@@ -845,17 +892,15 @@ void hle_cbcmac_aes128_update(Cpu *c) {
     if (rem >= 16) {
         if (bsz == 16) {
             if (!rkw_ready) { aes128_unpack_rk(rk, rkw); rkw_ready = true; }
-            cbcmac_xor_encrypt_block(rkw, mac, buf);
+            aes128_cbcmac_blocks(rkw, mac, buf, 1);
             bsz = 0;
         }
         uint64_t nblocks = rem >> 4;
         if (nblocks >= 2) {
             if (!rkw_ready) { aes128_unpack_rk(rk, rkw); rkw_ready = true; }
             uint64_t enc_blocks = nblocks - 1;
-            for (uint64_t b = 0; b < enc_blocks; b++) {
-                cbcmac_xor_encrypt_block(rkw, mac, src);
-                src += 16;
-            }
+            aes128_cbcmac_blocks(rkw, mac, src, enc_blocks);
+            src += enc_blocks * 16u;
         }
         // Keep the last full 16B block buffered until more data arrives or GetMac() is called.
         memcpy(buf, src, 16);
@@ -867,7 +912,7 @@ void hle_cbcmac_aes128_update(Cpu *c) {
     if (rem > 0) {
         if (bsz == 16) {
             if (!rkw_ready) { aes128_unpack_rk(rk, rkw); rkw_ready = true; }
-            cbcmac_xor_encrypt_block(rkw, mac, buf);
+            aes128_cbcmac_blocks(rkw, mac, buf, 1);
         }
         memcpy(buf, src, (size_t)rem);
         bsz = rem;
@@ -903,21 +948,21 @@ void hle_cbcmac_aes128_process_blocks(Cpu *c) {
     if (bsz == 16) {
         aes128_unpack_rk(rk, rkw);
         rkw_ready = true;
-        cbcmac_xor_encrypt_block(rkw, mac, buf);
+        aes128_cbcmac_blocks(rkw, mac, buf, 1);
     }
     if (nblk >= 2) {
         if (!rkw_ready) { aes128_unpack_rk(rk, rkw); rkw_ready = true; }
-        for (int32_t b = 0; b < nblk - 1; b++) {
-            cbcmac_xor_encrypt_block(rkw, mac, src);
-            src += 16;
-        }
+        uint64_t enc_blocks = (uint64_t)(uint32_t)(nblk - 1);
+        aes128_cbcmac_blocks(rkw, mac, src, enc_blocks);
+        src += enc_blocks * 16u;
     }
     memcpy(buf, src, 16);
     g_st64(self + 0x20ull, 16ull);
 }
 
-static void aes128_ctr_xor_stream(const uint32_t rkw[44], uint8_t ctr[16], uint8_t buf[16],
-                                  uint64_t bof, uint8_t *dst, const uint8_t *src, uint64_t rem) {
+static __attribute__((noinline)) void
+aes128_ctr_xor_stream(const uint32_t rkw[44], uint8_t ctr[16], uint8_t buf[16],
+                      uint64_t bof, uint8_t *dst, const uint8_t *src, uint64_t rem) {
     if (bof > 0 && bof < 16) {
         uint64_t n = 16u - bof;
         if (n > rem) n = rem;
@@ -928,27 +973,39 @@ static void aes128_ctr_xor_stream(const uint32_t rkw[44], uint8_t ctr[16], uint8
         dst += n;
         rem -= n;
     }
-    uint8_t ks[16];
+    if (rem == 0) return;
+
+    aes128_init_tables();
+
+    uint8_t ks[16] __attribute__((aligned(4)));
+    const int aligned4 = ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0u);
     while (rem >= 16) {
-        aes128_encrypt_block_rkw(rkw, ctr, ks);
+        aes128_encrypt_block_rkw_inited(rkw, ctr, ks);
         ctr128_inc_be(ctr);
-        const acnh_u32u *s32 = (const acnh_u32u *)src;
-        const acnh_u32u *k32 = (const acnh_u32u *)ks;
-        acnh_u32u       *d32 = (acnh_u32u *)dst;
-        uint32_t w0 = s32[0] ^ k32[0];
-        uint32_t w1 = s32[1] ^ k32[1];
-        uint32_t w2 = s32[2] ^ k32[2];
-        uint32_t w3 = s32[3] ^ k32[3];
-        d32[0] = w0;
-        d32[1] = w1;
-        d32[2] = w2;
-        d32[3] = w3;
+        if (__builtin_expect(aligned4, 1)) {
+            const uint8_t *s_al = (const uint8_t *)__builtin_assume_aligned(src, 4);
+            uint8_t       *d_al = (uint8_t *)__builtin_assume_aligned(dst, 4);
+            uint32_t s0, s1, s2, s3, k0, k1, k2, k3;
+            memcpy(&s0, s_al +  0, 4); memcpy(&k0, ks +  0, 4);
+            memcpy(&s1, s_al +  4, 4); memcpy(&k1, ks +  4, 4);
+            memcpy(&s2, s_al +  8, 4); memcpy(&k2, ks +  8, 4);
+            memcpy(&s3, s_al + 12, 4); memcpy(&k3, ks + 12, 4);
+            s0 ^= k0; s1 ^= k1; s2 ^= k2; s3 ^= k3;
+            memcpy(d_al +  0, &s0, 4);
+            memcpy(d_al +  4, &s1, 4);
+            memcpy(d_al +  8, &s2, 4);
+            memcpy(d_al + 12, &s3, 4);
+        } else {
+            for (int i = 0; i < 16; i++) {
+                dst[i] = (uint8_t)(src[i] ^ ks[i]);
+            }
+        }
         src += 16;
         dst += 16;
         rem -= 16;
     }
     if (rem > 0) {
-        aes128_encrypt_block_rkw(rkw, ctr, buf);
+        aes128_encrypt_block_rkw_inited(rkw, ctr, buf);
         for (uint64_t i = 0; i < rem; i++) {
             dst[i] = (uint8_t)(src[i] ^ buf[i]);
         }
@@ -1027,6 +1084,45 @@ int save_stream_crypt_read(uint8_t *dst, uint64_t src_ga, size_t len) {
     aes128_ctr_xor_stream(s_save_stream_crypt.rkw, ctr, buf, bof,
                           dst, (const uint8_t *)g_cptr(src_ga), (uint64_t)len);
     return 1;
+}
+
+int save_stream_crypt_query(uint64_t src_ga, size_t len, SaveCryptParams *out) {
+    if (!s_save_stream_crypt.active) return 0;
+    if (s_save_stream_crypt.tid != kernel_current_thread_handle()) return 0;
+    uint64_t base = s_save_stream_crypt.buf_ga;
+    uint64_t bsz  = s_save_stream_crypt.buf_sz;
+    if (src_ga < base || (uint64_t)len > bsz || (src_ga - base) > (bsz - (uint64_t)len)) {
+        return 0;
+    }
+    if (out) {
+        aes128_init_tables();
+        memcpy(out->rkw, s_save_stream_crypt.rkw, sizeof(out->rkw));
+        memcpy(out->iv,  s_save_stream_crypt.iv,  sizeof(out->iv));
+        out->base_byte_off = src_ga - base;
+    }
+    return 1;
+}
+
+void save_stream_crypt_apply(const SaveCryptParams *p, uint64_t rel_off,
+                             uint8_t *dst, const uint8_t *src, size_t len) {
+    if (!p || !dst || !src || len == 0) return;
+
+    uint64_t byte_off  = p->base_byte_off + rel_off;
+    uint64_t block_off = byte_off >> 4;
+    uint64_t intra_off = byte_off & 0xFull;
+
+    uint8_t ctr[16], buf[16];
+    memcpy(ctr, p->iv, 16);
+    if (block_off != 0) ctr128_add_u64_be(ctr, block_off);
+
+    uint64_t bof = 0;
+    if (intra_off != 0) {
+        aes128_encrypt_block_rkw(p->rkw, ctr, buf);
+        ctr128_inc_be(ctr);
+        bof = intra_off;
+    }
+
+    aes128_ctr_xor_stream(p->rkw, ctr, buf, bof, dst, src, (uint64_t)len);
 }
 
 // nn::crypto::DecryptAes128CtrPartial / EncryptAes128CtrPartial
@@ -1126,24 +1222,8 @@ void hle_aes128_ctr_process_blocks(Cpu *c) {
     const uint8_t *src = (const uint8_t *)g_cptr(src_ga);
     uint32_t rkw[44];
     aes128_unpack_rk(rk, rkw);
-    uint8_t ks[16];
-    for (int32_t b = 0; b < nblk; b++) {
-        aes128_encrypt_block_rkw(rkw, ctr, ks);
-        ctr128_inc_be(ctr);
-        const acnh_u32u *s32 = (const acnh_u32u *)src;
-        const acnh_u32u *k32 = (const acnh_u32u *)ks;
-        acnh_u32u       *d32 = (acnh_u32u *)dst;
-        uint32_t w0 = s32[0] ^ k32[0];
-        uint32_t w1 = s32[1] ^ k32[1];
-        uint32_t w2 = s32[2] ^ k32[2];
-        uint32_t w3 = s32[3] ^ k32[3];
-        d32[0] = w0;
-        d32[1] = w1;
-        d32[2] = w2;
-        d32[3] = w3;
-        src += 16;
-        dst += 16;
-    }
+    uint8_t dummy_buf[16];
+    aes128_ctr_xor_stream(rkw, ctr, dummy_buf, 0, dst, src, (uint64_t)(uint32_t)nblk * 16ull);
 }
 
 // nn::crypto::detail::CtrModeImpl<AesEncryptor<16>>::Update(void *dst, size_t dstSize, const void *src, size_t srcSize)
@@ -1181,24 +1261,12 @@ void hle_aes128_ctr_update(Cpu *c) {
     if (rem > 0) {
         uint32_t rkw[44];
         aes128_unpack_rk(rk, rkw);
-        uint8_t ks[16];
-        while (rem >= 16) {
-            aes128_encrypt_block_rkw(rkw, ctr, ks);
-            ctr128_inc_be(ctr);
-            const acnh_u32u *s32 = (const acnh_u32u *)src;
-            const acnh_u32u *k32 = (const acnh_u32u *)ks;
-            acnh_u32u       *d32 = (acnh_u32u *)dst;
-            uint32_t w0 = s32[0] ^ k32[0];
-            uint32_t w1 = s32[1] ^ k32[1];
-            uint32_t w2 = s32[2] ^ k32[2];
-            uint32_t w3 = s32[3] ^ k32[3];
-            d32[0] = w0;
-            d32[1] = w1;
-            d32[2] = w2;
-            d32[3] = w3;
-            src += 16;
-            dst += 16;
-            rem -= 16;
+        uint64_t full = rem & ~15ull;
+        if (full > 0) {
+            aes128_ctr_xor_stream(rkw, ctr, buf, 0, dst, src, full);
+            src += full;
+            dst += full;
+            rem -= full;
         }
 
         if (rem > 0) {
@@ -1361,16 +1429,20 @@ static inline float fast_cos_poly(float r2) {
     return (1.0f - 0.5f * r2) + (r2 * r2) * p;
 }
 
-// Degree-15 odd minimax tan(r) on [-pi/4, pi/4]: max rel err 1.3e-9 (< 1-2 ULP)
+// Degree-15 odd minimax tan(r) on [-pi/4, pi/4]: max rel err 1.3e-9 (<= 1 ULP on [-pi/4, pi/4])
+// Single contiguous 28B .rodata array enables 1 base-pointer load + 7 offset lfs on PPC750!
 static inline float fast_tan_poly(float r, float r2) {
-    const float T1 =  3.333334976e-01f;
-    const float T2 =  1.333266323e-01f;
-    const float T3 =  5.405992924e-02f;
-    const float T4 =  2.128209644e-02f;
-    const float T5 =  1.083611557e-02f;
-    const float T6 =  8.908531359e-05f;
-    const float T7 =  4.376521099e-03f;
-    float p = T1 + r2 * (T2 + r2 * (T3 + r2 * (T4 + r2 * (T5 + r2 * (T6 + r2 * T7)))));
+    static const float k_tan_c[7] = {
+        3.333334976e-01f,
+        1.333266323e-01f,
+        5.405992924e-02f,
+        2.128209644e-02f,
+        1.083611557e-02f,
+        8.908531359e-05f,
+        4.376521099e-03f,
+    };
+    const float *c = k_tan_c;
+    float p = c[0] + r2 * (c[1] + r2 * (c[2] + r2 * (c[3] + r2 * (c[4] + r2 * (c[5] + r2 * c[6])))));
     return r + (r * r2) * p;
 }
 
@@ -1453,18 +1525,39 @@ static inline void fast_sincosf(float x, float *out_s, float *out_c) {
     *out_c = cosf(x);
 }
 
+static __attribute__((noinline)) float fast_tanf_large_cold(float x) {
+    uint32_t ux;
+    memcpy(&ux, &x, 4);
+    if ((ux & 0x7F800000u) == 0x7F800000u) return fast_qnan_f32();
+    return tanf(x);
+}
+
 static inline float fast_tanf(float x) {
-    if (x == 0.0f) return x;
-    if (__builtin_expect(fabsf(x) < 1048576.0f, 1)) {
+    float ax = fabsf(x);
+    // Pure float32 leaf fast path for |x| < pi/4 (e.g. camera FOV / small angles):
+    // skips Cody-Waite double reduction, fctiwz stack round-trip, and fdivs!
+    // Preserves +/-0.0f sign and subnormals with <= 1 ULP max error.
+    if (__builtin_expect(ax < 0.7853981f, 1)) {
+        return fast_tan_poly(x, x * x);
+    }
+    if (__builtin_expect(ax < 1048576.0f, 1)) {
         float r;
         int32_t k = fast_trig_reduce(x, &r);
         float y = fast_tan_poly(r, r * r);
         return (k & 1) ? (-1.0f / y) : y;
     }
-    uint32_t ux;
-    memcpy(&ux, &x, 4);
-    if ((ux & 0x7F800000u) == 0x7F800000u) return fast_qnan_f32();
-    return tanf(x);
+    return fast_tanf_large_cold(x);
+}
+
+#ifdef hot0_fast_tanf
+#undef hot0_fast_tanf
+#endif
+float hot0_fast_tanf(float x) {
+    return fast_tanf(x);
+}
+
+float acnh_fast_tanf(float x) {
+    return fast_tanf(x);
 }
 
 static inline float fast_asinf(float x) {
@@ -2419,6 +2512,508 @@ void hle_nn_util_vsnprintf(Cpu *c)  { hle_nn_util_vsnprintf_impl(c, true); }
 void hle_nn_util_tsnprintf(Cpu *c)  { hle_nn_util_snprintf_impl(c, false); }
 void hle_nn_util_tvsnprintf(Cpu *c) { hle_nn_util_vsnprintf_impl(c, false); }
 
+// ============================================================================
+// 5b. Native nn::util::VFormatString (0x0504da90) & FormatStringImpl (0x0504dae0)
+//     Exact verified SDK signatures (exefs/sdk):
+//       0x0504da90: void nn::util::VFormatString(cb, user_param, fmt, va_list *args)
+//                   Copies 32-byte va_list by value (never mutates *args), constructs
+//                   FormatContext { cb, user_param, 0x0504ecb0 }, calls 0x0504dae0.
+//       0x0504dae0: void FormatStringImpl(FormatContext *ctx, const char *fmt, va_list *va)
+//                   Called by all 8 SDK formatters (SNPrintf, VSNPrintf, VFormatString, ...).
+//     Fast-path accelerates the 100% bit-exact verified specifier subset directly:
+//       - When cb == 0x0504e930 (VSNPrintf/SNPrintf buffer sink): writes directly into
+//         BufState { char *cur (+0), char *end (+8), int32_t total (+16) } with ZERO
+//         char-by-char callback dispatches!
+//       - When cb != 0x0504e930 (custom callback): emits bytes through cb(user_param, ptr, 1)
+//         preserving exact SDK 1-byte callback semantics.
+//     Any float (%f/%e/%g), %ls, %hh, '#', '*', unknown/truncated specifier, or overlapping
+//     buffer cleanly falls back to original lifted dispatch_lookup(0x0504dae0ull) so edge cases
+//     (including System_GrowUp USen->EUru mail migration) are 100% identical to stock SDK.
+// ============================================================================
+#define NN_UTIL_ADDR_VFORMAT_STRING      0x0504da90ull
+#define NN_UTIL_ADDR_FORMAT_STRING_IMPL  0x0504dae0ull
+#define NN_UTIL_ADDR_BUF_CALLBACK        0x0504e930ull
+#define NN_UTIL_ADDR_FLOAT_CALLBACK      0x0504ecb0ull
+
+static bool nn_util_fmt_is_fast_safe(const char *fmt, size_t max_len, size_t *out_len) {
+    enum { FL_NONE = 0, FL_H, FL_L, FL_LL };
+    const char *p = fmt;
+    const char *lim = fmt + max_len;
+    while (p < lim && *p != '\0') {
+        if (*p != '%') {
+            p++;
+            continue;
+        }
+        p++;
+        if (p >= lim) return false;
+        if (*p == '%') {
+            p++;
+            continue;
+        }
+        // Flags: ONLY '-', '+', ' ', '0' (reject '#', '*')
+        while (p < lim && (*p == '-' || *p == '+' || *p == ' ' || *p == '0')) p++;
+        if (p >= lim) return false;
+        // Width: optional decimal digits <= 1024 (reject '*')
+        int width = 0;
+        while (p < lim && *p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            if (width > 1024) return false;
+            p++;
+        }
+        if (p >= lim) return false;
+        // Precision: optional '.' + digits <= 1024 (reject '.*')
+        int prec = -1;
+        if (*p == '.') {
+            p++;
+            if (p >= lim) return false;
+            prec = 0;
+            while (p < lim && *p >= '0' && *p <= '9') {
+                prec = prec * 10 + (*p - '0');
+                if (prec > 1024) return false;
+                p++;
+            }
+            if (p >= lim) return false;
+        }
+        // Length modifier: none, 'h' (not 'hh'), 'l', 'll', 'j', 't', 'z' (not 'L')
+        int lmod = FL_NONE;
+        if (*p == 'h') {
+            p++;
+            if (p >= lim || *p == 'h') return false;
+            lmod = FL_H;
+        } else if (*p == 'l') {
+            p++;
+            if (p >= lim) return false;
+            if (*p == 'l') { p++; lmod = FL_LL; }
+            else           { lmod = FL_L; }
+        } else if (*p == 'j' || *p == 't' || *p == 'z') {
+            p++;
+            lmod = FL_LL;
+        } else if (*p == 'L') {
+            return false;
+        }
+        if (p >= lim) return false;
+        char spec = *p++;
+        switch (spec) {
+            case 'd': case 'D': case 'i': case 'I':
+            case 'u': case 'U': case 'o': case 'O':
+            case 'x': case 'X':
+                break;
+            case 'p': case 'P':
+                if (lmod != FL_NONE) return false;
+                break;
+            case 's': case 'S':
+                if (lmod != FL_NONE) return false;
+                break;
+            case 'c': case 'C':
+                if (lmod != FL_NONE || prec >= 0) return false;
+                break;
+            default:
+                return false;
+        }
+    }
+    if (p >= lim) return false; // hit arena limit without NUL
+    *out_len = (size_t)(p - fmt);
+    return true;
+}
+
+typedef struct {
+    bool     is_buf;
+    // Direct BufState (cb == 0x0504e930)
+    char    *dst;
+    size_t   cap;         // writable bytes excluding NUL (end - cur - 1 when cur < end)
+    size_t   pos;
+    int32_t  total_delta;
+    bool     has_room_nul; // cur < end (so *cur = '\0' whenever emitted_any)
+    bool     emitted_any;
+    // Custom callback sink (cb != 0x0504e930)
+    Cpu     *cpu;
+    uint64_t cb;
+    uint64_t user_param;
+    uint64_t ch_ga;
+    uint64_t cb_lr;
+} NnVfmtSink;
+
+static inline void nn_vfmt_emit_bytes(NnVfmtSink *sk, const char *s, size_t n) {
+    if (n == 0u) return;
+    if (sk->is_buf) {
+        sk->emitted_any = true;
+        sk->total_delta += (int32_t)n;
+        if (sk->pos < sk->cap) {
+            size_t avail = sk->cap - sk->pos;
+            size_t take  = (n < avail) ? n : avail;
+            if (take) {
+                char *d = sk->dst + sk->pos;
+                if (take <= 8u && ((uintptr_t)d + take <= (uintptr_t)s || (uintptr_t)s + take <= (uintptr_t)d)) {
+                    for (size_t i = 0; i < take; i++) d[i] = s[i];
+                } else {
+                    memmove(d, s, take);
+                }
+                sk->pos += take;
+            }
+        }
+    } else {
+        Cpu *c = sk->cpu;
+        for (size_t i = 0; i < n; i++) {
+            g_st8(sk->ch_ga, (uint8_t)s[i]);
+            c->x[0] = sk->user_param;
+            c->x[1] = sk->ch_ga;
+            c->x[2] = 1ull;
+            c->x[30] = sk->cb_lr;
+            c->pc = sk->cb;
+            rt_dispatch(c);
+        }
+    }
+}
+
+static inline void nn_vfmt_emit_char(NnVfmtSink *sk, char ch) {
+    nn_vfmt_emit_bytes(sk, &ch, 1u);
+}
+
+static inline void nn_vfmt_emit_pad(NnVfmtSink *sk, char ch, int count) {
+    if (count <= 0) return;
+    if (sk->is_buf) {
+        sk->emitted_any = true;
+        sk->total_delta += count;
+        if (sk->pos < sk->cap) {
+            size_t avail = sk->cap - sk->pos;
+            size_t take  = ((size_t)count < avail) ? (size_t)count : avail;
+            if (take) {
+                memset(sk->dst + sk->pos, (unsigned char)ch, take);
+                sk->pos += take;
+            }
+        }
+    } else {
+        Cpu *c = sk->cpu;
+        g_st8(sk->ch_ga, (uint8_t)ch);
+        for (int i = 0; i < count; i++) {
+            c->x[0] = sk->user_param;
+            c->x[1] = sk->ch_ga;
+            c->x[2] = 1ull;
+            c->x[30] = sk->cb_lr;
+            c->pc = sk->cb;
+            rt_dispatch(c);
+        }
+    }
+}
+
+static void nn_util_vfmt_fast_run(NnVfmtSink *sk, const char *fmt, Aapcs64Va *va) {
+    enum { FL_NONE = 0, FL_H, FL_L, FL_LL };
+    const char *p = fmt;
+    while (*p) {
+        if (*p != '%') {
+            const char *start = p;
+            do { p++; } while (*p && *p != '%');
+            nn_vfmt_emit_bytes(sk, start, (size_t)(p - start));
+            continue;
+        }
+        p++; // skip '%'
+        if (*p == '%') {
+            p++;
+            nn_vfmt_emit_char(sk, '%');
+            continue;
+        }
+        unsigned flags = 0u;
+        for (;;) {
+            char ch = *p;
+            if      (ch == ' ') flags |= NN_F_SPACE;
+            else if (ch == '+') flags |= NN_F_PLUS;
+            else if (ch == '-') flags |= NN_F_LEFT;
+            else if (ch == '0') flags |= NN_F_ZERO;
+            else break;
+            p++;
+        }
+        int width = 0;
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+        int prec = -1;
+        if (*p == '.') {
+            p++;
+            prec = 0;
+            while (*p >= '0' && *p <= '9') {
+                prec = prec * 10 + (*p - '0');
+                p++;
+            }
+        }
+        int lmod = FL_NONE;
+        if (*p == 'h') {
+            p++;
+            lmod = FL_H;
+        } else if (*p == 'l') {
+            p++;
+            if (*p == 'l') { p++; lmod = FL_LL; }
+            else           { lmod = FL_L; }
+        } else if (*p == 'j' || *p == 't' || *p == 'z') {
+            p++;
+            lmod = FL_LL;
+        }
+        char spec = *p++;
+
+        if (spec == 'c' || spec == 'C') {
+            char ch = (char)(uint8_t)aapcs64_va_u64(va);
+            int pad = (width > 1) ? (width - 1) : 0;
+            if (!(flags & NN_F_LEFT)) nn_vfmt_emit_pad(sk, (flags & NN_F_ZERO) ? '0' : ' ', pad);
+            nn_vfmt_emit_char(sk, ch);
+            if (flags & NN_F_LEFT) nn_vfmt_emit_pad(sk, ' ', pad);
+            continue;
+        }
+
+        if (spec == 's' || spec == 'S') {
+            uint64_t str_ga = aapcs64_va_u64(va);
+            const char *s;
+            size_t max_chars;
+            if (str_ga && guest_ptr_in_arena(str_ga, 1ull)) {
+                s = (const char *)g_cptr(str_ga);
+                max_chars = (size_t)(guest_arena_hi() - str_ga);
+            } else {
+                s = "(null)";
+                max_chars = 6u;
+            }
+            size_t slen = 0u;
+            if (prec != 0) {
+                size_t limit = max_chars;
+                if (prec > 0 && (size_t)prec < limit) limit = (size_t)prec;
+                while (slen < limit && s[slen] != '\0') slen++;
+            }
+            int pad = (width > (int)slen) ? (width - (int)slen) : 0;
+            if (!(flags & NN_F_LEFT)) {
+                nn_vfmt_emit_pad(sk, (flags & NN_F_ZERO) ? '0' : ' ', pad);
+                nn_vfmt_emit_bytes(sk, s, slen);
+            } else {
+                nn_vfmt_emit_bytes(sk, s, slen);
+                nn_vfmt_emit_pad(sk, ' ', pad);
+            }
+            continue;
+        }
+
+        bool is_signed = false;
+        bool upper     = false;
+        unsigned base  = 10u;
+        if      (spec == 'd' || spec == 'D' || spec == 'i' || spec == 'I') { is_signed = true;  base = 10u; }
+        else if (spec == 'u' || spec == 'U')                               { is_signed = false; base = 10u; }
+        else if (spec == 'o' || spec == 'O')                               { is_signed = false; base = 8u;  }
+        else if (spec == 'x')                                              { is_signed = false; base = 16u; }
+        else if (spec == 'X')                                              { is_signed = false; base = 16u; upper = true; }
+        else { // 'p' or 'P'
+            is_signed = false;
+            base      = 16u;
+            upper     = (spec == 'P');
+            lmod      = FL_LL;
+            prec      = 16;
+        }
+
+        if ((flags & NN_F_LEFT) || prec >= 0) {
+            flags &= ~NN_F_ZERO;
+        }
+        int eff_prec = (prec < 0) ? 1 : prec;
+
+        uint64_t raw = aapcs64_va_u64(va);
+        uint64_t uval;
+        char sign = 0;
+        if (is_signed) {
+            int64_t sval;
+            if      (lmod == FL_L || lmod == FL_LL) sval = (int64_t)raw;
+            else if (lmod == FL_H)                  sval = (int64_t)(int16_t)raw;
+            else                                    sval = (int64_t)(int32_t)raw;
+            if (sval < 0) {
+                sign = '-';
+                uval = (uint64_t)(-(sval + 1)) + 1ull;
+            } else {
+                uval = (uint64_t)sval;
+                if (sval != 0 || eff_prec != 0) {
+                    if      (flags & NN_F_PLUS)  sign = '+';
+                    else if (flags & NN_F_SPACE) sign = ' ';
+                }
+            }
+        } else {
+            if      (lmod == FL_L || lmod == FL_LL) uval = raw;
+            else if (lmod == FL_H)                  uval = (uint64_t)(uint16_t)raw;
+            else                                    uval = (uint64_t)(uint32_t)raw;
+        }
+
+        char rdigs[32];
+        int ndigs = 0;
+        if (uval != 0ull) {
+            if (base == 16u) {
+                const char *hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+                while (uval != 0ull) {
+                    rdigs[ndigs++] = hex[uval & 0xFu];
+                    uval >>= 4;
+                }
+            } else if (base == 8u) {
+                while (uval != 0ull) {
+                    rdigs[ndigs++] = (char)('0' + (uval & 7u));
+                    uval >>= 3;
+                }
+            } else if (uval <= 0xFFFFFFFFull) {
+                uint32_t v32 = (uint32_t)uval;
+                while (v32 != 0u) {
+                    uint32_t q = v32 / 10u;
+                    rdigs[ndigs++] = (char)('0' + (v32 - q * 10u));
+                    v32 = q;
+                }
+            } else {
+                while (uval != 0ull) {
+                    uint64_t q = uval / 10ull;
+                    rdigs[ndigs++] = (char)('0' + (uint32_t)(uval - q * 10ull));
+                    uval = q;
+                }
+            }
+        }
+
+        int plen = sign ? 1 : 0;
+        int zpad = eff_prec - ndigs;
+        if (flags & NN_F_ZERO) {
+            int w_z = width - ndigs - plen;
+            if (zpad < w_z) zpad = w_z;
+        }
+        int zpad_pos = (zpad > 0) ? zpad : 0;
+        int wpad = width - zpad_pos - (plen + ndigs);
+
+        if (!(flags & NN_F_LEFT) && wpad > 0) nn_vfmt_emit_pad(sk, ' ', wpad);
+        if (sign) nn_vfmt_emit_char(sk, sign);
+        if (zpad_pos > 0) nn_vfmt_emit_pad(sk, '0', zpad_pos);
+        if (ndigs > 0) {
+            char fdigs[32];
+            for (int i = 0; i < ndigs; i++) fdigs[i] = rdigs[ndigs - 1 - i];
+            nn_vfmt_emit_bytes(sk, fdigs, (size_t)ndigs);
+        }
+        if ((flags & NN_F_LEFT) && wpad > 0) nn_vfmt_emit_pad(sk, ' ', wpad);
+    }
+}
+
+static bool nn_util_try_fast_format(Cpu *c, uint64_t cb, uint64_t user_param,
+                                    uint64_t fmt_ga, uint64_t ap_ga, bool writeback_va) {
+    if (!cb || (cb & 3ull) != 0ull) return false;
+    if (!fmt_ga || !guest_ptr_in_arena(fmt_ga, 1ull)) return false;
+    if (!ap_ga || !guest_ptr_in_arena(ap_ga, 32ull)) return false;
+
+    const char *fmt = (const char *)g_cptr(fmt_ga);
+    size_t max_fmt = (size_t)(guest_arena_hi() - fmt_ga);
+    size_t fmt_len = 0u;
+    if (!nn_util_fmt_is_fast_safe(fmt, max_fmt, &fmt_len)) return false;
+
+    Aapcs64Va va;
+    va.cpu    = NULL;
+    va.gr_idx = 8;
+    va.vr_idx = 8;
+    const uint8_t *ap = (const uint8_t *)g_cptr(ap_ga);
+    va.stack   = le_ld64(ap + 0x00u);
+    va.gr_top  = le_ld64(ap + 0x08u);
+    va.vr_top  = le_ld64(ap + 0x10u);
+    va.gr_offs = (int32_t)le_ld32(ap + 0x18u);
+    va.vr_offs = (int32_t)le_ld32(ap + 0x1Cu);
+
+    NnVfmtSink sk;
+    memset(&sk, 0, sizeof(sk));
+
+    if (cb == NN_UTIL_ADDR_BUF_CALLBACK) {
+        if (!user_param || !guest_ptr_in_arena(user_param, 20ull)) return false;
+        uint64_t cur   = g_ld64(user_param + 0x00ull);
+        uint64_t end   = g_ld64(user_param + 0x08ull);
+        int32_t  total = (int32_t)g_ld32(user_param + 0x10ull);
+        if (cur > end) return false;
+        if (cur < end) {
+            if (!guest_ptr_in_arena(cur, 1ull) || end > guest_arena_hi()) return false;
+            // Reject if output range overlaps fmt string (preserve exact char-by-char aliasing)
+            uint64_t fmt_end = fmt_ga + (uint64_t)fmt_len + 1ull;
+            if (cur < fmt_end && end > fmt_ga) return false;
+            sk.dst          = (char *)g_ptr(cur);
+            sk.cap          = (size_t)((end - cur) - 1ull);
+            sk.has_room_nul = true;
+        } else {
+            sk.dst          = NULL;
+            sk.cap          = 0u;
+            sk.has_room_nul = false;
+        }
+        sk.is_buf = true;
+        nn_util_vfmt_fast_run(&sk, fmt, &va);
+        if (sk.emitted_any) {
+            if (sk.has_room_nul) {
+                sk.dst[sk.pos] = '\0';
+                g_st64(user_param + 0x00ull, cur + (uint64_t)sk.pos);
+            }
+            g_st32(user_param + 0x10ull, (uint32_t)(total + sk.total_delta));
+        }
+    } else {
+        // Custom callback path: reserve 16B on guest stack for 1-byte scratch, preserve SP & LR
+        uint64_t orig_sp = c->sp;
+        uint64_t orig_lr = c->x[30];
+        if (orig_sp < GUEST_LO + 16ull || !guest_ptr_in_arena(orig_sp - 16ull, 16ull)) return false;
+        uint64_t ch_ga = orig_sp - 16ull;
+        c->sp         = ch_ga;
+        sk.is_buf     = false;
+        sk.cpu        = c;
+        sk.cb         = cb;
+        sk.user_param = user_param;
+        sk.ch_ga      = ch_ga;
+        sk.cb_lr      = 0x0504db54ull;
+        nn_util_vfmt_fast_run(&sk, fmt, &va);
+        c->sp    = orig_sp;
+        c->x[30] = orig_lr;
+    }
+
+    if (writeback_va) {
+        uint8_t *ap_w = (uint8_t *)g_ptr(ap_ga);
+        le_st64(ap_w + 0x00u, va.stack);
+        le_st32(ap_w + 0x18u, (uint32_t)va.gr_offs);
+        le_st32(ap_w + 0x1Cu, (uint32_t)va.vr_offs);
+    }
+    return true;
+}
+
+void hle_nn_util_format_string_impl(Cpu *c) {
+    uint64_t ctx_ga = c->x[0];
+    uint64_t fmt_ga = c->x[1];
+    uint64_t ap_ga  = c->x[2];
+    if (ctx_ga && guest_ptr_in_arena(ctx_ga, 24ull)) {
+        uint64_t cb         = g_ld64(ctx_ga + 0x00ull);
+        uint64_t user_param = g_ld64(ctx_ga + 0x08ull);
+        if (nn_util_try_fast_format(c, cb, user_param, fmt_ga, ap_ga, true)) {
+            return;
+        }
+    }
+    GuestFn orig = dispatch_lookup(NN_UTIL_ADDR_FORMAT_STRING_IMPL);
+    if (orig) {
+        c->pc = NN_UTIL_ADDR_FORMAT_STRING_IMPL;
+        orig(c);
+    }
+}
+
+void hle_nn_util_vformat_string(Cpu *c) {
+    uint64_t cb         = c->x[0];
+    uint64_t user_param = c->x[1];
+    uint64_t fmt_ga     = c->x[2];
+    uint64_t ap_ga      = c->x[3];
+    if (nn_util_try_fast_format(c, cb, user_param, fmt_ga, ap_ga, false)) {
+        return;
+    }
+    // Exact stock 0x0504da90 fallback: copy va_list + build FormatContext on stack, call 0x0504dae0
+    GuestFn orig_impl = dispatch_lookup(NN_UTIL_ADDR_FORMAT_STRING_IMPL);
+    if (orig_impl && ap_ga && guest_ptr_in_arena(ap_ga, 32ull) &&
+        c->sp >= GUEST_LO + 0x80ull && guest_ptr_in_arena(c->sp - 0x80ull, 0x80ull)) {
+        uint64_t orig_sp = c->sp;
+        uint64_t orig_lr = c->x[30];
+        uint64_t sp_new  = orig_sp - 0x80ull;
+        uint64_t ctx_ga  = sp_new + 0x08ull;
+        uint64_t va_copy = sp_new + 0x50ull;
+        g_st64(ctx_ga + 0x00ull, cb);
+        g_st64(ctx_ga + 0x08ull, user_param);
+        g_st64(ctx_ga + 0x10ull, NN_UTIL_ADDR_FLOAT_CALLBACK);
+        memcpy(g_ptr(va_copy), g_cptr(ap_ga), 32u);
+        c->sp    = sp_new;
+        c->x[0]  = ctx_ga;
+        c->x[1]  = fmt_ga;
+        c->x[2]  = va_copy;
+        c->x[30] = 0x0504dad0ull;
+        c->pc    = NN_UTIL_ADDR_FORMAT_STRING_IMPL;
+        orig_impl(c);
+        c->sp    = orig_sp;
+        c->x[30] = orig_lr;
+    }
+}
+
 void hle_libc_register(void) {
     // Pre-build 4 KiB AES-128 T-tables once single-threaded at boot
     aes128_init_tables();
@@ -2503,4 +3098,10 @@ void hle_libc_register(void) {
     // hle_register("_ZN2nn4util9VSNPrintfEPcmPKcSt9__va_list",                                           hle_nn_util_vsnprintf);
     // hle_register("_ZN2nn4util9TSNPrintfEPcmPKcz",                                                      hle_nn_util_tsnprintf);
     // hle_register("_ZN2nn4util10TVSNPrintfEPcmPKcSt9__va_list",                                         hle_nn_util_tvsnprintf);
+
+    // Wave M (OTH-6): Safe fast-path for nn::util::VFormatString (0x0504da90) and
+    // FormatStringImpl (0x0504dae0) with 100% stock SDK fallback on floats/%ls/%hh/#/*/aliasing.
+    hle_register("_ZN2nn4util13VFormatStringEPFvmPKciEmS2_St9__va_list", hle_nn_util_vformat_string);
+    hle_override(NN_UTIL_ADDR_VFORMAT_STRING,     hle_nn_util_vformat_string,     "nn::util::VFormatString");
+    hle_override(NN_UTIL_ADDR_FORMAT_STRING_IMPL, hle_nn_util_format_string_impl, "nn::util::FormatStringImpl");
 }

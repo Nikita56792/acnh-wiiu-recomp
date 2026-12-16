@@ -20,6 +20,9 @@
 #ifndef GAME_HOT_HLE_STANDALONE
 #include "rt.h"
 #else
+#ifndef ACNH_HOT
+#define ACNH_HOT
+#endif
 void guest_call(Cpu *c, uint64_t addr);
 #endif
 
@@ -29,14 +32,14 @@ void guest_call(Cpu *c, uint64_t addr);
 
 static inline uint8_t  m_ld8(const uint8_t *m, uint32_t a)  { return le_ld8(m + a); }
 static inline uint16_t m_ld16(const uint8_t *m, uint32_t a) { return le_ld16(m + a); }
-static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32(m + a); }
-static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64(m + a); }
-static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32(m + a); }
+static inline uint32_t m_ld32(const uint8_t *m, uint32_t a) { return le_ld32_off(m, a); }
+static inline uint64_t m_ld64(const uint8_t *m, uint32_t a) { return le_ld64_off(m, a); }
+static inline uint32_t m_ldp32(const uint8_t *m, uint32_t a){ return le_ld32_off(m, a); }
 static inline float    m_ldf32(const uint8_t *m, uint32_t a){ return le_ldf32(m + a); }
 
 static inline void m_st8(uint8_t *m, uint32_t a, uint8_t v)   { le_st8(m + a, v); }
-static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32(m + a, v); }
-static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64(m + a, v); }
+static inline void m_st32(uint8_t *m, uint32_t a, uint32_t v) { le_st32_off(m, a, v); }
+static inline void m_st64(uint8_t *m, uint32_t a, uint64_t v) { le_st64_off(m, a, v); }
 static inline void m_stf32(uint8_t *m, uint32_t a, float v)   { le_stf32(m + a, v); }
 
 static inline float u32_to_f32(uint32_t u) {
@@ -86,7 +89,7 @@ static inline void copy_u32s(uint8_t *m, uint32_t dst, uint32_t src, uint32_t co
 // Cluster 1: 0x02ad53c0 (12 insns, pure leaf)
 // ============================================================================
 
-void hle_game_02ad53c0(Cpu *c) {
+ACNH_HOT void hle_game_02ad53c0(Cpu *c) {
     uint8_t *m  = c->mem;
     uint32_t x0 = (uint32_t)c->x[0];
     int32_t  w1 = (int32_t)c->x[1];
@@ -116,7 +119,7 @@ static inline uint32_t helper_0171d710(const uint8_t *m) {
     return (m_ld8(m, p + 0xe0bu) == 0u) ? 1u : 0u;
 }
 
-void hle_game_0171d710(Cpu *c) {
+ACNH_HOT void hle_game_0171d710(Cpu *c) {
     c->x[0] = (uint64_t)helper_0171d710(c->mem);
 }
 
@@ -128,7 +131,7 @@ static inline int32_t half_floor_arm64(int32_t raw) {
     return (int32_t)((uint32_t)w8 - adj);
 }
 
-void hle_game_015680b0(Cpu *c) {
+ACNH_HOT void hle_game_015680b0(Cpu *c) {
     uint8_t *m  = c->mem;
     uint32_t x0 = (uint32_t)c->x[0];
     uint32_t x1 = (uint32_t)c->x[1];
@@ -141,7 +144,7 @@ void hle_game_015680b0(Cpu *c) {
     m_st32(m, x0 + 12u, (uint32_t)half_floor_arm64(b));
 }
 
-void hle_game_01713e20(Cpu *c) {
+ACNH_HOT void hle_game_01713e20(Cpu *c) {
     uint8_t *m  = c->mem;
     uint32_t x0 = (uint32_t)c->x[0];
     uint32_t x1 = (uint32_t)c->x[1];
@@ -209,7 +212,7 @@ static inline int32_t helper_02f56a10(const uint8_t *m, uint32_t skel_def, int32
     return (int32_t)(int16_t)m_ld16(m, ptr + off);
 }
 
-void hle_game_02f56a10(Cpu *c) {
+ACNH_HOT void hle_game_02f56a10(Cpu *c) {
     int32_t r = helper_02f56a10(c->mem, (uint32_t)c->x[0], (int32_t)c->x[1]);
     c->x[0] = (uint64_t)(uint32_t)r;
 }
@@ -218,13 +221,13 @@ static inline float helper_02a01070(const uint8_t *m, float s0) {
     return m_ldf32(m, 0x041a9980u) * s0;
 }
 
-void hle_game_02a01070(Cpu *c) {
+ACNH_HOT void hle_game_02a01070(Cpu *c) {
     float r = helper_02a01070(c->mem, v_getf32(&c->v[0], 0));
     v_set32(&c->v[0], f32_to_u32(r));
 }
 
 __attribute__((noinline))
-static void helper_02f469c0(uint8_t *m, uint32_t x0, uint32_t x1, uint32_t x2) {
+static ACNH_HOT void helper_02f469c0(uint8_t *m, uint32_t x0, uint32_t x1, uint32_t x2) {
     // Translation: out.pos = p.pos + rotate(p.q, c.pos)
     float s0  = m_ldf32(m, x1 + 0u);
     float s1  = m_ldf32(m, x1 + 4u);
@@ -316,12 +319,12 @@ static void helper_02f469c0(uint8_t *m, uint32_t x0, uint32_t x1, uint32_t x2) {
     m_stf32(m, x0 + 4u,  s4 + s2);
 }
 
-void hle_game_02f469c0(Cpu *c) {
+ACNH_HOT void hle_game_02f469c0(Cpu *c) {
     helper_02f469c0(c->mem, (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)c->x[2]);
 }
 
 __attribute__((noinline))
-static void helper_02f46d20(uint8_t *m, uint32_t x0, uint32_t x1, uint32_t x2) {
+static ACNH_HOT void helper_02f46d20(uint8_t *m, uint32_t x0, uint32_t x1, uint32_t x2) {
     float s2 = m_ldf32(m, x1 + 0u);
     float s1 = m_ldf32(m, x1 + 4u);
     float s0 = m_ldf32(m, x1 + 8u);
@@ -384,12 +387,12 @@ static void helper_02f46d20(uint8_t *m, uint32_t x0, uint32_t x1, uint32_t x2) {
     m_stf32(m, x0 + 24u, o_z);
 }
 
-void hle_game_02f46d20(Cpu *c) {
+ACNH_HOT void hle_game_02f46d20(Cpu *c) {
     helper_02f46d20(c->mem, (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)c->x[2]);
 }
 
 __attribute__((noinline))
-static uint32_t helper_02f57b20(uint8_t *m, uint32_t skel, int32_t bone_idx) {
+static ACNH_HOT uint32_t helper_02f57b20(uint8_t *m, uint32_t skel, int32_t bone_idx) {
     if ((m_ld8(m, phive_flag_ptr(m, skel, bone_idx)) & 2u) == 0u) {
         return phive_model_ptr(m, skel, bone_idx);
     }
@@ -434,12 +437,12 @@ static uint32_t helper_02f57b20(uint8_t *m, uint32_t skel, int32_t bone_idx) {
     return phive_model_ptr(m, skel, bone_idx);
 }
 
-void hle_game_02f57b20(Cpu *c) {
+ACNH_HOT void hle_game_02f57b20(Cpu *c) {
     c->x[0] = (uint64_t)helper_02f57b20(c->mem, (uint32_t)c->x[0], (int32_t)c->x[1]);
 }
 
 __attribute__((noinline))
-static uint32_t helper_02f577f0(uint8_t *m, uint32_t skel, int32_t bone_idx) {
+static ACNH_HOT uint32_t helper_02f577f0(uint8_t *m, uint32_t skel, int32_t bone_idx) {
     if ((m_ld8(m, phive_flag_ptr(m, skel, bone_idx)) & 1u) == 0u) {
         return phive_local_ptr(m, skel, bone_idx);
     }
@@ -483,12 +486,12 @@ static uint32_t helper_02f577f0(uint8_t *m, uint32_t skel, int32_t bone_idx) {
     return phive_local_ptr(m, skel, bone_idx);
 }
 
-void hle_game_02f577f0(Cpu *c) {
+ACNH_HOT void hle_game_02f577f0(Cpu *c) {
     c->x[0] = (uint64_t)helper_02f577f0(c->mem, (uint32_t)c->x[0], (int32_t)c->x[1]);
 }
 
 __attribute__((noinline))
-static void helper_02f57ed0(uint8_t *m, uint32_t skel, int32_t bone_idx) {
+static ACNH_HOT void helper_02f57ed0(uint8_t *m, uint32_t skel, int32_t bone_idx) {
     int32_t  bone_count = (int32_t)m_ld32(m, m_ldp32(m, skel + 8u) + 8u);
     uint32_t fp0        = phive_flag_ptr(m, skel, bone_idx);
     m_st8(m, fp0, (uint8_t)(m_ld8(m, fp0) | 4u));
@@ -514,11 +517,11 @@ static void helper_02f57ed0(uint8_t *m, uint32_t skel, int32_t bone_idx) {
     }
 }
 
-void hle_game_02f57ed0(Cpu *c) {
+ACNH_HOT void hle_game_02f57ed0(Cpu *c) {
     helper_02f57ed0(c->mem, (uint32_t)c->x[0], (int32_t)c->x[1]);
 }
 
-void hle_game_02f57fe0(Cpu *c) {
+ACNH_HOT void hle_game_02f57fe0(Cpu *c) {
     uint8_t *m        = c->mem;
     uint32_t skel     = (uint32_t)c->x[0];
     int32_t  bone_idx = (int32_t)c->x[1];
@@ -546,7 +549,7 @@ static inline void norm2_store(uint8_t *m, uint32_t dst, float vx, float vy) {
 }
 
 __attribute__((noinline))
-static void helper_0172a300(uint8_t *m, uint32_t x0) {
+static ACNH_HOT void helper_0172a300(uint8_t *m, uint32_t x0) {
     uint32_t zptr   = m_ldp32(m, 0x042d1748u);
     uint8_t  active = m_ld8(m, x0 + 0x20u);
     uint32_t z0     = m_ld32(m, zptr);
@@ -595,7 +598,7 @@ static void helper_0172a300(uint8_t *m, uint32_t x0) {
     norm2_store(m, x0 + 0x34u, v2x, v2y);
 }
 
-void hle_game_0172a300(Cpu *c) {
+ACNH_HOT void hle_game_0172a300(Cpu *c) {
     helper_0172a300(c->mem, (uint32_t)c->x[0]);
 }
 
@@ -640,7 +643,7 @@ static inline void wind_accum_v(const uint8_t *m, uint32_t nb, float s10, float 
     acc[7] = (m_ldf32(m, nb + 0x1cu) * zero) + acc[7];
 }
 
-void hle_game_01728800(Cpu *c) {
+ACNH_HOT void hle_game_01728800(Cpu *c) {
     uint8_t *m   = c->mem;
     uint32_t mgr = (uint32_t)c->x[0];
 
@@ -842,11 +845,11 @@ static inline uint32_t helper_02665ea0(const uint8_t *m, uint64_t row_ptr) {
     return (row_count > idx) ? idx : 0xffffffffu;
 }
 
-void hle_game_02665ea0(Cpu *c) {
+ACNH_HOT void hle_game_02665ea0(Cpu *c) {
     c->x[0] = (uint64_t)helper_02665ea0(c->mem, c->x[0]);
 }
 
-void hle_game_01ab8d30(Cpu *c) {
+ACNH_HOT void hle_game_01ab8d30(Cpu *c) {
     uint8_t *m       = c->mem;
     uint32_t obj     = (uint32_t)c->x[0];
     uint64_t row_ptr = m_ld64(m, obj + 0x10u);
@@ -877,7 +880,7 @@ void hle_game_01ab8d30(Cpu *c) {
 // Cluster 6 (Bonus): 0x0171dcd0 + 0x02963b30 + 0x02965680 + 0x029659b0 + 0x02ad9310
 // ============================================================================
 
-void hle_game_0171dcd0(Cpu *c) {
+ACNH_HOT void hle_game_0171dcd0(Cpu *c) {
     uint8_t *m  = c->mem;
     uint64_t x0 = c->x[0];
     uint64_t x1 = c->x[1];
@@ -903,7 +906,7 @@ void hle_game_0171dcd0(Cpu *c) {
 }
 
 __attribute__((noinline))
-static void helper_02963b30(uint8_t *m, uint32_t out, uint32_t s1p, uint32_t s2p) {
+static ACNH_HOT void helper_02963b30(uint8_t *m, uint32_t out, uint32_t s1p, uint32_t s2p) {
     float d0 = m_ldf32(m, s2p + 0u)  - m_ldf32(m, s1p + 0u);
     float d1 = m_ldf32(m, s2p + 4u)  - m_ldf32(m, s1p + 4u);
     float d2 = m_ldf32(m, s2p + 8u)  - m_ldf32(m, s1p + 8u);
@@ -932,12 +935,12 @@ static void helper_02963b30(uint8_t *m, uint32_t out, uint32_t s1p, uint32_t s2p
     m_stf32(m, out + 12u, m_ldf32(m, s1p + 12u) + (d3 * t));
 }
 
-void hle_game_02963b30(Cpu *c) {
+ACNH_HOT void hle_game_02963b30(Cpu *c) {
     helper_02963b30(c->mem, (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)c->x[2]);
 }
 
 __attribute__((noinline))
-static void xform_sphere_mtx(const uint8_t *m, uint32_t mtx,
+static ACNH_HOT void xform_sphere_mtx(const uint8_t *m, uint32_t mtx,
                              float lx, float ly, float lz, float lr,
                              float out_c[4], float *out_r) {
     float c[16];
@@ -956,7 +959,7 @@ static void xform_sphere_mtx(const uint8_t *m, uint32_t mtx,
 }
 
 __attribute__((noinline))
-static void helper_02965680(uint8_t *m, uint32_t shape, uint32_t skel, int32_t submesh_idx) {
+static ACNH_HOT void helper_02965680(uint8_t *m, uint32_t shape, uint32_t skel, int32_t submesh_idx) {
     uint32_t spheres = m_ldp32(m, shape + 0x38u);
     if (!spheres) return;
 
@@ -1017,12 +1020,12 @@ static void helper_02965680(uint8_t *m, uint32_t shape, uint32_t skel, int32_t s
     }
 }
 
-void hle_game_02965680(Cpu *c) {
+ACNH_HOT void hle_game_02965680(Cpu *c) {
     helper_02965680(c->mem, (uint32_t)c->x[0], (uint32_t)c->x[1], (int32_t)c->x[2]);
 }
 
 __attribute__((noinline))
-static void helper_029659b0(uint8_t *m, uint32_t shape, uint32_t skel, int32_t submesh_idx) {
+static ACNH_HOT void helper_029659b0(uint8_t *m, uint32_t shape, uint32_t skel, int32_t submesh_idx) {
     uint32_t out_arr = m_ldp32(m, shape + 0x40u);
     if (!out_arr) return;
     uint32_t res = m_ldp32(m, shape);
@@ -1063,11 +1066,11 @@ static void helper_029659b0(uint8_t *m, uint32_t shape, uint32_t skel, int32_t s
     }
 }
 
-void hle_game_029659b0(Cpu *c) {
+ACNH_HOT void hle_game_029659b0(Cpu *c) {
     helper_029659b0(c->mem, (uint32_t)c->x[0], (uint32_t)c->x[1], (int32_t)c->x[2]);
 }
 
-void hle_game_02ad9310(Cpu *c) {
+ACNH_HOT void hle_game_02ad9310(Cpu *c) {
     uint8_t *m     = c->mem;
     uint32_t model = (uint32_t)c->x[0];
     m_st8(m, model + 0x2e0u, (uint8_t)(m_ld8(m, model + 0x2e0u) & ~2u));

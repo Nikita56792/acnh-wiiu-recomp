@@ -27,10 +27,11 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from extract_and_audit import parse_variants
 from r600_audit import audit_and_patch_gsh
 
-DEFAULT_COMPILER = Path("tools/cache/cafeglsl-1.0.0-rc1-macos-arm64/bin/glslcompiler")
-DEFAULT_VARIANTS = Path("../nx-main/games/acnh/shader_variants.txt")
-DEFAULT_BUILD = Path("build/shaders")
-DEFAULT_ROMFS = Path("../game/decrypted/bd68bf29c8500e9c88ca844e1a6f77e8/1")
+REPO_ROOT = SCRIPT_DIR.parents[1]
+DEFAULT_COMPILER = Path(os.environ.get("CAFEGLSL_COMPILER", str(REPO_ROOT / "tools/cache/cafeglsl/bin/glslcompiler")))
+DEFAULT_VARIANTS = Path(os.environ.get("ACNH_NX_MAIN_DIR", "nx-main")) / "games/acnh/shader_variants.txt"
+DEFAULT_BUILD = REPO_ROOT / "build/shaders"
+DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
 
 # Built-in utility shader definitions (compiled via CafeGLSL + R600 audited)
 UTILITY_SHADERS = [
@@ -123,16 +124,16 @@ void main() {
         "vs_src": """#version 420 core
 layout(location = 0) in vec4 in_pos;
 void main() {
-    gl_Position = vec4(in_pos.xyz, 1.0);
+    gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
 }
 """,
         "fs_src": """#version 420 core
 layout(location = 0) out vec4 SV_Target0;
 void main() {
-    SV_Target0 = vec4(0.85, 0.85, 0.85, 1.0);
+    SV_Target0 = vec4(0.0, 0.0, 0.0, 0.0);
 }
 """,
-        "vs_meta": {"in_attr_mask": 0x1, "cbuf_mask": 0, "ssbo_read": 0},
+        "vs_meta": {"in_attr_mask": 0x0, "cbuf_mask": 0, "ssbo_read": 0},
         "ps_meta": {"cbuf_mask": 0, "omap_target": 0xF, "textures": []},
         "vs_refl": {
             "cbuf_map": [0xFF] * 18,
@@ -231,7 +232,10 @@ uint _latte_popcount(uint v) {
 }
 float _latte_log2(float x) { return log2(max(x, 1.17549435e-38)); }
 float _latte_sqrt(float x) { return sqrt(max(x, 0.0)); }
-float _latte_inversesqrt(float x) { return inversesqrt(max(x, 1.17549435e-38)); }
+float _latte_inversesqrt(float x) { return (x > 1e-12) ? inversesqrt(x) : 0.0; }
+float _latte_rcp(float x) { return (abs(x) > 1e-12f) ? (1.0f / x) : 0.0f; }
+float _latte_rcp_pos(float x) { return 1.0f / max(x, 1.17549435e-38); }
+float _latte_sanitize_c0(float x) { return isnan(x) ? 0.0f : clamp(x, -65000.0f, 65000.0f); }
 float _latte_exp2(float x) { return exp2(clamp(x, -126.0, 126.0)); }
 float _latte_ceil(float x) { return -floor(-x); }
 int _latte_tex_levels(ivec3 s) { uint m = uint(max(s.x, max(s.y, 1))); return int(32u - _latte_clz(m)); }
@@ -863,18 +867,32 @@ def hoist_early_discard(src: str) -> tuple[str, bool]:
                 if (stmt_w[j] & stmt_r[si]) or (stmt_r[j] & stmt_w[si]) or (stmt_w[j] & stmt_w[si]):
                     return src, False
 
-    # Build hoisted entry block: slice -> early discard + exit -> non-slice -> pc = target_pc; continue;
+    # Build hoisted entry block: slice -> early discard (+ exit if safe) -> non-slice -> pc = target_pc; continue;
+    # Audit 7a: On real Latte R700, jumping out (`exit_now = true; break;`) BEFORE any implicit-LOD
+    # `texture(` / `dFdx(` / `dFdy(` breaks 2x2 quad helper-lane derivatives! Keep `discard;` hoisted
+    # for Early-Z kill mask, and defer `exit_now = true; break;` until after `other_stmts` when
+    # `other_stmts` contains any implicit-LOD op (verifying `pred_reg` is unmodified in `other_stmts`).
+    other_text = "\n".join("\n".join(body_stmts[j][2]) for j in other_stmts)
+    has_implicit_lod = bool(re.search(r"\b(?:texture\(|dFdx\(|dFdy\()", other_text))
+    if has_implicit_lod and any(pred_reg in stmt_w[j] for j in other_stmts):
+        return src, False
+
     new_lines: list[str] = []
     for si in sorted(slice_set):
         new_lines.extend(body_stmts[si][2])
     new_lines.append(f"  if ({pred_reg}) {{")
     new_lines.append("    discard;")
     new_lines.append("  }")
-    new_lines.append(f"  if ({pred_reg}) {{")
-    new_lines.append("    exit_now = true; break;")
-    new_lines.append("  }")
+    if not has_implicit_lod:
+        new_lines.append(f"  if ({pred_reg}) {{")
+        new_lines.append("    exit_now = true; break;")
+        new_lines.append("  }")
     for j in other_stmts:
         new_lines.extend(body_stmts[j][2])
+    if has_implicit_lod:
+        new_lines.append(f"  if ({pred_reg}) {{")
+        new_lines.append("    exit_now = true; break;")
+        new_lines.append("  }")
     new_lines.append(f"    pc = {target_pc}; continue;")
 
     return src[:start] + "\n".join(new_lines) + "\n" + src[end:], True
@@ -918,13 +936,23 @@ def fold_cb1_in_body(body: str, cb1_bytes: bytes) -> tuple[str, int, bool]:
     return new_body, fold_count, still_needed
 
 
-def optimize_9tap_shadow_pcf(body: str, shadow_samplers: set[str]) -> tuple[str, bool]:
-    """Opt 5: Rewrite uniform 9-tap 3x3 hardware-PCF shadow average (1/9 weight) into a balanced
-    4-tap 45-degree rotated diamond PCF (1/4 weight), cutting shadow TMU fetches by 55.6% (9 -> 4)
-    and letting CafeGLSL dead-strip 5 shadow UV chains + the extra center-tap 1/w RCP.
+def optimize_9tap_shadow_pcf(
+    body: str, shadow_samplers: set[str], pcf_mode: str = "diag4_er"
+) -> tuple[str, bool]:
+    """Opt 5: Rewrite uniform 9-tap 3x3 hardware-PCF shadow average (1/9 weight) into a symmetric
+    4-tap diamond/rotated hardware-PCF average (0.25f weight), cutting shadow TMU fetches by 55.6%
+    vs stock 9-tap (-20% vs 5-tap) and saving 1-5 PS GPRs to cross the R600 32-GPR 6-wave cliff.
 
-    Strictly verifies the complete 9-tap -> 8-add reduction -> +-1/9 scale def-use graph before
-    rewriting; any shader deviating from this exact pattern is left untouched.
+    Modes:
+      - "diag4_er" (default): 4 diagonal taps {(-1,-1),(+1,-1),(-1,+1),(+1,+1)} + provably-safe
+        early 4-tap scalar accumulation (eliminating 3 long-lived shadow tap GPRs across PBR ALU).
+      - "diag4": 4 diagonal taps without early accumulation.
+      - "card4_er": 4 cardinal taps {(-1,0),(+1,0),(0,-1),(0,+1)} + early 4-tap accumulation.
+      - "card4": 4 cardinal taps without early accumulation.
+
+    Strictly verifies the complete basic block, 3x3 Cartesian UV grid, 9-tap -> 8-add reduction
+    -> +-1/9 scale def-use graph, and post-consumption register deadness before rewriting; any
+    shader deviating from this exact pattern is left untouched (or falls back to non-ER 4-tap).
     """
     if not shadow_samplers:
         return body, False
@@ -947,6 +975,191 @@ def optimize_9tap_shadow_pcf(body: str, shadow_samplers: set[str]) -> tuple[str,
         if len(taps) != 9:
             continue
 
+        # Audit 7c(1): Verify all 9 taps reside in a single straight-line basic block:
+        # exact same enclosing brace depth, never dropping below tap_depth between taps,
+        # zero real control-flow keywords (else/for/while/switch/case/default/break/continue/return/discard/pc =),
+        # and any `if` between taps is strictly a closed 3-line single-statement predicated ALU op.
+        tap_starts = {s_l for s_l, _, _ in taps}
+        tap_line_set: set[int] = set()
+        for s_l, e_l, _ in taps:
+            tap_line_set.update(range(s_l, e_l + 1))
+        first_tap_start = taps[0][0]
+        last_tap_end = taps[-1][1]
+        cur_depth = 0
+        tap_depths: list[int] = []
+        min_between_depth = 10**9
+        for li, ln in enumerate(lines):
+            if li in tap_starts:
+                tap_depths.append(cur_depth)
+            if first_tap_start <= li <= last_tap_end and li not in tap_line_set:
+                if cur_depth < min_between_depth:
+                    min_between_depth = cur_depth
+            cur_depth += ln.count("{") - ln.count("}")
+        if len(set(tap_depths)) != 1 or min_between_depth < tap_depths[0]:
+            continue
+        bb_ok = True
+        li_chk = first_tap_start
+        while li_chk <= last_tap_end:
+            if li_chk in tap_line_set:
+                li_chk += 1
+                continue
+            st_chk = lines[li_chk].strip()
+            if any(
+                tok in st_chk
+                for tok in ("else", "for ", "while ", "switch", "case ", "default:", "break", "continue", "return", "discard", "pc =")
+            ):
+                bb_ok = False
+                break
+            if st_chk.startswith("if ") or st_chk.startswith("if("):
+                if not (
+                    re.fullmatch(r"if\s*\(!?p\d+\)\s*\{", st_chk)
+                    and li_chk + 2 <= last_tap_end
+                    and lines[li_chk + 2].strip() == "}"
+                    and "{" not in lines[li_chk + 1]
+                    and "}" not in lines[li_chk + 1]
+                ):
+                    bb_ok = False
+                    break
+                li_chk += 3
+                continue
+            li_chk += 1
+        if not bb_ok:
+            continue
+
+        # Audit 7c(2): Symbolically trace tap UV offset expressions (dx, dy) to prove all 9 taps
+        # form an exact 3x3 Cartesian grid `{-1, 0, +1} x {-1, 0, +1}` around a single (u_base, v_base)
+        # with shared (dx, dy), and drop ONLY the 4 provably diagonal corner taps (`|dx| > 0 && |dy| > 0`).
+        uv_re = re.compile(r"vec2\(as_f\((r\d+)\),\s*as_f\((r\d+)\)\)")
+        tap_uvs: list[tuple[int, str, str]] = []
+        for s_l, _e_l, _dst in taps:
+            m_uv = uv_re.search(lines[s_l])
+            if not m_uv:
+                tap_uvs = []
+                break
+            tap_uvs.append((s_l, m_uv.group(1), m_uv.group(2)))
+        if len(tap_uvs) != 9:
+            continue
+
+        re_copy = re.compile(r"^\s*(r\d+)\s*=\s*(r\d+);$")
+        re_copy_f = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(as_f\((r\d+)\)\);$")
+        re_vload = re.compile(r"^\s*(r\d+)\s*=\s*as_u\((v\d+\[\d+\])\s*\*\s*gl_FragCoord\.w(?:\s*\*\s*as_f\((r\d+)\))?\);$")
+        re_fma_pos = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(fma\(as_f\(([^)]+)\),\s*as_f\(([^)]+)\),\s*as_f\((r\d+)\)\)\);$")
+        re_fma_neg = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(fma\(as_f\(([^)]+)\),\s*\(-as_f\(([^)]+)\)\),\s*as_f\((r\d+)\)\)\);$")
+        re_mul = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\((r\d+)\)\s*\*\s*as_f\((r\d+)\)\)\);$")
+        re_add_pos = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\((r\d+)\)\s*\+\s*as_f\(([^)]+)\)\)\);$")
+        re_add_neg = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\((r\d+)\)\s*\+\s*\(-as_f\(([^)]+)\)\)\)\);$")
+        re_rdef = re.compile(r"^\s*(r\d+)\s*=")
+
+        sym: dict[str, tuple[str, int, str]] = {}
+        tap_at = {s_l: idx for idx, (s_l, _, _) in enumerate(tap_uvs)}
+        recorded_uv: dict[int, tuple[tuple[str, int, str] | None, tuple[str, int, str] | None]] = {}
+        for li, ln in enumerate(lines):
+            if li in tap_at:
+                tidx = tap_at[li]
+                _, ru, rv = tap_uvs[tidx]
+                recorded_uv[tidx] = (sym.get(ru), sym.get(rv))
+                if len(recorded_uv) == 9:
+                    break
+            st_s = ln.strip()
+            if st_s.startswith(("case ", "default:", "for ", "while ", "switch", "else")):
+                sym.clear()
+                continue
+            m = re_copy.match(ln) or re_copy_f.match(ln)
+            if m:
+                dst, src_r = m.groups()
+                if src_r in sym:
+                    sym[dst] = sym[src_r]
+                else:
+                    sym.pop(dst, None)
+                continue
+            m = re_vload.match(ln)
+            if m:
+                dst, vref, _rw = m.groups()
+                sym[dst] = (vref, 0, "")
+                continue
+            m = re_fma_pos.match(ln)
+            if m:
+                dst, a, b, base = m.groups()
+                bs = sym.get(base)
+                if bs and bs[1] == 0:
+                    delta = b if ("cb" in b or b.startswith("0x")) else a
+                    sym[dst] = (bs[0], +1, delta)
+                    continue
+            m = re_fma_neg.match(ln)
+            if m:
+                dst, a, b, base = m.groups()
+                bs = sym.get(base)
+                if bs and bs[1] == 0:
+                    sym[dst] = (bs[0], -1, b)
+                    continue
+            m = re_add_pos.match(ln)
+            if m:
+                dst, base, d = m.groups()
+                bs = sym.get(base)
+                if bs and bs[1] == 0:
+                    sym[dst] = (bs[0], +1, d)
+                    continue
+            m = re_add_neg.match(ln)
+            if m:
+                dst, base, d = m.groups()
+                bs = sym.get(base)
+                if bs and bs[1] == 0:
+                    sym[dst] = (bs[0], -1, d)
+                    continue
+            m = re_mul.match(ln)
+            if m:
+                dst, a, b = m.groups()
+                sa, sb = sym.get(a), sym.get(b)
+                if sa and not sb:
+                    sym[dst] = sa
+                    continue
+                if sb and not sa:
+                    sym[dst] = sb
+                    continue
+            m = re_rdef.match(ln)
+            if m:
+                sym.pop(m.group(1), None)
+
+        if len(recorded_uv) != 9:
+            continue
+        u_bases, v_bases, u_deltas, v_deltas = set(), set(), set(), set()
+        tap_coords: dict[int, tuple[int, int]] = {}
+        grid_ok = True
+        for tidx in range(9):
+            su, sv = recorded_uv[tidx]
+            if su is None or sv is None:
+                grid_ok = False
+                break
+            u_bases.add(su[0])
+            v_bases.add(sv[0])
+            if su[1] != 0:
+                u_deltas.add(su[2])
+            if sv[1] != 0:
+                v_deltas.add(sv[2])
+            tap_coords[tidx] = (su[1], sv[1])
+        if (
+            not grid_ok
+            or len(u_bases) != 1
+            or len(v_bases) != 1
+            or len(u_deltas) != 1
+            or len(v_deltas) != 1
+            or set(tap_coords.values()) != {(sx, sy) for sx in (-1, 0, 1) for sy in (-1, 0, 1)}
+        ):
+            continue
+        use_cardinal = pcf_mode.startswith("card4")
+        want_early_reduce = pcf_mode.endswith("_er")
+        if use_cardinal:
+            # Keep 4 cardinal diamond taps {(-1,0),(+1,0),(0,-1),(0,+1)}; drop center + 4 corners
+            drop_indices = {
+                tidx for tidx, (sx, sy) in tap_coords.items()
+                if (sx == 0 and sy == 0) or (sx != 0 and sy != 0)
+            }
+        else:
+            # Keep 4 diagonal rotated-diamond taps {(-1,-1),(+1,-1),(-1,+1),(+1,+1)}; drop center + 4 cardinals
+            drop_indices = {tidx for tidx, (sx, sy) in tap_coords.items() if sx == 0 or sy == 0}
+        if len(drop_indices) != 5:
+            continue
+
         # Trace exact def-use graph from the 9 tap outputs through 8 float additions to +-1/9 scale
         # Only track live tree nodes in a map: reg -> node_id (and ensure no extra uses before overwrite!)
         add_re = re.compile(r"^(\s*)(r\d+)\s*=\s*as_u\(\(as_f\((r\d+)\)\s*\+\s*as_f\((r\d+)\)\)\);$")
@@ -954,8 +1167,9 @@ def optimize_9tap_shadow_pcf(body: str, shadow_samplers: set[str]) -> tuple[str,
         scale_re = re.compile(r"\bas_f\((r\d+)\)\s*(?:,\s*|\*\s*)as_f\((0x(?:bde38e39|3de38e39)u)\)")
 
         tap_by_end = {end_l: (idx, dst) for idx, (_s, end_l, dst) in enumerate(taps)}
-        first_tap_start = taps[0][0]
         live_nodes: dict[str, set[int]] = {}  # reg -> set of tap indices (0..8) summed into reg
+        add_lines: list[tuple[int, str, str, str, str]] = []  # (li, indent, r_out, r_a, r_b)
+        consumed_at: dict[str, int] = {}  # reg -> last line idx where consumed by an add
         aborted = False
         scale_line_idx = -1
         scale_old_const = ""
@@ -1007,6 +1221,9 @@ def optimize_9tap_shadow_pcf(body: str, shadow_samplers: set[str]) -> tuple[str,
                         break
                     live_nodes[r_out] = merged
                     consumed_taps |= merged
+                    consumed_at[r_a] = li
+                    consumed_at[r_b] = li
+                    add_lines.append((li, _ind, r_out, r_a, r_b))
                     continue
 
             # Otherwise, verify NO live tree node register is read or overwritten!
@@ -1015,21 +1232,98 @@ def optimize_9tap_shadow_pcf(body: str, shadow_samplers: set[str]) -> tuple[str,
                 aborted = True
                 break
 
-        if aborted or scale_line_idx < 0 or len(consumed_taps) != 9:
+        if aborted or scale_line_idx < 0 or len(consumed_taps) != 9 or len(add_lines) != 8:
             continue
 
-        # Rewrite: keep 4-tap 45-deg rotated diamond taps {1, 3, 5, 7}; zero-out {0, 2, 4, 6, 8}
-        # and adjust +-1/9 -> +-1/4 (0xbde38e39u -> 0xbe800000u, 0x3de38e39u -> 0x3e800000u).
-        drop_indices = {0, 2, 4, 6, 8}
-        for t_idx, (s_l, e_l, dst) in enumerate(taps):
-            if t_idx in drop_indices:
+        # Provably-safe early 4-tap scalar accumulation check:
+        # Only collapse tap dst writes & first 7 adds into a single `float _pcf4_acc` if:
+        #   1) All 8 add_lines sit at exact tap_depth and depth never drops below tap_depth
+        #      between the first kept tap and the final add (keeping `_pcf4_acc` strictly in scope).
+        #   2) Every eliminated write (all 9 tap dsts & first 7 add outputs) is provably dead
+        #      after its consumption in the reduction tree (never read before unconditional overwrite).
+        can_early_reduce = False
+        kept_taps = [(t_idx, s_l, e_l, dst) for t_idx, (s_l, e_l, dst) in enumerate(taps) if t_idx not in drop_indices]
+        if want_early_reduce and len(kept_taps) == 4:
+            tap_depth = tap_depths[0]
+            first_kept_s = kept_taps[0][1]
+            last_add_li, _last_ind, last_add_out, _, _ = add_lines[-1]
+            add_li_set = {a[0] for a in add_lines}
+            # Compute brace depth at every line
+            depths = [0] * len(lines)
+            d_run = 0
+            for li_d, ln_d in enumerate(lines):
+                depths[li_d] = d_run
+                d_run += ln_d.count("{") - ln_d.count("}")
+            scope_ok = all(depths[a[0]] == tap_depth for a in add_lines)
+            if scope_ok:
+                for li_s in range(first_kept_s, last_add_li + 1):
+                    if li_s in tap_line_set:
+                        continue
+                    if depths[li_s] < tap_depth:
+                        scope_ok = False
+                        break
+            if scope_ok:
+                # Check every eliminated register is never read after its last tree consumption
+                # before an unconditional overwrite at depth == tap_depth (or at last_add_li for last_add_out).
+                elim_regs = {dst for _, _, dst in taps} | {a[2] for a in add_lines[:-1]}
+                dead_ok = True
+                for reg in elim_regs:
+                    c_li = consumed_at.get(reg)
+                    if c_li is None:
+                        dead_ok = False
+                        break
+                    if reg == last_add_out and c_li == last_add_li:
+                        continue  # last_add_li unconditionally writes last_add_out = as_u(_pcf4_acc)
+                    for li_chk in range(c_li + 1, len(lines)):
+                        if li_chk == last_add_li and reg == last_add_out:
+                            break  # last_add_li unconditionally writes last_add_out
+                        if li_chk in add_li_set:
+                            continue
+                        st_chk = lines[li_chk].strip()
+                        if st_chk.startswith(("for ", "while ", "do ", "do{")):
+                            dead_ok = False
+                            break
+                        rset, wset = _stmt_rw([lines[li_chk]])
+                        if reg in rset:
+                            dead_ok = False
+                            break
+                        if reg in wset and depths[li_chk] <= tap_depth and not st_chk.startswith("if"):
+                            break  # unconditionally overwritten before any read
+                    if not dead_ok:
+                        break
+                can_early_reduce = dead_ok
+
+        # Rewrite: 4-tap symmetric diamond PCF with +-0.25f weights (0xbde38e39u -> 0xbe800000u,
+        # 0x3de38e39u -> 0x3e800000u).
+        tag = "4-tap cardinal PCF" if use_cardinal else "4-tap diagonal PCF"
+        if can_early_reduce:
+            for ki, (t_idx, s_l, e_l, _dst) in enumerate(kept_taps):
                 indent = re.match(r"^(\s*)", lines[s_l]).group(1)
-                lines[s_l] = f"{indent}{dst} = 0u; /* 4-tap rotated PCF */"
-                lines[s_l + 1] = ""
-                lines[e_l] = ""
+                if ki == 0:
+                    lines[s_l] = f"{indent}float _pcf4_acc = 0.0f;\n" + lines[s_l]
+                    lines[s_l + 1] = f"{indent}  _pcf4_acc = t[0];"
+                else:
+                    lines[s_l + 1] = f"{indent}  _pcf4_acc += t[0];"
+            for t_idx, (s_l, e_l, _dst) in enumerate(taps):
+                if t_idx in drop_indices:
+                    indent = re.match(r"^(\s*)", lines[s_l]).group(1)
+                    lines[s_l] = f"{indent}/* {tag} dropped */"
+                    lines[s_l + 1] = ""
+                    lines[e_l] = ""
+            for li_a, ind_a, _r_out, _, _ in add_lines[:-1]:
+                lines[li_a] = f"{ind_a}/* {tag} early-reduced */"
+            last_li, last_ind, last_out, _, _ = add_lines[-1]
+            lines[last_li] = f"{last_ind}{last_out} = as_u(_pcf4_acc);"
+        else:
+            for t_idx, (s_l, e_l, dst) in enumerate(taps):
+                if t_idx in drop_indices:
+                    indent = re.match(r"^(\s*)", lines[s_l]).group(1)
+                    lines[s_l] = f"{indent}{dst} = 0u; /* {tag} */"
+                    lines[s_l + 1] = ""
+                    lines[e_l] = ""
         new_const = "0xbe800000u" if scale_old_const == "0xbde38e39u" else "0x3e800000u"
         lines[scale_line_idx] = lines[scale_line_idx].replace(scale_old_const, new_const, 1)
-        return "\n".join(l for l in lines if l != "" or False), True
+        return "\n".join(l for l in lines if l != ""), True
 
     return body, False
 
@@ -1842,81 +2136,323 @@ def optimize_uvs_and_ipa_in_body(
     return "\n".join(out_lines), stripped_cnt, rt_cnt
 
 
-def prune_latte_nan_guards_in_body(body: str) -> tuple[str, int]:
+def _has_outer_call(rhs_s: str, fn: str) -> bool:
+    """Return True iff `rhs_s` is `as_u(fn(...));` with balanced outer parentheses."""
+    prefix = f"as_u({fn}("
+    if not (rhs_s.startswith(prefix) and rhs_s.endswith("));")):
+        return False
+    depth = 0
+    for idx in range(len(prefix) - 1, len(rhs_s) - 2):
+        ch = rhs_s[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == len(rhs_s) - 3
+    return False
+
+
+def _is_direct_saturate_expr(expr: str) -> bool:
+    """Return True iff `expr` is `saturate(...)` with balanced outer parentheses."""
+    s = expr.strip()
+    if not (s.startswith("saturate(") and s.endswith(")")):
+        return False
+    depth = 0
+    for idx in range(len("saturate(") - 1, len(s)):
+        ch = s[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == len(s) - 1
+    return False
+
+
+def prune_latte_nan_guards_in_body(
+    body: str,
+    stage: str = "fs",
+    shader_hash: str = "",
+    skip_sanitize_c0: bool = False,
+    stats_out: dict | None = None,
+) -> tuple[str, int]:
     """Opt 6: Apply `_latte_*` NaN/Inf guards ONLY where inputs are not provably safe.
 
     - Native `sqrt(x)` when `x` is provably >= 0.0 (sum-of-squares `dot(v,v)`, `saturate`, `abs`,
-      `max(..., 0.0)`, `clamp(..., 0.0, ...)`, non-negative literals).
+      `max/fmax(..., 0.0)`, `clamp(..., 0.0, ...)`, non-negative literals).
     - Native `inversesqrt(x)` / `log2(x)` when `x` is provably strictly > 0.0 (e.g. guarded by
-      `if (pK)` where `pK = (sqrt(x) > eps)` or `x > eps`, or `a*a + pos_const`).
+      `if (pK)` where `pK = (sqrt(x) > eps)` or `x > eps`, `fmax(x, pos_const)`, `a*a + pos_const`).
     - Native `exp2(x)` when `x` is provably bounded in [-120, 120].
-    All other calls receive safe `_latte_*` guards.
+    - Smart `(1.0f / as_f(rN))` pruning (FS): emit native `(1.0f / as_f(rN))` when `rN` is provably
+      strictly > 0.0 or != 0.0 (e.g. `gl_FragCoord[3]`, `fmax(x, pos_const)`, `exp2`, `nonneg + pos_const`,
+      `if (x > eps)` / `if (abs(x) > eps)`), keeping `_latte_rcp` only on unproven/signed denominators
+      (and `_latte_rcp_pos` on the 3 tonemap shaders).
+    - Smart `_latte_sanitize_c0` pruning (FS): skip on depth/shadow/UI-2D shaders (`skip_sanitize_c0=True`)
+      and on any `c0[0..2]` assignment already bounded & NaN-scrubbed by `saturate(...)` / `clamp` / finite lit.
     """
     lines = body.splitlines()
     out_lines: list[str] = []
     pruned = 0
+    rcp_pruned = 0
+    c0_san_skipped = 0
 
     nonneg: set[str] = set()
     strict_pos: set[str] = set()
-    bounded_exp: set[str] = set()
-    # Map sqrt_reg -> src_reg (e.g. r15 = sqrt(r14)) and pred_reg -> set of regs proven > 0 when pred is true
+    unit_01: set[str] = set()       # finite in [0.0, 1.0]
+    clamped_c0: set[str] = set()    # finite in [-65000.0, 65000.0] (safe for R11G11B10F c0 export)
+    bounded_exp: set[str] = set()   # finite in [-120.0, 120.0]
+    finite_regs: set[str] = set()   # provably finite / non-NaN registers
+    nonzero_regs: set[str] = set()  # provably finite & != 0.0
     sqrt_of: dict[str, str] = {}
     pred_pos_regs: dict[str, set[str]] = {}
-    # Stack of active `if (pK)` blocks: list of (depth, extra_pos_regs)
-    guard_stack: list[tuple[int, set[str]]] = []
-    brace_depth = 0
+    pred_nz_regs: dict[str, set[str]] = {}
+    # Block stack for exact forward-if/else lattice meet without wiping straight-line `{ ... }` blocks:
+    # each entry is (kind, snapshot_or_None, extra_pos_regs, extra_nz_regs)
+    # kind in ("plain", "if", "else", "loop")
+    block_stack: list[tuple[str, tuple | None, set[str], set[str]]] = []
 
-    sq_mul_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\((r\d+)\)\s*\*\s*as_f\((r\d+)\)\)\);$")
-    fma_sq_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(fma\(as_f\((r\d+)\),\s*as_f\((r\d+)\),\s*as_f\(([^)]+)\)\)\);$")
+    mul_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\(([^)]+)\)\s*\*\s*as_f\(([^)]+)\)\)\);$")
+    fma_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(fma\(as_f\(([^)]+)\),\s*as_f\(([^)]+)\),\s*as_f\(([^)]+)\)\)\);$")
+    fma_neg_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(fma\(as_f\(([^)]+)\),\s*\(-as_f\(([^)]+)\)\),\s*as_f\(([^)]+)\)\)\);$")
     add_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\(([^)]+)\)\s*\+\s*as_f\(([^)]+)\)\)\);$")
-    cmp_gt_re = re.compile(r"bool cmp = \(as_f\((r\d+)\)\s*>\s*as_f\((0x[0-9a-fA-F]+u)\)\);")
+    add_neg0_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(as_f\((r\d+)\)\s*\+\s*\(-as_f\(0u\)\)\)\);$")
+    one_minus_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(\(\(-as_f\((r\d+)\)\)\s*\+\s*as_f\(0x3f800000u\)\)\);$")
+    fmax_simple_re = re.compile(r"fmax\(as_f\(([^)]+)\),\s*as_f\(([^)]+)\)\)\)\);$")
+    fmin_simple_re = re.compile(r"fmin\(as_f\(([^)]+)\),\s*as_f\(([^)]+)\)\)\s*:\s*fmax\(")
+    fragw_re = re.compile(r"^\s*(r\d+)\s*=\s*as_u\(gl_FragCoord\[3\]\);$")
+    cmp_gt_re = re.compile(r"bool cmp = \(as_f\((r\d+)\)\s*(>=?)\s*as_f\((0x[0-9a-fA-F]+u|0u)\)\);")
+    cmp_abs_gt_re = re.compile(r"bool cmp = \(abs\(as_f\((r\d+)\)\)\s*(>=?)\s*as_f\((0x[0-9a-fA-F]+u|0u)\)\);")
+    cmp_ne0_re = re.compile(r"bool cmp = \(as_f\((r\d+)\)\s*!=\s*as_f\(0u\)\);")
     p_assign_re = re.compile(r"^\s*(p\d+)\s*=\s*cmp\s*&&\s*true;$")
-    if_pred_re = re.compile(r"^\s*if\s*\((p\d+)\)\s*\{$")
-    sqrt_call_re = re.compile(r"\bsqrt\(as_f\((r\d+)\)\)")
+    if_pred_re = re.compile(r"^\s*(?:\}\s*else\s+)?if\s*\((p\d+)\)\s*\{$")
+    rcp_call_re = re.compile(r"\(1\.0f\s*/\s*as_f\((r\d+)\)\)")
+    c0_assign_re = re.compile(r"^(\s*c0\[[012]\]\s*=\s*)(.+);$")
+    c0_reg_re = re.compile(r"^as_f\((r\d+)\)$")
+    sqrt_call_re = re.compile(r"(?<!inverse)\bsqrt\(as_f\((r\d+)\)\)")
     rsqrt_call_re = re.compile(r"\binversesqrt\(as_f\((r\d+)\)\)")
     log2_call_re = re.compile(r"\blog2\(as_f\((r\d+)\)\)")
     exp2_call_re = re.compile(r"\bexp2\(as_f\((r\d+)\)\)")
+    outer_abs_reg_re = re.compile(r"^as_u\(abs\(as_f\((r\d+)\)\)\);?$")
+    hex_lit_re = re.compile(r"^(?:0x[0-9a-fA-F]+u|0u)$")
 
-    pending_cmp_pos: set[str] = set()
-    ctrl_reset_re = re.compile(r"^\s*(?:case\b|for\b|while\b|switch\b|default:|else\b|\}\s*$)")
-    outer_sat_re = re.compile(r"^as_u\(saturate\([^)]+\)\);?$")
-    outer_abs_re = re.compile(r"^as_u\(abs\([^)]+\)\);?$")
-    outer_clamp0_re = re.compile(r"^as_u\(clamp\([^,]+,\s*(?:0\.0f?|as_f\(0u\)),\s*[^)]+\)\);?$")
-    outer_max0_re = re.compile(r"^as_u\(max\([^,]+,\s*(?:0\.0f?|as_f\(0u\))\)\);?$")
+    tonemap_hashes = ("3dc339fef00c261e", "7b606b8b6e9c2b48", "b661f2729af2466b")
+
+    def _is_finite_lit(tok: str) -> bool:
+        if tok in ("0u", "0x0u", "0x80000000u"):
+            return True
+        if not hex_lit_re.match(tok):
+            return False
+        u = int(tok[:-1], 16)
+        return ((u >> 23) & 0xFF) != 0xFF
+
+    def _is_nz_lit(tok: str) -> bool:
+        if not hex_lit_re.match(tok) or tok in ("0u", "0x0u", "0x80000000u"):
+            return False
+        u = int(tok[:-1], 16)
+        exp = (u >> 23) & 0xFF
+        return 1 <= exp < 0xFF
+
+    def _is_unit01_lit(tok: str) -> bool:
+        if tok in ("0u", "0x0u"):
+            return True
+        if not hex_lit_re.match(tok):
+            return False
+        u = int(tok[:-1], 16)
+        if ((u >> 31) & 1) != 0 or ((u >> 23) & 0xFF) == 0xFF:
+            return False
+        f = _u32_to_f32(u)
+        return 0.0 <= f <= 1.0
+
+    def _snapshot() -> tuple:
+        return (
+            set(nonneg),
+            set(strict_pos),
+            set(unit_01),
+            set(clamped_c0),
+            set(bounded_exp),
+            set(finite_regs),
+            set(nonzero_regs),
+            dict(sqrt_of),
+        )
+
+    def _restore(snap: tuple) -> None:
+        nonlocal nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of
+        nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of = (
+            set(snap[0]),
+            set(snap[1]),
+            set(snap[2]),
+            set(snap[3]),
+            set(snap[4]),
+            set(snap[5]),
+            set(snap[6]),
+            dict(snap[7]),
+        )
+
+    def _meet(snap: tuple) -> None:
+        nonlocal nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of
+        s_nn, s_sp, s_u01, s_c0, s_be, s_fin, s_nz, s_sq = snap
+        nonneg &= s_nn
+        strict_pos &= s_sp
+        unit_01 &= s_u01
+        clamped_c0 &= s_c0
+        bounded_exp &= s_be
+        finite_regs &= s_fin
+        nonzero_regs &= s_nz
+        sqrt_of = {k: v for k, v in sqrt_of.items() if s_sq.get(k) == v}
+
+    def _clear_all() -> None:
+        nonneg.clear()
+        strict_pos.clear()
+        unit_01.clear()
+        clamped_c0.clear()
+        bounded_exp.clear()
+        finite_regs.clear()
+        nonzero_regs.clear()
+        sqrt_of.clear()
+
+    def _clear_dst(dst: str) -> None:
+        nonneg.discard(dst)
+        strict_pos.discard(dst)
+        unit_01.discard(dst)
+        clamped_c0.discard(dst)
+        bounded_exp.discard(dst)
+        finite_regs.discard(dst)
+        nonzero_regs.discard(dst)
+        sqrt_of.pop(dst, None)
+
+    def _copy_props(dst: str, src_r: str) -> None:
+        if src_r == dst:
+            return
+        w_nn = src_r in nonneg
+        w_sp = src_r in strict_pos
+        w_u01 = src_r in unit_01
+        w_c0 = src_r in clamped_c0
+        w_be = src_r in bounded_exp
+        w_fin = src_r in finite_regs
+        w_nz = src_r in nonzero_regs
+        w_sq = sqrt_of.get(src_r)
+        _clear_dst(dst)
+        if w_nn:
+            nonneg.add(dst)
+        if w_sp:
+            strict_pos.add(dst)
+        if w_u01:
+            unit_01.add(dst)
+        if w_c0:
+            clamped_c0.add(dst)
+        if w_be:
+            bounded_exp.add(dst)
+        if w_fin:
+            finite_regs.add(dst)
+        if w_nz:
+            nonzero_regs.add(dst)
+        if w_sq:
+            sqrt_of[dst] = w_sq
 
     def _invalidate_derived(reg: str) -> None:
-        for _d, pregs in guard_stack:
-            pregs.discard(reg)
+        for _k, _s, ep, enz in block_stack:
+            ep.discard(reg)
+            enz.discard(reg)
         for pk in list(pred_pos_regs.keys()):
             pred_pos_regs[pk].discard(reg)
+        for pk in list(pred_nz_regs.keys()):
+            pred_nz_regs[pk].discard(reg)
         if reg.startswith("p"):
             pred_pos_regs.pop(reg, None)
+            pred_nz_regs.pop(reg, None)
         for sk in [k for k, v in sqrt_of.items() if v == reg]:
             sqrt_of.pop(sk, None)
 
+    pending_cmp_pos: set[str] = set()
+    pending_cmp_nz: set[str] = set()
+
     for ln in lines:
         st = ln.strip()
-        if ctrl_reset_re.match(ln):
-            # Conservative reset at any control-flow merge/branch boundary (including `}` and `else`)
-            nonneg.clear()
-            strict_pos.clear()
-            bounded_exp.clear()
-            sqrt_of.clear()
+
+        # 1. Control-flow & block scope tracking (Audit 7b: never leak `if` facts into `else` or post-merge!)
+        if st.startswith("}"):
+            if block_stack:
+                kind, snap, _ep, _enz = block_stack.pop()
+                if st.startswith("} else"):
+                    then_snap = _snapshot()
+                    if snap is not None:
+                        _restore(snap)
+                    else:
+                        _clear_all()
+                    if "{" in st:
+                        block_stack.append(("else", then_snap, set(), set()))
+                else:
+                    if kind in ("if", "else") and snap is not None:
+                        _meet(snap)
+                    elif kind == "loop":
+                        _clear_all()
+                    # kind == "plain": straight-line `{ ... }` (e.g. texture/cmp block) preserves facts!
+            else:
+                _clear_all()
             pending_cmp_pos.clear()
+            pending_cmp_nz.clear()
+            out_lines.append(ln)
+            continue
 
-        # Check active guarded positive registers from enclosing `if (pK) {`
+        if st.startswith(("for ", "for(", "while ", "while(", "switch ", "switch(", "case ", "default:")):
+            _clear_all()
+            pending_cmp_pos.clear()
+            pending_cmp_nz.clear()
+            if "{" in st and "}" not in st:
+                block_stack.append(("loop", None, set(), set()))
+            out_lines.append(ln)
+            continue
+
+        if st.startswith("else"):
+            _clear_all()
+            pending_cmp_pos.clear()
+            pending_cmp_nz.clear()
+            if "{" in st and "}" not in st:
+                block_stack.append(("else", None, set(), set()))
+            out_lines.append(ln)
+            continue
+
+        # Single-line `if (...) { ... }`: rewrite guards inside line first, then conservatively clear written regs
+        is_single_line_if = (st.startswith("if ") or st.startswith("if(")) and "{" in st and "}" in st
+        if (st.startswith("if ") or st.startswith("if(")) and not is_single_line_if and st.endswith("{"):
+            snap = _snapshot()
+            ep: set[str] = set()
+            enz: set[str] = set()
+            mifp = if_pred_re.match(ln)
+            if mifp:
+                pk = mifp.group(1)
+                if pk in pred_pos_regs:
+                    ep = set(pred_pos_regs[pk])
+                if pk in pred_nz_regs:
+                    enz = set(pred_nz_regs[pk])
+            block_stack.append(("if", snap, ep, enz))
+            pending_cmp_pos.clear()
+            pending_cmp_nz.clear()
+            out_lines.append(ln)
+            continue
+
+        if not is_single_line_if:
+            opens = st.count("{")
+            closes = st.count("}")
+            if opens > closes:
+                for _ in range(opens - closes):
+                    block_stack.append(("plain", None, set(), set()))
+
+        # Compute active guarded positive & nonzero registers from enclosing `if (pK) {`
         active_pos = set(strict_pos)
-        for _d, pregs in guard_stack:
-            active_pos |= pregs
+        active_nz = set(nonzero_regs) | active_pos
+        for _k, _s, ep, enz in block_stack:
+            active_pos |= ep
+            active_nz |= ep | enz
 
-        # Rewrite sqrt / inversesqrt / log2 / exp2 / ceil / textureQueryLevels
+        # 2. Rewrite textureQueryLevels / ceil / sqrt / inversesqrt / log2 / exp2 / rcp / c0 sanitize
         if "textureQueryLevels(" in ln:
             ln = re.sub(r"\btextureQueryLevels\(t(\d+)\)", r"_latte_tex_levels(tsize\1(0))", ln)
         if "ceil(" in ln:
             ln = re.sub(r"\bceil\(", "_latte_ceil(", ln)
 
         if "sqrt(" in ln:
-            # Handle `inversesqrt(` first so `\bsqrt\(` won't touch it
             if "inversesqrt(" in ln:
                 def _repl_rsqrt(m: re.Match) -> str:
                     nonlocal pruned
@@ -1925,7 +2461,6 @@ def prune_latte_nan_guards_in_body(body: str) -> tuple[str, int]:
                         return m.group(0)
                     return f"_latte_inversesqrt(as_f({m.group(1)}))"
                 ln = rsqrt_call_re.sub(_repl_rsqrt, ln)
-                # Catch any non-register inversesqrt(...)
                 ln = re.sub(r"(?<!_latte_)\binversesqrt\((?!as_f\(r\d+\)\))", "_latte_inversesqrt(", ln)
 
             def _repl_sqrt(m: re.Match) -> str:
@@ -1935,7 +2470,6 @@ def prune_latte_nan_guards_in_body(body: str) -> tuple[str, int]:
                     return m.group(0)
                 return f"_latte_sqrt(as_f({m.group(1)}))"
             ln = sqrt_call_re.sub(_repl_sqrt, ln)
-            # Inline safe expressions like sqrt(max(..., 0.0)) or sqrt(clamp(..., 0.0, ...))
             ln = re.sub(
                 r"(?<!_latte_)\bsqrt\((?!as_f\(r\d+\)\)|max\([^,]+,\s*0\.0|clamp\([^,]+,\s*0\.0)",
                 "_latte_sqrt(",
@@ -1962,140 +2496,415 @@ def prune_latte_nan_guards_in_body(body: str) -> tuple[str, int]:
             ln = exp2_call_re.sub(_repl_exp2, ln)
             ln = re.sub(r"(?<!_latte_)\bexp2\((?!as_f\(r\d+\)\))", "_latte_exp2(", ln)
 
-        # Track predicate guards (`{ bool cmp = (as_f(r15) > as_f(0x33d6bf95u)); ... p1 = cmp && pp; }`)
+        if stage == "fs" and "(1.0f / as_f(" in ln:
+            def _repl_rcp(m: re.Match) -> str:
+                nonlocal pruned, rcp_pruned
+                r = m.group(1)
+                if shader_hash in tonemap_hashes:
+                    if r in active_pos:
+                        pruned += 1
+                        rcp_pruned += 1
+                        return m.group(0)
+                    return f"_latte_rcp_pos(as_f({r}))"
+                if r in active_pos or r in active_nz:
+                    pruned += 1
+                    rcp_pruned += 1
+                    return m.group(0)
+                return f"_latte_rcp(as_f({r}))"
+            ln = rcp_call_re.sub(_repl_rcp, ln)
+
+        if stage == "fs" and "c0[" in ln:
+            mc0 = c0_assign_re.match(ln)
+            if mc0:
+                c0_pre, c0_rhs = mc0.groups()
+                c0_rhs_s = c0_rhs.strip()
+                c0_safe = skip_sanitize_c0 or _is_direct_saturate_expr(c0_rhs_s)
+                if not c0_safe:
+                    mcr = c0_reg_re.match(c0_rhs_s)
+                    if mcr and mcr.group(1) in clamped_c0:
+                        c0_safe = True
+                    elif c0_rhs_s in ("0.0f", "0.0", "1.0f", "1.0"):
+                        c0_safe = True
+                if c0_safe:
+                    c0_san_skipped += 1
+                else:
+                    ln = f"{c0_pre}_latte_sanitize_c0({c0_rhs});"
+
+        if is_single_line_if:
+            _, bw = _stmt_rw([ln])
+            for r in bw:
+                _clear_dst(r)
+                _invalidate_derived(r)
+            out_lines.append(ln)
+            continue
+
+        # 3. Track predicate guards (`{ bool cmp = (as_f(r15) > as_f(eps)); ... p1 = cmp && true; }`)
+        just_set_pred = ""
         mcmp = cmp_gt_re.search(ln)
+        mabs = cmp_abs_gt_re.search(ln)
+        mne0 = cmp_ne0_re.search(ln)
         if mcmp:
-            r_tested, lit = mcmp.groups()
-            if _is_pos_lit(lit) or lit in ("0u", "0x0u"):
+            r_tested, op_s, lit = mcmp.groups()
+            if _is_pos_lit(lit) or (op_s == ">" and lit in ("0u", "0x0u")):
                 pending_cmp_pos = {r_tested}
                 if r_tested in sqrt_of:
                     pending_cmp_pos.add(sqrt_of[r_tested])
+                pending_cmp_nz = set(pending_cmp_pos)
             else:
                 pending_cmp_pos = set()
+                pending_cmp_nz = set()
+        elif mabs:
+            r_tested, op_s, lit = mabs.groups()
+            if _is_pos_lit(lit) or (op_s == ">" and lit in ("0u", "0x0u")):
+                pending_cmp_nz = {r_tested}
+                pending_cmp_pos = set()
+            else:
+                pending_cmp_pos = set()
+                pending_cmp_nz = set()
+        elif mne0:
+            pending_cmp_nz = {mne0.group(1)}
+            pending_cmp_pos = set()
         else:
             mpa = p_assign_re.match(ln)
-            if mpa and pending_cmp_pos:
-                pred_pos_regs[mpa.group(1)] = set(pending_cmp_pos)
+            if mpa and (pending_cmp_pos or pending_cmp_nz):
+                just_set_pred = mpa.group(1)
+                if pending_cmp_pos:
+                    pred_pos_regs[just_set_pred] = set(pending_cmp_pos)
+                if pending_cmp_nz:
+                    pred_nz_regs[just_set_pred] = set(pending_cmp_nz)
                 pending_cmp_pos = set()
+                pending_cmp_nz = set()
             elif "bool cmp =" in ln:
                 pending_cmp_pos = set()
+                pending_cmp_nz = set()
 
-        # Track brace depth for `if (pK) {` scopes
-        mifp = if_pred_re.match(ln)
-        brace_depth += ln.count("{") - ln.count("}")
-        if mifp and mifp.group(1) in pred_pos_regs:
-            guard_stack.append((brace_depth, set(pred_pos_regs[mifp.group(1)])))
-        while guard_stack and brace_depth < guard_stack[-1][0]:
-            guard_stack.pop()
-
-        # Update value-range knowledge for assigned register
-        msq = sq_mul_re.match(ln)
-        if msq:
-            dst, a, b = msq.groups()
-            if a == b:
+        # 4. Update value-range knowledge for assigned register
+        mfw = fragw_re.match(ln)
+        if mfw:
+            dst = mfw.group(1)
+            _clear_dst(dst)
+            strict_pos.add(dst)
+            nonneg.add(dst)
+            finite_regs.add(dst)
+            nonzero_regs.add(dst)
+            _invalidate_derived(dst)
+        elif mul_re.match(ln):
+            dst, a, b = mul_re.match(ln).groups()
+            a_fin = a in finite_regs or a in nonneg or a in active_pos or _is_finite_lit(a)
+            a_nn = a in nonneg or a in active_pos or _is_nonneg_lit(a)
+            b_nn = b in nonneg or b in active_pos or _is_nonneg_lit(b)
+            a_pos = a in active_pos or _is_pos_lit(a)
+            b_pos = b in active_pos or _is_pos_lit(b)
+            a_nz = a in active_nz or _is_nz_lit(a)
+            a_u01 = a in unit_01 or _is_unit01_lit(a)
+            b_u01 = b in unit_01 or _is_unit01_lit(b)
+            _clear_dst(dst)
+            # Audit 7b: Do NOT mark `a * a` non-negative unless `a` is proven finite/non-NaN!
+            if a == b and a_fin:
                 nonneg.add(dst)
-                strict_pos.discard(dst)
-                bounded_exp.discard(dst)
-            elif a in nonneg and b in nonneg:
-                nonneg.add(dst)
-                if a in strict_pos and b in strict_pos:
+                finite_regs.add(dst)
+                if a_nz:
                     strict_pos.add(dst)
-                else:
-                    strict_pos.discard(dst)
-                bounded_exp.discard(dst)
-            else:
-                nonneg.discard(dst); strict_pos.discard(dst); bounded_exp.discard(dst)
-            sqrt_of.pop(dst, None)
+                    nonzero_regs.add(dst)
+                if a_u01:
+                    unit_01.add(dst)
+                    clamped_c0.add(dst)
+                    bounded_exp.add(dst)
+            elif a_nn and b_nn:
+                nonneg.add(dst)
+                finite_regs.add(dst)
+                if a_pos and b_pos:
+                    strict_pos.add(dst)
+                    nonzero_regs.add(dst)
+                if a_u01 and b_u01:
+                    unit_01.add(dst)
+                    clamped_c0.add(dst)
+                    bounded_exp.add(dst)
+            _invalidate_derived(dst)
+        elif fma_re.match(ln):
+            dst, a, b, c = fma_re.match(ln).groups()
+            a_fin = a in finite_regs or a in nonneg or a in active_pos or _is_finite_lit(a)
+            a_nn = a in nonneg or a in active_pos or _is_nonneg_lit(a)
+            b_nn = b in nonneg or b in active_pos or _is_nonneg_lit(b)
+            c_nn = c in nonneg or c in active_pos or _is_nonneg_lit(c)
+            a_pos = a in active_pos or _is_pos_lit(a)
+            b_pos = b in active_pos or _is_pos_lit(b)
+            c_pos = c in active_pos or _is_pos_lit(c)
+            a_nz = a in active_nz or _is_nz_lit(a)
+            _clear_dst(dst)
+            if a == b and a_fin and c_nn:
+                nonneg.add(dst)
+                finite_regs.add(dst)
+                if a_nz or c_pos:
+                    strict_pos.add(dst)
+                    nonzero_regs.add(dst)
+            elif a_nn and b_nn and c_nn:
+                nonneg.add(dst)
+                finite_regs.add(dst)
+                if (a_pos and b_pos) or c_pos:
+                    strict_pos.add(dst)
+                    nonzero_regs.add(dst)
+            _invalidate_derived(dst)
+        elif fma_neg_re.match(ln):
+            dst, a, b, c = fma_neg_re.match(ln).groups()
+            a_u01 = a in unit_01 or _is_unit01_lit(a)
+            b_nn = b in nonneg or b in active_pos or _is_nonneg_lit(b)
+            b_u01 = b in unit_01 or _is_unit01_lit(b)
+            _clear_dst(dst)
+            # fma(a, -b, b) = b * (1 - a)
+            if b == c and a_u01 and b_nn:
+                nonneg.add(dst)
+                finite_regs.add(dst)
+                if b_u01:
+                    unit_01.add(dst)
+                    clamped_c0.add(dst)
+                    bounded_exp.add(dst)
+            _invalidate_derived(dst)
+        elif add_neg0_re.match(ln):
+            dst, src_r = add_neg0_re.match(ln).groups()
+            _copy_props(dst, src_r)
+            _invalidate_derived(dst)
+        elif add_re.match(ln):
+            dst, a, b = add_re.match(ln).groups()
+            a_nn = a in nonneg or a in active_pos or _is_nonneg_lit(a)
+            b_nn = b in nonneg or b in active_pos or _is_nonneg_lit(b)
+            a_pos = a in active_pos or _is_pos_lit(a)
+            b_pos = b in active_pos or _is_pos_lit(b)
+            _clear_dst(dst)
+            if a_nn and b_nn:
+                nonneg.add(dst)
+                finite_regs.add(dst)
+                if a_pos or b_pos:
+                    strict_pos.add(dst)
+                    nonzero_regs.add(dst)
+            _invalidate_derived(dst)
+        elif one_minus_re.match(ln):
+            dst, a = one_minus_re.match(ln).groups()
+            was_u01 = a in unit_01
+            _clear_dst(dst)
+            if was_u01:
+                unit_01.add(dst)
+                clamped_c0.add(dst)
+                nonneg.add(dst)
+                finite_regs.add(dst)
+                bounded_exp.add(dst)
             _invalidate_derived(dst)
         else:
-            mfma = fma_sq_re.match(ln)
-            if mfma:
-                dst, a, b, c = mfma.groups()
-                if a == b and (c in nonneg or _is_nonneg_lit(c)):
+            mdef = _REG_DEF_RE.match(ln)
+            if mdef:
+                dst, rhs = mdef.groups()
+                rhs_s = rhs.strip()
+                if _has_outer_call(rhs_s, "saturate"):
+                    _clear_dst(dst)
+                    unit_01.add(dst)
+                    clamped_c0.add(dst)
                     nonneg.add(dst)
-                    if c in strict_pos or _is_pos_lit(c):
+                    finite_regs.add(dst)
+                    bounded_exp.add(dst)
+                elif "false ? fmin(" in rhs_s and fmax_simple_re.search(rhs_s):
+                    a, b = fmax_simple_re.search(rhs_s).groups()
+                    is_p = a in active_pos or b in active_pos or _is_pos_lit(a) or _is_pos_lit(b)
+                    is_n = a in nonneg or b in nonneg or _is_nonneg_lit(a) or _is_nonneg_lit(b)
+                    _clear_dst(dst)
+                    if is_p:
                         strict_pos.add(dst)
-                    else:
-                        strict_pos.discard(dst)
-                else:
-                    nonneg.discard(dst); strict_pos.discard(dst)
-                bounded_exp.discard(dst)
-                sqrt_of.pop(dst, None)
-                _invalidate_derived(dst)
-            else:
-                madd = add_re.match(ln)
-                if madd:
-                    dst, a, b = madd.groups()
-                    a_nn = (a in nonneg) or _is_nonneg_lit(a)
-                    b_nn = (b in nonneg) or _is_nonneg_lit(b)
+                        nonneg.add(dst)
+                        finite_regs.add(dst)
+                        nonzero_regs.add(dst)
+                    elif is_n:
+                        nonneg.add(dst)
+                        finite_regs.add(dst)
+                elif "true ? fmin(" in rhs_s and fmin_simple_re.search(rhs_s):
+                    a, b = fmin_simple_re.search(rhs_s).groups()
+                    a_pos = a in active_pos or _is_pos_lit(a)
+                    b_pos = b in active_pos or _is_pos_lit(b)
+                    a_nn = a in nonneg or a_pos or _is_nonneg_lit(a)
+                    b_nn = b in nonneg or b_pos or _is_nonneg_lit(b)
+                    ab_u01 = (a in unit_01 or _is_unit01_lit(a)) and (b in unit_01 or _is_unit01_lit(b))
+                    _clear_dst(dst)
                     if a_nn and b_nn:
                         nonneg.add(dst)
-                        if (a in strict_pos or _is_pos_lit(a)) or (b in strict_pos or _is_pos_lit(b)):
+                        finite_regs.add(dst)
+                        if a_pos and b_pos:
                             strict_pos.add(dst)
-                        else:
-                            strict_pos.discard(dst)
+                            nonzero_regs.add(dst)
+                        if ab_u01:
+                            unit_01.add(dst)
+                            clamped_c0.add(dst)
+                            bounded_exp.add(dst)
+                elif re.match(r"^as_u\((?:_latte_)?exp2\(", rhs_s):
+                    _clear_dst(dst)
+                    strict_pos.add(dst)
+                    nonneg.add(dst)
+                    finite_regs.add(dst)
+                    nonzero_regs.add(dst)
+                elif re.match(r"^as_u\((?:_latte_)?sqrt\(as_f\((r\d+)\)\)\);$", rhs_s):
+                    src_r = re.match(r"^as_u\((?:_latte_)?sqrt\(as_f\((r\d+)\)\)\);$", rhs_s).group(1)
+                    was_p = src_r in active_pos
+                    was_u = src_r in unit_01
+                    _clear_dst(dst)
+                    sqrt_of[dst] = src_r
+                    nonneg.add(dst)
+                    finite_regs.add(dst)
+                    if was_p:
+                        strict_pos.add(dst)
+                        nonzero_regs.add(dst)
+                    if was_u:
+                        unit_01.add(dst)
+                        clamped_c0.add(dst)
+                        bounded_exp.add(dst)
+                elif re.match(r"^as_u\((?:_latte_)?inversesqrt\(as_f\((r\d+)\)\)\);$", rhs_s):
+                    src_r = re.match(r"^as_u\((?:_latte_)?inversesqrt\(as_f\((r\d+)\)\)\);$", rhs_s).group(1)
+                    was_p = src_r in active_pos
+                    _clear_dst(dst)
+                    nonneg.add(dst)
+                    finite_regs.add(dst)
+                    if was_p:
+                        strict_pos.add(dst)
+                        nonzero_regs.add(dst)
+                elif re.match(r"^as_u\((?:_latte_rcp_pos\(as_f\((r\d+)\)\)|\(1\.0f\s*/\s*as_f\((r\d+)\)\))\);$", rhs_s):
+                    m_r = re.match(
+                        r"^as_u\((?:_latte_rcp_pos\(as_f\((r\d+)\)\)|\(1\.0f\s*/\s*as_f\((r\d+)\)\))\);$",
+                        rhs_s,
+                    )
+                    src_r = m_r.group(1) or m_r.group(2)
+                    was_p = ("_latte_rcp_pos" in rhs_s) or (src_r in active_pos)
+                    _clear_dst(dst)
+                    if was_p:
+                        strict_pos.add(dst)
+                        nonneg.add(dst)
+                        finite_regs.add(dst)
+                        nonzero_regs.add(dst)
                     else:
-                        nonneg.discard(dst); strict_pos.discard(dst)
-                    bounded_exp.discard(dst)
-                    sqrt_of.pop(dst, None)
-                    _invalidate_derived(dst)
-                else:
-                    mdef = _REG_DEF_RE.match(ln)
-                    if mdef:
-                        dst, rhs = mdef.groups()
-                        rhs_s = rhs.strip()
-                        # Track `rD = as_u(sqrt(as_f(rS)));`
-                        msqrt_d = re.match(r"^as_u\((?:_latte_)?sqrt\(as_f\((r\d+)\)\)\);$", rhs_s)
-                        if msqrt_d:
-                            sqrt_of[dst] = msqrt_d.group(1)
-                            nonneg.add(dst)
-                            strict_pos.discard(dst)
-                            bounded_exp.discard(dst)
-                        elif outer_sat_re.match(rhs_s):
-                            nonneg.add(dst)
-                            strict_pos.discard(dst)
-                            bounded_exp.add(dst)
-                            sqrt_of.pop(dst, None)
-                        elif outer_abs_re.match(rhs_s) or outer_clamp0_re.match(rhs_s) or outer_max0_re.match(rhs_s):
-                            nonneg.add(dst)
-                            strict_pos.discard(dst)
-                            bounded_exp.discard(dst)
-                            sqrt_of.pop(dst, None)
-                        elif _is_pos_lit(rhs_s.rstrip(";")):
-                            nonneg.add(dst)
+                        finite_regs.add(dst)
+                        nonzero_regs.add(dst)
+                elif re.match(r"^as_u\(_latte_rcp\(as_f\((r\d+)\)\)\);$", rhs_s):
+                    src_r = re.match(r"^as_u\(_latte_rcp\(as_f\((r\d+)\)\)\);$", rhs_s).group(1)
+                    was_nn = src_r in nonneg
+                    _clear_dst(dst)
+                    finite_regs.add(dst)
+                    if was_nn:
+                        nonneg.add(dst)
+                elif outer_abs_reg_re.match(rhs_s):
+                    src_abs = outer_abs_reg_re.match(rhs_s).group(1)
+                    was_fin = src_abs in finite_regs or src_abs in nonneg or src_abs in active_pos
+                    was_nz = src_abs in active_nz
+                    was_u = src_abs in unit_01
+                    _clear_dst(dst)
+                    if was_fin:
+                        nonneg.add(dst)
+                        finite_regs.add(dst)
+                        if was_nz:
                             strict_pos.add(dst)
-                            fval = _u32_to_f32(int(rhs_s.rstrip(";u"), 16))
-                            if -120.0 <= fval <= 120.0:
-                                bounded_exp.add(dst)
-                            else:
-                                bounded_exp.discard(dst)
-                            sqrt_of.pop(dst, None)
-                        elif _is_nonneg_lit(rhs_s.rstrip(";")):
-                            nonneg.add(dst)
-                            strict_pos.discard(dst)
+                            nonzero_regs.add(dst)
+                        if was_u:
+                            unit_01.add(dst)
+                            clamped_c0.add(dst)
                             bounded_exp.add(dst)
-                            sqrt_of.pop(dst, None)
-                        else:
-                            # Check `rD = as_u(as_f(rS))` copy
-                            mcopy = re.match(r"^as_u\(as_f\((r\d+)\)\);$", rhs_s)
-                            if mcopy:
-                                src_r = mcopy.group(1)
-                                if src_r in nonneg: nonneg.add(dst)
-                                else: nonneg.discard(dst)
-                                if src_r in strict_pos: strict_pos.add(dst)
-                                else: strict_pos.discard(dst)
-                                if src_r in bounded_exp: bounded_exp.add(dst)
-                                else: bounded_exp.discard(dst)
-                                if src_r in sqrt_of: sqrt_of[dst] = sqrt_of[src_r]
-                                else: sqrt_of.pop(dst, None)
-                            else:
-                                nonneg.discard(dst); strict_pos.discard(dst); bounded_exp.discard(dst)
-                                sqrt_of.pop(dst, None)
-                        _invalidate_derived(dst)
+                elif _is_pos_lit(rhs_s.rstrip(";")):
+                    _clear_dst(dst)
+                    strict_pos.add(dst)
+                    nonneg.add(dst)
+                    finite_regs.add(dst)
+                    nonzero_regs.add(dst)
+                    fval = _u32_to_f32(int(rhs_s.rstrip(";u"), 16))
+                    if -120.0 <= fval <= 120.0:
+                        bounded_exp.add(dst)
+                    if -65000.0 <= fval <= 65000.0:
+                        clamped_c0.add(dst)
+                    if 0.0 <= fval <= 1.0:
+                        unit_01.add(dst)
+                elif _is_nonneg_lit(rhs_s.rstrip(";")):
+                    _clear_dst(dst)
+                    nonneg.add(dst)
+                    finite_regs.add(dst)
+                    bounded_exp.add(dst)
+                    clamped_c0.add(dst)
+                    unit_01.add(dst)
+                elif _is_finite_lit(rhs_s.rstrip(";")):
+                    _clear_dst(dst)
+                    finite_regs.add(dst)
+                    if _is_nz_lit(rhs_s.rstrip(";")):
+                        nonzero_regs.add(dst)
+                    fval = _u32_to_f32(int(rhs_s.rstrip(";u"), 16))
+                    if -65000.0 <= fval <= 65000.0:
+                        clamped_c0.add(dst)
+                    if -120.0 <= fval <= 120.0:
+                        bounded_exp.add(dst)
+                elif re.match(r"^(?:as_u\(as_f\((r\d+)\)\)|(r\d+));$", rhs_s):
+                    mc = re.match(r"^(?:as_u\(as_f\((r\d+)\)\)|(r\d+));$", rhs_s)
+                    src_r = mc.group(1) or mc.group(2)
+                    _copy_props(dst, src_r)
+                else:
+                    _clear_dst(dst)
+                if dst != just_set_pred:
+                    _invalidate_derived(dst)
 
         out_lines.append(ln)
 
+    if stats_out is not None:
+        stats_out["rcp_pruned"] = rcp_pruned
+        stats_out["c0_san_skipped"] = c0_san_skipped
     return "\n".join(out_lines), pruned
+
+
+_VS_TEX2D_CALL_RE = re.compile(
+    r"\b(texture(?:Lod|Grad|Gather|Offset|LodOffset|GradOffset|GatherOffset)?)\s*\(\s*(t(\d+))\s*,"
+)
+
+
+def inject_vs_rscale_in_body(body: str, sampler_types: dict[str, str]) -> tuple[str, int]:
+    """Wrap 2D texture lookups in VS main() with `uvs(uv, rscale[slot + 1])` for DRS support.
+
+    Only wraps `sampler2D` lookups (`texture`, `textureLod`, `textureGrad`, `textureGather`,
+    and `*Offset` variants); leaves 1D/3D/Cube/Shadow, `texelFetch`, `textureSize`,
+    `textureQueryLevels`, and already-wrapped `uvs(...)` calls untouched.
+    """
+    samplers_2d = {t: int(t[1:]) for t, st in sampler_types.items() if st == "sampler2D"}
+    if not samplers_2d or "texture" not in body:
+        return body, 0
+
+    out: list[str] = []
+    pos = 0
+    n = len(body)
+    wrapped = 0
+    for m in _VS_TEX2D_CALL_RE.finditer(body):
+        if m.start() < pos:
+            continue
+        tname = m.group(2)
+        if tname not in samplers_2d:
+            continue
+        slot = samplers_2d[tname]
+        # Skip whitespace after comma before arg 2 (the vec2 UV expression)
+        arg_start = m.end()
+        while arg_start < n and body[arg_start] in " \t":
+            arg_start += 1
+        # Balanced parenthesis scan to end of arg 2 (top-level ',' or ')')
+        j = arg_start
+        depth = 0
+        while j < n:
+            ch = body[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch == "," and depth == 0:
+                break
+            j += 1
+        uv_raw = body[arg_start:j]
+        uv_expr = uv_raw.strip()
+        if not uv_expr or uv_expr.startswith(("uvs(", "uvs_rt(")):
+            continue
+        out.append(body[pos:arg_start])
+        out.append(f"uvs({uv_expr}, rscale[{slot + 1}])")
+        pos = j
+        wrapped += 1
+    if wrapped == 0:
+        return body, 0
+    out.append(body[pos:])
+    return "".join(out), wrapped
 
 
 def sanitize_glsl_stage(
@@ -2107,6 +2916,7 @@ def sanitize_glsl_stage(
     enable_opts: bool = True,
     dual_bind_cbuf: bool = False,
     shader_hash: str = "",
+    pcf_mode: str = "diag4_er",
 ) -> tuple[str, dict]:
     """Sanitize Maxwell GLSL 460 into CafeGLSL 1.0.0-rc1 compatible GLSL 420 core + R600 Opts 1-6."""
     opt_stats = {
@@ -2119,6 +2929,7 @@ def sanitize_glsl_stage(
         "gmr_vec_saved": 0,
         "discard_hoisted": False,
         "pcf_4tap": False,
+        "pcf_mode": "",
         "bokeh_12tap": False,
         "ssao_8tap": False,
         "nan_guards_pruned": 0,
@@ -2126,7 +2937,8 @@ def sanitize_glsl_stage(
     }
 
     # Pre-strip multi-line GMem atomic/write blocks BEFORE flatten_forward_dag_switch
-    # so `if (p == o) break;` inside GMCAS loops never blocks switch(pc) flattening!
+    # so `if (p == o) break;` inside GMCAS loops never blocks switch(pc) flattening,
+    # and pure GMW store blocks (`texture_pick`, `clear_geometry_culling`) drop cleanly!
     if "uint64_t ga =" in src:
         pre_lines = src.splitlines()
         cleaned = []
@@ -2134,14 +2946,21 @@ def sanitize_glsl_stage(
         while pi < len(pre_lines):
             pln = pre_lines[pi]
             pst = pln.strip()
-            if "uint64_t ga =" in pst and "bool ok =" not in pst:
+            if "uint64_t ga =" in pst:
                 depth = pln.count("{") - pln.count("}")
-                pi += 1
-                while pi < len(pre_lines) and depth > 0:
-                    depth += pre_lines[pi].count("{") - pre_lines[pi].count("}")
-                    pi += 1
-                cleaned.append("    /* gmem atomic/write lowered on Latte */")
-                continue
+                pj = pi + 1
+                while pj < len(pre_lines) and depth > 0:
+                    depth += pre_lines[pj].count("{") - pre_lines[pj].count("}")
+                    pj += 1
+                block_txt = "\n".join(pre_lines[pi:pj])
+                is_gmem_write_blk = ("bool ok =" not in pst) or (
+                    any(op in block_txt for op in ("GMW(", "GMAND(", "GMOR(", "GMCAS("))
+                    and "GMR(" not in block_txt
+                )
+                if is_gmem_write_blk:
+                    cleaned.append("    /* gmem atomic/write lowered on Latte */")
+                    pi = pj
+                    continue
             cleaned.append(pln)
             pi += 1
         src = "\n".join(cleaned)
@@ -2172,10 +2991,12 @@ def sanitize_glsl_stage(
         opt_stats["cb1_folded"] = cb1_folds
         opt_stats["cb1_dropped"] = (cb1_folds > 0 and not cb1_still_needed)
 
-    # Opt 5: 4-tap rotated diamond PCF shadow filter (on exact 9-tap 1/9 shadow averages)
+    # Opt 5: 4-tap diamond/rotated PCF shadow filter (on exact 9-tap 1/9 shadow averages)
     if enable_opts and stage == "fs" and shadow_samplers and main_part:
-        main_part, pcf_ok = optimize_9tap_shadow_pcf(main_part, shadow_samplers)
+        main_part, pcf_ok = optimize_9tap_shadow_pcf(main_part, shadow_samplers, pcf_mode=pcf_mode)
         opt_stats["pcf_4tap"] = pcf_ok
+        if pcf_ok:
+            opt_stats["pcf_mode"] = pcf_mode
 
     # Opt 5b/5c: Hash-targeted tap decimation for heaviest post-FX shaders (20-tap bokeh -> 12-tap, 12-tap SSAO -> 8-tap)
     if enable_opts and stage == "fs" and shader_hash and main_part:
@@ -2190,6 +3011,25 @@ def sanitize_glsl_stage(
         main_part, uvs_strip, uvs_rt = optimize_uvs_and_ipa_in_body(main_part, sampler_types)
         opt_stats["uvs_stripped"] = uvs_strip
         opt_stats["uvs_rt_simplified"] = uvs_rt
+
+    # Bug #2 fix: Inject VS RScale (`uniform RScale { vec4 rscale[17]; };` + `uvs(uv, rscale[slot + 1])`)
+    # for vertex-shader 2D texture lookups (e.g., Bell_Twinkle depth-flare VS under DRS).
+    if stage == "vs" and main_part and sampler_types:
+        main_part, vs_rscale_wrapped = inject_vs_rscale_in_body(main_part, sampler_types)
+        opt_stats["vs_rscale_wrapped"] = vs_rscale_wrapped
+        if vs_rscale_wrapped > 0 and "uniform RScale" not in pre_part:
+            rs_decl = "layout(std140, set = 0, binding = 18) uniform RScale { vec4 rscale[17]; };\n"
+            if "vec2 uvs(" not in pre_part:
+                rs_decl = "vec2 uvs(vec2 uv, vec4 s) { return uv; }\n" + rs_decl
+            m_first_tex = re.search(
+                r"^layout\(set\s*=\s*\d+,\s*binding\s*=\s*\d+\)\s*uniform\s+\w+\s+t\d+;",
+                pre_part,
+                re.M,
+            )
+            if m_first_tex:
+                pre_part = pre_part[: m_first_tex.start()] + rs_decl + pre_part[m_first_tex.start() :]
+            else:
+                pre_part = pre_part + ("\n" if pre_part and not pre_part.endswith("\n") else "") + rs_decl
 
     # Pre-scan body for dynamically indexed cbufs (cbr(cbK, ...)) to route via usampler2D texelFetch
     # (prevents R700 GPU hang from CafeGLSL VFETCH RID:128..159 on dynamic UBO loads).
@@ -2224,10 +3064,63 @@ def sanitize_glsl_stage(
         main_part, gmr_saved = vectorize_gmr_in_body(main_part)
         opt_stats["gmr_vec_saved"] = gmr_saved
 
-    # Opt 6: Prune redundant _latte_* NaN guards on provably non-negative / strictly-positive inputs
+    # Lower Maxwell FS quad-derivative pattern (subgroupShuffleXor + fswzadd -> GLSL 420 dFdx/dFdy)
+    # Used by BAHS shaders such as agl_technique_pfx/vdm and agl_technique_proc/ocean_caustics.
+    if stage == "fs" and "subgroupShuffleXor(" in main_part and "fswzadd(" in main_part:
+        _shfl_re = re.compile(r"^(\s*)(r\d+)\s*=\s*subgroupShuffleXor\((r\d+),\s*uint\(([12])u\)\);$")
+        _fswz_re = re.compile(
+            r"fswzadd\(as_f\((r\d+)\),\s*as_f\((r\d+)\),\s*(0x(?:99|66|a5|5a))u,\s*gl_SubgroupInvocationID\)"
+        )
+        _shfl_lines = main_part.splitlines()
+        _shfl_all_ok = True
+        for _sl in _shfl_lines:
+            if "subgroupShuffleXor(" in _sl and not _shfl_re.match(_sl):
+                _shfl_all_ok = False
+                break
+        if _shfl_all_ok:
+            _new_sl = []
+            for _sl in _shfl_lines:
+                _m = _shfl_re.match(_sl)
+                if _m:
+                    _ind, _rd, _rs, _xor = _m.groups()
+                    _df = "dFdx" if _xor == "1" else "dFdy"
+                    _new_sl.append(f"{_ind}{_rd} = as_u({_df}(as_f({_rs})));")
+                    continue
+                if "fswzadd(" in _sl:
+                    def _repl_fswz(m):
+                        _rd, _rs, _swz = m.groups()
+                        if _swz in ("0x99", "0xa5"):
+                            return f"(-as_f({_rd}))"
+                        return f"(as_f({_rd}))"
+                    _sl = _fswz_re.sub(_repl_fswz, _sl)
+                _new_sl.append(_sl)
+            main_part = "\n".join(_new_sl)
+
+    # Opt 6: Prune unnecessary NaN/Inf guards on provably-safe expressions (restores clean Latte ALU codegen)
+    opt6_ran = False
     if enable_opts and main_part:
-        main_part, nan_pruned = prune_latte_nan_guards_in_body(main_part)
+        has_c0_write = bool(re.search(r"\bc0\[[012]\]\s*=", main_part))
+        omap_has_c0 = (meta.get("omap_target", 0xF) & 0xF) != 0
+        has_non2d_sampler = any(st != "sampler2D" for st in sampler_types.values())
+        is_ui_2d_shader = (
+            len(sampler_types) <= 2
+            and not has_non2d_sampler
+            and len(main_part.splitlines()) < 80
+        )
+        skip_sanitize_c0 = (stage == "fs") and (not has_c0_write or not omap_has_c0 or is_ui_2d_shader)
+        main_part, nan_pruned = prune_latte_nan_guards_in_body(
+            main_part,
+            stage=stage,
+            shader_hash=shader_hash,
+            skip_sanitize_c0=skip_sanitize_c0,
+            stats_out=opt_stats,
+        )
         opt_stats["nan_guards_pruned"] = nan_pruned
+        opt6_ran = True
+    else:
+        opt_stats["nan_guards_pruned"] = 0
+        opt_stats["rcp_pruned"] = 0
+        opt_stats["c0_san_skipped"] = 0
 
     # Reassemble src for line-by-line GLSL 420 sanitization
     rscale_still_needed = ("rscale[" in main_part)
@@ -2271,25 +3164,19 @@ def sanitize_glsl_stage(
             i += 1
             continue
 
-        # 2. Replace clz/popcount in prelude with R600-safe polyfills, and simplify R600 HW-native helpers
-        if enable_opts and not in_main:
-            if stripped.startswith("float saturate(float x)"):
-                out_lines.append("float saturate(float x) { return clamp(x, 0.0f, 1.0f); }")
-                i += 1
-                continue
-            if stripped.startswith("float fmin(float a, float b)"):
-                out_lines.append("float fmin(float a, float b) { return min(a, b); }")
-                i += 1
-                continue
-            if stripped.startswith("float fmax(float a, float b)"):
-                out_lines.append("float fmax(float a, float b) { return max(a, b); }")
-                i += 1
-                continue
+        # 2. Preserve isnan-safe saturate/fmin/fmax/uvs helpers (Audit 6a: per-axis s.x/s.y < 0.999f bypass
+        # works cleanly with both s.zw=1.0 and s.zw=1e6 at 100% DRS without clamping tiled gl_FragCoord UVs!)
+        if not in_main:
             if stripped.startswith("vec2 uvs(vec2 uv, vec4 s)"):
                 out_lines.append(
-                    "vec2 uvs(vec2 uv, vec4 s) { return (s.z == 1.0f && s.w == 1.0f) ? uv : min(uv * s.xy, s.zw); }"
+                    "vec2 uvs(vec2 uv, vec4 s) { vec2 u = mix(uv, vec2(0.0f), isnan(uv)); "
+                    "return vec2(s.x < 0.999f ? min(u.x * s.x, s.z) : u.x, s.y < 0.999f ? min(u.y * s.y, s.w) : u.y); }"
                 )
-                out_lines.append("vec2 uvs_rt(vec2 uv, vec4 s) { return min(uv * s.xy, s.zw); }")
+                if enable_opts:
+                    out_lines.append(
+                        "vec2 uvs_rt(vec2 uv, vec4 s) { vec2 u = mix(uv, vec2(0.0f), isnan(uv)); "
+                        "return vec2(s.x < 0.999f ? min(u.x * s.x, s.z) : u.x, s.y < 0.999f ? min(u.y * s.y, s.w) : u.y); }"
+                    )
                 i += 1
                 continue
 
@@ -2366,6 +3253,8 @@ def sanitize_glsl_stage(
             if enable_opts and not rscale_still_needed:
                 i += 1
                 continue
+            if stage == "vs" and next_ubo >= 14:
+                raise RuntimeError(f"VS RScale UBO overflow (next_ubo={next_ubo} >= 14) for {shader_hash}")
             rscale_bind = next_ubo
             next_ubo += 1
             out_lines.append(f"layout(std140, binding = {rscale_bind}) uniform RScale {{ vec4 rscale[{m_rs.group(1)}]; }};")
@@ -2374,20 +3263,30 @@ def sanitize_glsl_stage(
 
         # 6. Lower GMem SSBO -> usampler2D texelFetch (avoids R700 UBO VFETCH RID:128..159 hang)
         if "buffer GMem {" in stripped:
-            tb = next_aux_tex
-            next_aux_tex += 1
-            gmem_bind = SHADER_PAK_BIND_TEX_FLAG | tb
-            out_lines.append(f"layout(binding = {tb}) uniform usampler2D gmem_tex;")
-            out_lines.append(
-                "uvec4 _gml(uint q) { return texelFetch(gmem_tex, ivec2(int(q & 255u), int((q >> 8u) & 255u)), 0); }"
-            )
-            out_lines.append(
-                "uint _gmr(uint i) { uvec4 v = _gml(i >> 2u); return v[i & 3u]; }"
-            )
+            if "GMR(" in main_part or "_gml(" in main_part:
+                tb = next_aux_tex
+                next_aux_tex += 1
+                gmem_bind = SHADER_PAK_BIND_TEX_FLAG | tb
+                out_lines.append(f"layout(binding = {tb}) uniform usampler2D gmem_tex;")
+                out_lines.append(
+                    "uvec4 _gml(uint q) { return texelFetch(gmem_tex, ivec2(int(q & 255u), int((q >> 8u) & 255u)), 0); }"
+                )
+                out_lines.append(
+                    "uint _gmr(uint i) { uvec4 v = _gml(i >> 2u); return v[i & 3u]; }"
+                )
             i += 1
             continue
         if stripped == "#define GMR(i) gmem_.w[i]":
-            out_lines.append("#define GMR(i) _gmr(i)")
+            if "GMR(" in main_part or "_gml(" in main_part:
+                out_lines.append("#define GMR(i) _gmr(i)")
+            i += 1
+            continue
+        if (
+            stripped.startswith("#define GMW(")
+            or stripped.startswith("#define GMAND(")
+            or stripped.startswith("#define GMOR(")
+            or stripped.startswith("#define GMCAS(")
+        ):
             i += 1
             continue
 
@@ -2447,15 +3346,22 @@ def sanitize_glsl_stage(
                 continue
 
             # Strip multi-line GMem atomic/write blocks ({ uint64_t ga = ... GMCAS/GMW ... })
-            # Latte R700 PS has no global-memory SSBO atomics; these are debug/feedback counters.
-            if "uint64_t ga =" in stripped and "bool ok =" not in stripped:
+            # Latte R700 PS/VS has no global-memory SSBO writes/atomics; these are debug/feedback counters.
+            if "uint64_t ga =" in stripped:
                 depth = line.count("{") - line.count("}")
-                i += 1
-                while i < len(lines) and depth > 0:
-                    depth += lines[i].count("{") - lines[i].count("}")
-                    i += 1
-                out_lines.append("    /* gmem atomic/write lowered on Latte */")
-                continue
+                j = i + 1
+                while j < len(lines) and depth > 0:
+                    depth += lines[j].count("{") - lines[j].count("}")
+                    j += 1
+                block_txt = "\n".join(lines[i:j])
+                is_gmem_write_blk = ("bool ok =" not in stripped) or (
+                    any(op in block_txt for op in ("GMW(", "GMAND(", "GMOR(", "GMCAS("))
+                    and "GMR(" not in block_txt
+                )
+                if is_gmem_write_blk:
+                    out_lines.append("    /* gmem atomic/write lowered on Latte */")
+                    i = j
+                    continue
 
             # Lower GL_KHR_shader_subgroup_ballot idioms to GLSL 420 core
             if "subgroup" in line:
@@ -2474,31 +3380,31 @@ def sanitize_glsl_stage(
                     if k not in dual_bound_cbufs and f"cb{k}[" in line:
                         line = replace_bracket_reads(line, f"cb{k}", f"_cbl_cb{k}")
 
-            # Simplify Maxwell FMNMX ternary wrapper `(true ? fmin(A, B) : fmax(A, B))` -> `min(A, B)`
-            if enable_opts and "fmin(" in line and "fmax(" in line:
-                line = re.sub(
-                    r"\(true \? fmin\(([^:]+)\) : fmax\(\1\)\)",
-                    r"min(\1)",
-                    line,
-                )
-                line = re.sub(
-                    r"\(false \? fmin\(([^:]+)\) : fmax\(\1\)\)",
-                    r"max(\1)",
-                    line,
-                )
+            # Preserve isnan-safe fmin/fmax wrappers (do not strip to bare min/max)
 
             # Lower uint64_t / int64_t idioms
             line = lower_int64_line(line)
 
             # TeraScale 2 / Latte R700 NaN/Inf guards & ceil rewrite
-            # (When enable_opts=True, Opt 6 already selectively guarded sqrt/inversesqrt/log2/exp2/ceil!)
-            if not enable_opts:
-                line = re.sub(r"\btextureQueryLevels\(t(\d+)\)", r"_latte_tex_levels(tsize\1(0))", line)
+            line = re.sub(r"\btextureQueryLevels\(t(\d+)\)", r"_latte_tex_levels(tsize\1(0))", line)
+            if not opt6_ran:
                 line = re.sub(r"\blog2\(", "_latte_log2(", line)
                 line = re.sub(r"\bsqrt\(", "_latte_sqrt(", line)
                 line = re.sub(r"\binversesqrt\(", "_latte_inversesqrt(", line)
                 line = re.sub(r"\bexp2\(", "_latte_exp2(", line)
-                line = re.sub(r"\bceil\(", "_latte_ceil(", line)
+            line = re.sub(r"\bceil\(", "_latte_ceil(", line)
+            # RC-2: Fallback when Opt 6 is disabled (`--no-opts`): guard all 1.0f / as_f(rN) and c0[0..2].
+            # When Opt 6 ran, smart `_latte_rcp` & `_latte_sanitize_c0` pruning was already applied above.
+            if stage == "fs" and not opt6_ran:
+                if shader_hash in ("3dc339fef00c261e", "7b606b8b6e9c2b48", "b661f2729af2466b"):
+                    line = re.sub(r"\(1\.0f\s*/\s*as_f\((r\d+)\)\)", r"_latte_rcp_pos(as_f(\1))", line)
+                else:
+                    line = re.sub(r"\(1\.0f\s*/\s*as_f\((r\d+)\)\)", r"_latte_rcp(as_f(\1))", line)
+                line = re.sub(
+                    r"^(\s*c0\[[012]\]\s*=\s*)(.+);$",
+                    r"\1_latte_sanitize_c0(\2);",
+                    line,
+                )
 
             # Rewrite exact depth == 1.0f comparison to >= 0.9999f when comparing gl_FragDepth / depth
             if "gl_FragDepth" in line or "gl_FragCoord.z" in line:
@@ -2630,6 +3536,7 @@ def compile_one_pair(task: dict) -> dict:
         dual_bind_cbuf=dual_bind,
         shader_hash=task["fs_hash"],
     )
+    vs_clean_orig = vs_clean
     vs_clean, ps_clean = match_vs_ps_interface(vs_clean, vs_refl, ps_clean, ps_refl)
 
     out_dir = Path(task["pair_out_dir"])
@@ -2694,6 +3601,57 @@ def compile_one_pair(task: dict) -> dict:
     patched_gsh, audit_rep = audit_and_patch_gsh(raw_gsh, disasm=disasm, patch=True)
     if patched_gsh != raw_gsh:
         gsh_path.write_bytes(patched_gsh)
+
+    # <=32-GPR 6-wave occupancy pass: if a 4-tap PCF fragment shader sits above the R600 32-GPR
+    # wave-occupancy cliff (e.g. 33..38 GPRs), try alternate 4-tap diamond scheduling variants
+    # ("diag4", "card4_er", "card4") and keep the lowest-GPR audited result (stopping as soon as <=32).
+    if (
+        enable_opts
+        and audit_rep["ok"]
+        and audit_rep["ps_gprs"] > 32
+        and ps_refl.get("opt_stats", {}).get("pcf_4tap")
+    ):
+        tmp_vs = out_dir / f"{pair_id}.occ.vert"
+        tmp_ps = out_dir / f"{pair_id}.occ.frag"
+        tmp_gsh = out_dir / f"{pair_id}.occ.gsh"
+        try:
+            for alt_mode in ("diag4", "card4_er", "card4"):
+                alt_ps, alt_refl = sanitize_glsl_stage(
+                    ps_raw,
+                    "fs",
+                    task["ps_meta"],
+                    cb1_bytes=task.get("ps_cb1_bytes"),
+                    enable_opts=enable_opts,
+                    dual_bind_cbuf=dual_bind,
+                    shader_hash=task["fs_hash"],
+                    pcf_mode=alt_mode,
+                )
+                alt_vs_m, alt_ps_m = match_vs_ps_interface(vs_clean_orig, vs_refl, alt_ps, alt_refl)
+                tmp_vs.write_text(alt_vs_m)
+                tmp_ps.write_text(alt_ps_m)
+                if tmp_gsh.exists():
+                    tmp_gsh.unlink()
+                try:
+                    alt_res = run_cafeglsl(tmp_vs, tmp_ps, tmp_gsh)
+                except subprocess.TimeoutExpired:
+                    continue
+                if alt_res.returncode != 0 or not tmp_gsh.exists():
+                    continue
+                alt_disasm = (alt_res.stdout or "") + "\n" + (alt_res.stderr or "")
+                alt_patched, alt_rep = audit_and_patch_gsh(tmp_gsh.read_bytes(), disasm=alt_disasm, patch=True)
+                if alt_rep["ok"] and alt_rep["ps_gprs"] < audit_rep["ps_gprs"]:
+                    patched_gsh = alt_patched
+                    audit_rep = alt_rep
+                    ps_refl = alt_refl
+                    vs_path.write_text(alt_vs_m)
+                    ps_path.write_text(alt_ps_m)
+                    gsh_path.write_bytes(patched_gsh)
+                    if audit_rep["ps_gprs"] <= 32:
+                        break
+        finally:
+            for tp in (tmp_vs, tmp_ps, tmp_gsh):
+                if tp.exists():
+                    tp.unlink()
 
     if not audit_rep["ok"]:
         return {
@@ -2815,6 +3773,101 @@ def _scan_bnsh_pairs_in_buf(d: bytes) -> list[tuple[str, str]]:
     return pairs
 
 
+def _scan_bahs_pairs_in_buf(d: bytes) -> list[tuple[str, str]]:
+    """Extract exact Nintendo agl BAHS v9 (.sharcb) program variation (vs_hash, fs_hash) pairs."""
+    pairs: list[tuple[str, str]] = []
+    pos = 0
+    n = len(d)
+    while True:
+        b = d.find(b"BAHS", pos)
+        if b < 0:
+            break
+        pos = b + 4
+        if b + 0x1158 > n:
+            continue
+        ver, fsz, _plat, _unk10, _data_off, gpu_sz, gpu_off = struct.unpack_from("<7I", d, b + 4)
+        if ver != 9 or fsz < 0x1158 or b + fsz > n:
+            continue
+        if gpu_off < 0x1158 or gpu_off > fsz or gpu_sz > fsz - gpu_off:
+            continue
+
+        sec_off = 0x1150
+        sec_sz, sec_cnt = struct.unpack_from("<II", d, b + sec_off)
+        if sec_sz < 8 or sec_off + sec_sz > gpu_off:
+            continue
+
+        sec_end = sec_off + sec_sz
+        cur = sec_off + 8
+        bin_entries: list[tuple[int, str | None]] = []
+        valid_bins = True
+        for _ in range(sec_cnt):
+            if cur + 0x20 > sec_end:
+                valid_bins = False
+                break
+            ent_sz, stage = struct.unpack_from("<II", d, b + cur)
+            if ent_sz < 0x20 or cur + ent_sz > sec_end:
+                valid_bins = False
+                break
+            gpu_rel, unk_hi, _ctl_sz, ctl_off = struct.unpack_from("<IIIi", d, b + cur + 0x10)
+            ctl_abs = cur + 0x10 + ctl_off
+            h: str | None = None
+            if (
+                unk_hi == 0
+                and 0 <= ctl_abs
+                and ctl_abs + 0x704 <= fsz
+                and struct.unpack_from("<I", d, b + ctl_abs)[0] == 0x98761234
+            ):
+                cs, coff = struct.unpack_from("<II", d, b + ctl_abs + 0x6FC)
+                if coff > 0 and gpu_rel + coff + cs <= gpu_sz:
+                    abs_p = b + gpu_off + gpu_rel
+                    h = _fnv1a64_hex(d[abs_p : abs_p + coff + cs])
+            bin_entries.append((stage, h))
+            cur += ent_sz
+
+        if not valid_bins or len(bin_entries) != sec_cnt:
+            continue
+
+        pcur = sec_off + sec_sz
+        if pcur + 8 > gpu_off:
+            continue
+        psz, pcnt = struct.unpack_from("<II", d, b + pcur)
+        if psz < 8 or pcur + psz > gpu_off:
+            continue
+        ecur = pcur + 8
+        pend = pcur + psz
+        progs: list[tuple[int, int]] = []
+        for _ in range(pcnt):
+            if ecur + 16 > pend:
+                break
+            esize, _name_len, stage_mask, base_idx = struct.unpack_from("<IIII", d, b + ecur)
+            if esize < 16 or ecur + esize > pend:
+                break
+            progs.append((stage_mask, base_idx))
+            ecur += esize
+
+        for i, (stage_mask, base_idx) in enumerate(progs):
+            next_base = progs[i + 1][1] if i + 1 < len(progs) else sec_cnt
+            n_stages = stage_mask.bit_count()
+            if n_stages <= 0 or next_base < base_idx or (next_base - base_idx) % n_stages != 0:
+                continue
+            n_vars = (next_base - base_idx) // n_stages
+            for v in range(n_vars):
+                vs_h: str | None = None
+                fs_h: str | None = None
+                base = base_idx + v * n_stages
+                for k in range(n_stages):
+                    st, h = bin_entries[base + k]
+                    if st == 0 and h is not None:
+                        vs_h = h
+                    elif st == 1 and h is not None:
+                        fs_h = h
+                if vs_h is not None and fs_h is not None:
+                    pairs.append((vs_h, fs_h))
+
+        pos = b + fsz
+    return pairs
+
+
 def _decompress_bnsh_container(raw: bytes, zstd_dctx=None) -> bytes:
     """Decompress Yaz0 (.szs), WLZ4 (Wii U RomFS .zs), or Zstd (Switch RomFS .zs) containers."""
     if len(raw) < 8:
@@ -2918,6 +3971,9 @@ def discover_extra_bnsh_pairs(
         apkg = romfs_dir / "Shader" / "apkg.Nin_NX_NVN.release.szs"
         if apkg.is_file():
             sources.append(("Shader/apkg", apkg))
+        park_proc = romfs_dir / "Shader" / "Park_Proc.Nin_NX_NVN.release.szs"
+        if park_proc.is_file():
+            sources.append(("Shader/Park_Proc", park_proc))
         if scope in ("boot_ui_idr", "all"):
             idr = romfs_dir / "Effect" / "Park_Idr.Nin_NX_NVN.szs"
             if idr.is_file():
@@ -2932,14 +3988,20 @@ def discover_extra_bnsh_pairs(
     found: dict[tuple[str, str], str] = {}
 
     def _record_buf(label: str, buf: bytes) -> None:
-        if b"BNSH\x00\x00\x00\x00" not in buf:
-            return
-        for vh, fh in _scan_bnsh_pairs_in_buf(buf):
-            if (vh, fh) in existing_pairs or (vh, fh) in found:
-                continue
-            if (vh, "vs") not in by_hash_stage or (fh, "fs") not in by_hash_stage:
-                continue
-            found[(vh, fh)] = label
+        if b"BNSH\x00\x00\x00\x00" in buf:
+            for vh, fh in _scan_bnsh_pairs_in_buf(buf):
+                if (vh, fh) in existing_pairs or (vh, fh) in found:
+                    continue
+                if (vh, "vs") not in by_hash_stage or (fh, "fs") not in by_hash_stage:
+                    continue
+                found[(vh, fh)] = label
+        if b"BAHS" in buf:
+            for vh, fh in _scan_bahs_pairs_in_buf(buf):
+                if (vh, fh) in existing_pairs or (vh, fh) in found:
+                    continue
+                if (vh, "vs") not in by_hash_stage or (fh, "fs") not in by_hash_stage:
+                    continue
+                found[(vh, fh)] = label
 
     for label, buf in mem_sources:
         _record_buf(label, buf)
@@ -3032,6 +4094,101 @@ def _compute_entry_flags(c: dict) -> int:
     return flags
 
 
+def pack_shader_pak_entry(c: dict, gsh_off: int, gsh_sz: int) -> bytes:
+    """Pack one 160-byte big-endian ShaderPakEntry matching runtime/include/shader_pak.h."""
+    vs_m = c["vs_meta"]
+    ps_m = c["ps_meta"]
+    vs_r = c["vs_refl"]
+    ps_r = c["ps_refl"]
+    aud = c["audit"]
+    flags = _compute_entry_flags(c)
+
+    fs_tex_handles = [0] * 16
+    for t in ps_m.get("textures", [])[:16]:
+        fs_tex_handles[t["slot"]] = min(int(t["handle_offset"]), 0xFFFF)
+
+    # Pack VS RScale binding (0 = NONE, 1..14 = GX2 VS UBO binding + 1) with collision guard
+    vs_rs = int(vs_r.get("rscale_bind", SHADER_PAK_BIND_NONE))
+    if vs_rs != SHADER_PAK_BIND_NONE:
+        assert 0 <= vs_rs < 14, f"VS {c['vs_hash']} rscale_bind={vs_rs} out of range (0..13)"
+        used_vs_ubos = {
+            b for b in vs_r["cbuf_map"] if b != SHADER_PAK_BIND_NONE and not (b & SHADER_PAK_BIND_TEX_FLAG)
+        }
+        assert vs_rs not in used_vs_ubos, (
+            f"VS {c['vs_hash']} rscale_bind={vs_rs} collides with vs_cbuf_map {sorted(used_vs_ubos)}"
+        )
+        vs_rscale_bind_plus1 = vs_rs + 1
+    else:
+        vs_rscale_bind_plus1 = 0
+
+    # Pack VS NVN texture slot mapping into vs_tex_slot_plus1[3] (0 = identity, 1..32 = slot + 1).
+    # For >3 VS textures without VS RScale (e.g. agl_common/debug_sh_volume_vtx with 4x 3D textures),
+    # index vs_tex_map directly by NVN slot (0..15) with identity vs_tex_slot_plus1=[0,0,0], which
+    # gx2_shaders.c:753-775 decodes with exact NVN slot -> GX2 sampler unit bindings.
+    vs_texs = vs_m.get("textures", [])
+    vs_tex_map_packed = list(vs_r["tex_map"])
+    vs_tex_slot_plus1 = [0, 0, 0]
+    if len(vs_texs) <= 3:
+        for t in vs_texs:
+            tslot = int(t["slot"])
+            assert 0 <= tslot < 3, f"VS {c['vs_hash']} texture slot {tslot} >= 3"
+            hoff = int(t.get("handle_offset", 0))
+            if hoff >= 0x20:
+                nvn_slot = (hoff - 0x20) >> 3
+                assert 0 <= nvn_slot < 32, f"VS {c['vs_hash']} NVN slot {nvn_slot} (hoff=0x{hoff:x}) >= 32"
+                vs_tex_slot_plus1[tslot] = nvn_slot + 1
+    else:
+        assert vs_rscale_bind_plus1 == 0, (
+            f"VS {c['vs_hash']} has {len(vs_texs)} textures (>3) AND VS rscale_bind={vs_rs}"
+        )
+        vs_tex_map_packed = [SHADER_PAK_BIND_NONE] * 16
+        for t in vs_texs:
+            tslot = int(t["slot"])
+            assert 0 <= tslot < 16, f"VS {c['vs_hash']} texture slot {tslot} >= 16"
+            unit = vs_r["tex_map"][tslot]
+            if unit == SHADER_PAK_BIND_NONE:
+                continue
+            hoff = int(t.get("handle_offset", 0))
+            nvn_slot = ((hoff - 0x20) >> 3) if hoff >= 0x20 else tslot
+            assert 0 <= nvn_slot < 16, f"VS {c['vs_hash']} NVN slot {nvn_slot} (hoff=0x{hoff:x}) >= 16"
+            assert vs_tex_map_packed[nvn_slot] == SHADER_PAK_BIND_NONE, (
+                f"VS {c['vs_hash']} duplicate NVN slot {nvn_slot}"
+            )
+            vs_tex_map_packed[nvn_slot] = unit
+
+    # Pack 160-byte ShaderPakEntry (big-endian)
+    ent = struct.pack(
+        ">QQIIIIIIIBBBBBBBBI18B18B16B16BB3B16H",
+        int(c["vs_hash"], 16),
+        int(c["fs_hash"], 16),
+        gsh_off,
+        gsh_sz,
+        flags,
+        vs_m.get("in_attr_mask", 0),
+        vs_m.get("cbuf_mask", 0),
+        ps_m.get("cbuf_mask", 0),
+        ps_m.get("omap_target", 0),
+        min(vs_r["tex_count"], 16),
+        min(ps_r["tex_count"], 16),
+        vs_r["gmem_bind"],
+        ps_r["rscale_bind"],
+        min(aud["vs_gprs"], 255),
+        min(aud["vs_stack"], 255),
+        min(aud["ps_gprs"], 255),
+        min(aud["ps_stack"], 255),
+        vs_m.get("ssbo_read", 0),
+        *vs_r["cbuf_map"],
+        *ps_r["cbuf_map"],
+        *vs_tex_map_packed,
+        *ps_r["tex_map"],
+        vs_rscale_bind_plus1,
+        *vs_tex_slot_plus1,
+        *fs_tex_handles,
+    )
+    assert len(ent) == SHADER_PAK_ENTRY_SIZE, f"entry len {len(ent)} != {SHADER_PAK_ENTRY_SIZE}"
+    return ent
+
+
 def write_shader_pak(compiled: list[dict], pak_path: Path) -> int:
     """Pack all verified GFD (.gsh) binaries + reflection entries into big-endian wiiu_shaders.pak."""
     # Sort strictly by packed (vs_hash, fs_hash, flags) for deterministic binary search on Wii U
@@ -3058,47 +4215,7 @@ def write_shader_pak(compiled: list[dict], pak_path: Path) -> int:
             payload_blobs.append(b"\x00" * pad)
         cursor += gsh_sz + pad
 
-        vs_m = c["vs_meta"]
-        ps_m = c["ps_meta"]
-        vs_r = c["vs_refl"]
-        ps_r = c["ps_refl"]
-        aud = c["audit"]
-        flags = _compute_entry_flags(c)
-
-        fs_tex_handles = [0] * 16
-        for t in ps_m.get("textures", [])[:16]:
-            fs_tex_handles[t["slot"]] = min(int(t["handle_offset"]), 0xFFFF)
-
-        # Pack 160-byte ShaderPakEntry (big-endian)
-        ent = struct.pack(
-            ">QQIIIIIIIBBBBBBBBI18B18B16B16BI16H",
-            int(c["vs_hash"], 16),
-            int(c["fs_hash"], 16),
-            gsh_off,
-            gsh_sz,
-            flags,
-            vs_m.get("in_attr_mask", 0),
-            vs_m.get("cbuf_mask", 0),
-            ps_m.get("cbuf_mask", 0),
-            ps_m.get("omap_target", 0),
-            min(vs_r["tex_count"], 16),
-            min(ps_r["tex_count"], 16),
-            vs_r["gmem_bind"],
-            ps_r["rscale_bind"],
-            min(aud["vs_gprs"], 255),
-            min(aud["vs_stack"], 255),
-            min(aud["ps_gprs"], 255),
-            min(aud["ps_stack"], 255),
-            vs_m.get("ssbo_read", 0),
-            *vs_r["cbuf_map"],
-            *ps_r["cbuf_map"],
-            *vs_r["tex_map"],
-            *ps_r["tex_map"],
-            0,  # reserved
-            *fs_tex_handles,
-        )
-        assert len(ent) == SHADER_PAK_ENTRY_SIZE, f"entry len {len(ent)} != {SHADER_PAK_ENTRY_SIZE}"
-        entries_bytes.extend(ent)
+        entries_bytes.extend(pack_shader_pak_entry(c, gsh_off, gsh_sz))
 
     total_size = cursor
     hdr = struct.pack(

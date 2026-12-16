@@ -429,6 +429,26 @@ static inline uint32_t vcall_get_f0(Cpu *c, uint32_t obj) {
     return (uint32_t)c->x[0];
 }
 
+#ifndef GAME_HOT_HLE_STANDALONE
+typedef struct T4GridAabbCache {
+    uint32_t x19;
+    uint32_t s8_min_bits;
+    uint32_t by_bits;
+    uint32_t s10_mn_bits;
+    uint32_t dx_bits;
+    uint32_t dy_bits;
+    uint32_t dz_bits;
+    int32_t  nx;
+    int32_t  ny;
+    int32_t  nz;
+    uint32_t first_cell_va;
+    uint32_t hits;
+    uint8_t  valid;
+} T4GridAabbCache;
+
+static T4GridAabbCache s_t4_grid_aabb_cache;
+#endif
+
 // 0x0173f7b0 (201 insns): 3D spatial grid AABB rebuild triple-loop
 void hle_game_0173f7b0(Cpu *c) {
     uint8_t *m   = c->mem;
@@ -452,6 +472,50 @@ void hle_game_0173f7b0(Cpu *c) {
     uint32_t x20 = x23 + 0x190u;
     uint32_t x21 = x23 + 0x158u;
 
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Hoist all 9 pure invariant agl::utl::Parameter::ptr() vtable[+0xf0] calls to 2 calls!
+    uint32_t p20 = vcall_get_f0(c, x20);
+    uint32_t p21 = vcall_get_f0(c, x21);
+
+    if (w20 != 0u) {
+        m_stf32(m, x25, -1.0f);
+    } else {
+        float s8 = m_ldf32(m, p20 + 4u);
+        float s0 = (float)(int32_t)m_ld32(m, p21 + 4u);
+        float s3 = (s8 * s0) * (-0.5f);
+        m_stf32(m, x25, m_ldf32(m, x25) + s3);
+    }
+
+    float s8_a = m_ldf32(m, p20 + 0u);
+    float s0_a = (float)(int32_t)m_ld32(m, p21 + 0u);
+    float s11  = (s8_a * s0_a) * 0.5f;
+
+    float s9_a = m_ldf32(m, p20 + 8u);
+    float s0_b = (float)(int32_t)m_ld32(m, p21 + 8u);
+    float half_z = (s9_a * s0_b) * 0.5f;
+
+    float bx = m_ldf32(m, x24);
+    float by = m_ldf32(m, x25);
+    float bz = m_ldf32(m, x26);
+
+    float s13    = by + 0.0f;
+    float s8_min = bx - s11;
+    float s10_mn = bz - half_z;
+    float s11_mx = s11 + bx;
+    float s14_mx = bz + half_z;
+
+    float s15    = m_ldf32(m, p20 + 4u);
+    float s0_cnt = (float)(int32_t)m_ld32(m, p21 + 4u);
+
+    m_stf32(m, x19 + 0x7a1278u, s8_min);
+    m_stf32(m, x19 + 0x7a127cu, by);
+    m_stf32(m, x19 + 0x7a1280u, s10_mn);
+    m_stf32(m, x19 + 0x7a1284u, s11_mx + 0.0f);
+    m_stf32(m, x19 + 0x7a1288u, s13 + (s15 * s0_cnt));
+    m_stf32(m, x19 + 0x7a128cu, s14_mx + 0.0f);
+
+    uint32_t step_p = p20;
+#else
     if (w20 != 0u) {
         m_stf32(m, x25, -1.0f);
     } else {
@@ -490,6 +554,7 @@ void hle_game_0173f7b0(Cpu *c) {
     m_stf32(m, x19 + 0x7a128cu, s14_mx + 0.0f);
 
     uint32_t step_p = vcall_get_f0(c, x20);
+#endif
     int32_t nx = (int32_t)m_ld32(m, x22);
     if (nx < 1) return;
 
@@ -497,6 +562,41 @@ void hle_game_0173f7b0(Cpu *c) {
     float dy = m_ldf32(m, step_p + 4u);
     float dz = m_ldf32(m, step_p + 8u);
     uint32_t base = x19 + 0x78u;
+
+#ifndef GAME_HOT_HLE_STANDALONE
+    int32_t ny0 = (int32_t)m_ld32(m, x22 + 4u);
+    int32_t nz0 = (int32_t)m_ld32(m, x22 + 8u);
+    if (ny0 < 1 || nz0 < 1) return;
+
+    uint32_t first_cell_va = m_ldp32(m, base);
+    uint32_t b_s8_min = f32_to_u32(s8_min);
+    uint32_t b_by     = f32_to_u32(by);
+    uint32_t b_s10_mn = f32_to_u32(s10_mn);
+    uint32_t b_dx     = f32_to_u32(dx);
+    uint32_t b_dy     = f32_to_u32(dy);
+    uint32_t b_dz     = f32_to_u32(dz);
+
+    if (s_t4_grid_aabb_cache.valid != 0u &&
+        s_t4_grid_aabb_cache.hits < 29u &&
+        s_t4_grid_aabb_cache.x19 == x19 &&
+        s_t4_grid_aabb_cache.s8_min_bits == b_s8_min &&
+        s_t4_grid_aabb_cache.by_bits == b_by &&
+        s_t4_grid_aabb_cache.s10_mn_bits == b_s10_mn &&
+        s_t4_grid_aabb_cache.dx_bits == b_dx &&
+        s_t4_grid_aabb_cache.dy_bits == b_dy &&
+        s_t4_grid_aabb_cache.dz_bits == b_dz &&
+        s_t4_grid_aabb_cache.nx == nx &&
+        s_t4_grid_aabb_cache.ny == ny0 &&
+        s_t4_grid_aabb_cache.nz == nz0 &&
+        s_t4_grid_aabb_cache.first_cell_va == first_cell_va &&
+        first_cell_va != 0u &&
+        m_ld32(m, first_cell_va + 0u) == b_s8_min &&
+        m_ld32(m, first_cell_va + 4u) == b_by &&
+        m_ld32(m, first_cell_va + 8u) == b_s10_mn) {
+        s_t4_grid_aabb_cache.hits++;
+        return;
+    }
+#endif
 
     for (int64_t ix = 0; ; ) {
         int32_t ny = (int32_t)m_ld32(m, x22 + 4u);
@@ -530,6 +630,22 @@ void hle_game_0173f7b0(Cpu *c) {
         ix++;
         if (ix >= (int64_t)(int32_t)m_ld32(m, x22)) break;
     }
+
+#ifndef GAME_HOT_HLE_STANDALONE
+    s_t4_grid_aabb_cache.x19           = x19;
+    s_t4_grid_aabb_cache.s8_min_bits   = b_s8_min;
+    s_t4_grid_aabb_cache.by_bits       = b_by;
+    s_t4_grid_aabb_cache.s10_mn_bits   = b_s10_mn;
+    s_t4_grid_aabb_cache.dx_bits       = b_dx;
+    s_t4_grid_aabb_cache.dy_bits       = b_dy;
+    s_t4_grid_aabb_cache.dz_bits       = b_dz;
+    s_t4_grid_aabb_cache.nx            = nx;
+    s_t4_grid_aabb_cache.ny            = ny0;
+    s_t4_grid_aabb_cache.nz            = nz0;
+    s_t4_grid_aabb_cache.first_cell_va = first_cell_va;
+    s_t4_grid_aabb_cache.hits          = 0u;
+    s_t4_grid_aabb_cache.valid         = 1u;
+#endif
 }
 
 // ============================================================================

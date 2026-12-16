@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Extract all Maxwell shaders from ACNH v1.0.0 RomFS/ExeFS and audit against shader_variants.txt."""
+import os
 import argparse
 from collections import Counter, defaultdict
 import json
@@ -12,10 +13,12 @@ import lz4.block
 import zstandard
 
 
-DEFAULT_ROMFS = Path("../game/decrypted/bd68bf29c8500e9c88ca844e1a6f77e8/1")
-DEFAULT_EXEFS = Path("../game/decrypted/bd68bf29c8500e9c88ca844e1a6f77e8/0")
-DEFAULT_VARIANTS = Path("../nx-main/games/acnh/shader_variants.txt")
-DEFAULT_OUT = Path("build/shaders")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_GAME_DIR = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted"))
+DEFAULT_ROMFS = DEFAULT_GAME_DIR / "romfs"
+DEFAULT_EXEFS = DEFAULT_GAME_DIR / "exefs"
+DEFAULT_VARIANTS = Path(os.environ.get("ACNH_NX_MAIN_DIR", "nx-main")) / "games/acnh/shader_variants.txt"
+DEFAULT_OUT = REPO_ROOT / "build/shaders"
 DEFAULT_CLI = DEFAULT_OUT / "maxwell_cli"
 
 # Exact NVN format -> ShaderKey kind (0=float, 1=sint, 2=uint) from nx-main/runtime/nvn/vulkan/exec.c

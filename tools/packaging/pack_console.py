@@ -42,20 +42,18 @@ TEMPLATES_DIR = SCRIPT_DIR / "templates"
 DEFAULT_BOOT_HERO_16X9 = TEMPLATES_DIR / "bootHero16x9.png"
 PROJECT_ROOT = SCRIPT_DIR.parents[1]
 
+DEFAULT_GAME_DIR = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted"))
 DEFAULT_CONTROL_ICON = Path(
-    "../game/decrypted/"
-    "82bbd13afe5b23290442cd374c463ac0/0/icon_AmericanEnglish.dat"
+    os.environ.get("WIIU_CONTROL_ICON", str(DEFAULT_GAME_DIR / "control/icon_AmericanEnglish.dat"))
 )
 DEFAULT_OPENING_MOVIE = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/1/Movie/OpeningMovie.webm"
+    os.environ.get("WIIU_OPENING_MOVIE", str(DEFAULT_GAME_DIR / "romfs/Movie/OpeningMovie.webm"))
 )
-DEFAULT_NUSPACKER_JAR = Path(
-    "tools/cache/NUSPacker.jar"
-)
+DEFAULT_NUSPACKER_JAR = Path(os.environ.get("NUSPACKER_JAR", "NUSPacker.jar"))
 DEFAULT_OTP_CANDIDATES = [
-    Path("otp.bin"),
-    Path("/Volumes/SD/otp.bin"),
+    *([Path(os.environ["WIIU_OTP_BIN"])] if os.environ.get("WIIU_OTP_BIN") else []),
+    PROJECT_ROOT / "otp.bin",
+    Path.home() / "otp.bin",
 ]
 
 TITLE_ID = "0005000021AC0001"
@@ -98,8 +96,7 @@ def resolve_otp_path(explicit: Path | None) -> Path:
         if cand.is_file():
             return cand.resolve()
     raise FileNotFoundError(
-        "Could not locate console otp.bin (checked ~/Downloads/openbr-wiiu-work/console-private/otp.bin "
-        "and /Volumes/SD/otp.bin). Pass --otp PATH."
+        "Could not locate console otp.bin (set WIIU_OTP_BIN or pass --otp PATH)."
     )
 
 
@@ -299,6 +296,7 @@ def build_boot_sound(out_path: Path, opening_movie: Path | None) -> None:
 def build_boot_movie(out_path: Path, opening_movie: Path | None) -> None:
     """Use proven 80,696-byte authentic Nintendo Wii U Cafe OS bootMovie.h264 verified on real hardware."""
     candidates = [
+        *([Path(os.environ["WIIU_BOOT_MOVIE"])] if os.environ.get("WIIU_BOOT_MOVIE") else []),
         TEMPLATES_DIR / "bootMovie.h264",
     ]
     for cand in candidates:
@@ -382,9 +380,17 @@ def generate_meta_and_xmls(
     write_wiiu_tga(icon_128, meta_dir / "iconTex.tga", alpha=True)
     write_wiiu_tga(_build_acnh_banner(icon_src, 1280, 720), meta_dir / "bootTvTex.tga", alpha=False)
     write_wiiu_tga(_build_acnh_banner(icon_src, 854, 480), meta_dir / "bootDrcTex.tga", alpha=False)
-    write_wiiu_tga(_build_boot_logo(), meta_dir / "bootLogoTex.tga", alpha=True)
+    boot_logo_tpl = TEMPLATES_DIR / "bootLogoTex.tga"
+    if boot_logo_tpl.is_file():
+        shutil.copyfile(boot_logo_tpl, meta_dir / "bootLogoTex.tga")
+    else:
+        write_wiiu_tga(_build_boot_logo(), meta_dir / "bootLogoTex.tga", alpha=True)
 
-    build_boot_sound(meta_dir / "bootSound.btsnd", opening_movie)
+    boot_sound_tpl = TEMPLATES_DIR / "bootSound.btsnd"
+    if boot_sound_tpl.is_file():
+        shutil.copyfile(boot_sound_tpl, meta_dir / "bootSound.btsnd")
+    else:
+        build_boot_sound(meta_dir / "bootSound.btsnd", opening_movie)
     build_boot_movie(meta_dir / "bootMovie.h264", opening_movie)
 
 
@@ -467,9 +473,14 @@ def validate_title(title: Path, require_rpx: bool = True) -> str:
         require(data[-18:] == b"TRUEVISION-XFILE.\x00", f"{name}: missing TGA 2.0 footer")
 
     sound = (title / "meta/bootSound.btsnd").read_bytes()
-    require(struct.unpack_from(">II", sound) == (2, 0), "Invalid BTSND header")
+    require(len(sound) > 8, "Truncated bootSound.btsnd")
+    btsnd_ver, loop_point = struct.unpack_from(">II", sound)
     frames, rem = divmod(len(sound) - 8, 4)
     require(rem == 0 and 0 < frames <= 1920000 and any(sound[8:]), "Invalid or silent bootSound.btsnd")
+    require(
+        btsnd_ver == 2 and loop_point < frames,
+        f"Invalid BTSND header (ver={btsnd_ver}, loop_point={loop_point}, frames={frames})",
+    )
     require((title / "meta/bootMovie.h264").stat().st_size > 0, "Missing bootMovie.h264")
 
     staged_file_count = 0

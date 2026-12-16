@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compile the production writer: framing, limits, timing, locking and opt-in."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +59,11 @@ int main(int argc,char **argv) {
 }
 '''.replace('WRITER',str(ROOT/'runtime/core/acnh_render_trace.c'))
     c=d/'test.c';c.write_text(source)
-    subprocess.run(['cc','-O2','-std=c11','-Wall','-Wextra','-Werror',f'-I{d}',f'-I{ROOT}/runtime/include',f'-DACNH_RENDER_TRACE_CONFIG="{d}/config"',f'-DACNH_RENDER_TRACE_OUTPUT="{d}/trace"',str(c),'-o',str(d/'test')],check=True)
-    subprocess.run([str(d/'test'),'off'],check=True)
-    subprocess.run([str(d/'test'),'on'],check=True)
+    # Test both host env-var config path (!__WIIU__) and Wii U SD-card file path (__WIIU__).
+    base_env = {k: v for k, v in os.environ.items() if k not in ('ACNH_RENDER_TRACE', 'ACNH_RENDER_TRACE_OUT')}
+    subprocess.run(['cc','-O2','-std=c11','-Wall','-Wextra','-Werror',f'-I{d}',f'-I{ROOT}/runtime/include',f'-DACNH_RENDER_TRACE_CONFIG="{d}/config"',f'-DACNH_RENDER_TRACE_OUTPUT="{d}/trace"',str(c),'-o',str(d/'test_host')],check=True)
+    subprocess.run([str(d/'test_host'),'off'],env=base_env,check=True)
+    subprocess.run([str(d/'test_host'),'on'],env={**base_env,'ACNH_RENDER_TRACE':'1 5 1500','ACNH_RENDER_TRACE_OUT':str(d/'trace')},check=True)
+    subprocess.run(['cc','-O2','-std=c11','-Wall','-Wextra','-Werror','-D__WIIU__',f'-I{d}',f'-I{ROOT}/runtime/include',f'-DACNH_RENDER_TRACE_CONFIG="{d}/config_wiiu"',f'-DACNH_RENDER_TRACE_OUTPUT="{d}/trace_wiiu"',str(c),'-o',str(d/'test_wiiu')],check=True)
+    subprocess.run([str(d/'test_wiiu'),'off'],env=base_env,check=True)
+    subprocess.run([str(d/'test_wiiu'),'on'],env=base_env,check=True)

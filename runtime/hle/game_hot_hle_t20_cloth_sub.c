@@ -47,9 +47,6 @@ extern void hle_game_02f577f0(Cpu *c);
 extern void hle_game_02f57ac0(Cpu *c);
 extern void hle_game_01058f00(Cpu *c);
 #else
-#ifndef ACNH_HOT
-#define ACNH_HOT
-#endif
 void guest_call(Cpu *c, uint64_t addr);
 #endif
 
@@ -226,7 +223,7 @@ static void t20s_inline_03124e70(uint8_t *m, uint32_t state_obj, float dt) {
     }
 }
 
-static ACNH_HOT void t20s_hle_03124910(Cpu *c) {
+static void t20s_hle_03124910(Cpu *c) {
     uint8_t *m = c->mem;
     const uint32_t op       = (uint32_t)c->x[0];
     const uint32_t arg1     = (uint32_t)c->x[1];
@@ -420,7 +417,7 @@ ACNH_ALWAYS_INLINE void t20s_mul_mat34_34(
     }
 }
 
-static ACNH_HOT void t20s_hle_02f61700(Cpu *c) {
+static void t20s_hle_02f61700(Cpu *c) {
     uint8_t *m = c->mem;
     const uint32_t self     = (uint32_t)c->x[0];
     const int32_t  c_idx    = (int32_t)(uint32_t)c->x[1];
@@ -1150,7 +1147,7 @@ static ACNH_HOT void t20s_hle_02f61700(Cpu *c) {
 // ============================================================================
 // Signature: bool (void *self, void *x1_err, uint32_t w2_flag, void *x3_ref, float s0_dt)
 
-static ACNH_HOT void t20s_hle_02f5fa00(Cpu *c) {
+static void t20s_hle_02f5fa00(Cpu *c) {
     uint8_t *m = c->mem;
     const uint32_t self   = (uint32_t)c->x[0];
     const uint32_t x1_err = (uint32_t)c->x[1];
@@ -1267,7 +1264,7 @@ ACNH_ALWAYS_INLINE uint32_t t20s_get_model_xf_02f57ac0(Cpu *c, uint32_t skel, in
     return (uint32_t)c->x[0];
 }
 
-static ACNH_HOT void t20s_hle_02f49e80(Cpu *c) {
+static void t20s_hle_02f49e80(Cpu *c) {
     uint8_t *m = c->mem;
     const uint32_t self = (uint32_t)c->x[0];
     const int32_t  idx  = (int32_t)(uint32_t)c->x[1];
@@ -1469,7 +1466,7 @@ static void t20s_inline_02f63730(Cpu *c, uint32_t obj, uint32_t dst_vec3, uint32
     m_st32(m, dst_vec3 + 8u, 0u);
 }
 
-static ACNH_HOT void t20s_hle_02f69ee0(Cpu *c) {
+static void t20s_hle_02f69ee0(Cpu *c) {
     uint8_t *m = c->mem;
     const uint32_t self     = (uint32_t)c->x[0];
     const uint32_t sim_data = (uint32_t)c->x[1];
@@ -1690,7 +1687,7 @@ static ACNH_HOT void t20s_hle_02f69ee0(Cpu *c) {
 // ============================================================================
 // Signature: void (void *op, void *sim_data, float s0_dt)
 
-static ACNH_HOT void t20s_hle_031877e0(Cpu *c) {
+static void t20s_hle_031877e0(Cpu *c) {
     uint8_t *m = c->mem;
     const uint32_t sim_data = (uint32_t)c->x[1];
     const float    dt       = t20s_get_s0(c);

@@ -46,3 +46,9 @@ otp.bin
 # OS junk
 .DS_Store
 ._*
+
+# Additional local build / trace / binary artifacts
+build/archive/
+tools/shaders/maxwell_cli
+*.htrc
+*.btsnd

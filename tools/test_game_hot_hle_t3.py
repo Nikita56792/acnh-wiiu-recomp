@@ -5,6 +5,7 @@ Compiles runtime/hle/game_hot_hle_t3.c on the host (using the real runtime/inclu
 guest_mem.h) and runs Unicorn UC_ARCH_ARM64 directly on the actual ACNH v1.0.0 `exefs/main`
 NSO bytes across 120+ randomized + targeted edge-case inputs for EVERY Tier-3 HLE function.
 """
+import os
 import ctypes
 import math
 import random
@@ -30,10 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
-DEFAULT_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+DEFAULT_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -300,6 +298,7 @@ class Harness:
             orig = bytes(self.mu.mem_read(stub_va, 4))
             self._patched_addrs.append((stub_va, orig))
         self.mu.mem_write(stub_va, ARM64_RET_INSN)
+        self.mu.ctl_remove_cache(stub_va, stub_va + 4)
         hid = self.mu.hook_add(UC_HOOK_CODE, uc_fn, begin=stub_va, end=stub_va)
         self._active_uc_hooks.append(hid)
 
@@ -309,6 +308,7 @@ class Harness:
         self._active_uc_hooks.clear()
         for va, orig in reversed(self._patched_addrs):
             self.mu.mem_write(va, orig)
+            self.mu.ctl_remove_cache(va, va + 4)
         self._patched_addrs.clear()
         self._cb_handler = None
 
@@ -1932,6 +1932,703 @@ def test_wave24_shadow_cascade_cull(tmpdir: Path) -> int:
     assert rtti_calls[0] == 2, f"Expected negative vtbl cache hit (2 calls total), got {rtti_calls[0]}"
     checks += 1
 
+    # 9) Wave K Fix: t3_shadow_cascade_width() MUST work when [casc+0x5bc] == 0 (Outdoor Island LiSPSM/UniformMtx)!
+    lib.game_hot_hle_t3_test_shadow_cascade_width.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32]
+    lib.game_hot_hle_t3_test_shadow_cascade_width.restype = ctypes.c_float
+    tc = casc_arr + 2 * 0x5d0
+    def clear_tc():
+        ctypes.memset(mem_ptr + tc, 0, 0x5d0)
+
+    # 9a) Outdoor Island LiSPSM (w2=0, [casc+0x5bc]=0, projective P_light p32!=0, diag=240.0, no parallel slabs) -> 240.0!
+    clear_tc()
+    wr8(tc + 0x5bc, 0)
+    wr32(tc + 0x68, 0)
+    wrf32(tc + 0x124, 240.0)
+    wrf32(tc + 0x2a0, 0.05); wrf32(tc + 0x2b4, 0.05)
+    wrf32(tc + 0x2d8, 0.02); wrf32(tc + 0x2dc, 1.0)  # projective row3 (p32 != 0)
+    w_lispsm = lib.game_hot_hle_t3_test_shadow_cascade_width(mem_ptr, tc, 0)
+    assert abs(w_lispsm - 240.0) < 1e-4, f"Wave K LiSPSM ([+0x5bc]==0) width expected 240.0, got {w_lispsm}"
+    checks += 1
+
+    # 9b) Outdoor Island UniformMtx (w2=1, [casc+0x5bc]=0, pure ortho P_light 2/180 x 2/220, diag=260.0) -> 180.0!
+    clear_tc()
+    wr8(tc + 0x5bc, 0)
+    wr32(tc + 0x68, 1)
+    wrf32(tc + 0x124, 260.0)
+    wrf32(tc + 0x2a0, 2.0 / 180.0); wrf32(tc + 0x2b4, 2.0 / 220.0)
+    wrf32(tc + 0x2dc, 1.0)  # pure ortho row3 == {0,0,0,1}
+    w_unif = lib.game_hot_hle_t3_test_shadow_cascade_width(mem_ptr, tc, 0)
+    assert abs(w_unif - 180.0) < 1e-3, f"Wave K UniformMtx ([+0x5bc]==0) width expected 180.0, got {w_unif}"
+    checks += 1
+
+    # 9c) Stabilized CSM Mode-2 ([casc+0x5bc]=1, mode=2, diag=128.0, ortho P_light=90.0) -> prefers 128.0!
+    clear_tc()
+    wr8(tc + 0x5bc, 1)
+    wr32(tc + 0x68, 2)
+    wrf32(tc + 0x124, 128.0)
+    wrf32(tc + 0x2a0, 2.0 / 90.0); wrf32(tc + 0x2b4, 2.0 / 90.0); wrf32(tc + 0x2dc, 1.0)
+    w_m2 = lib.game_hot_hle_t3_test_shadow_cascade_width(mem_ptr, tc, 0)
+    assert abs(w_m2 - 128.0) < 1e-4, f"Mode-2 CSM width expected 128.0, got {w_m2}"
+    checks += 1
+
+    # 9d) Invalid / NaN / OOB diag + no P_light + no opposing slabs -> 0.0f (conservative disable!)
+    for bad_diag in (0.0, 0.5, 1.0, 10000.0, 25000.0, float("nan"), float("inf")):
+        clear_tc()
+        wrf32(tc + 0x124, bad_diag)
+        w_bad = lib.game_hot_hle_t3_test_shadow_cascade_width(mem_ptr, tc, 0)
+        assert w_bad == 0.0, f"Invalid diag={bad_diag} must return 0.0, got {w_bad}"
+        checks += 1
+
+    # 9e) Opposing parallel slab fallback ([-40..40] -> 80.0) when P_light and diag are unset
+    clear_tc()
+    write_box_cascade(tc, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0)
+    w_slab = lib.game_hot_hle_t3_test_shadow_cascade_width(mem_ptr, tc, 6)
+    assert abs(w_slab - 80.0) < 1e-4, f"Opposing slab fallback expected 80.0, got {w_slab}"
+    checks += 1
+
+    return checks
+
+
+def test_wave_f_pane_calc_dispatch(tmpdir: Path, nso_path: Path) -> int:
+    """Differential Unicorn test for Wave F direct-dispatch & COLD wrapper inlining in hle_game_0292edc0."""
+    harness_c = tmpdir / "harness_ui_disp.c"
+    harness_c.write_text(HARNESS_C)
+    lib_path = tmpdir / "libt3_ui_disp.dylib"
+    cmd = [
+        "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-DGAME_HOT_HLE_STANDALONE", "-DGAME_HOT_HLE_T3_UI_DISPATCH_TEST",
+        f"-I{ROOT / 'runtime' / 'include'}",
+        str(ROOT / "runtime" / "hle" / "game_hot_hle_t3.c"),
+        str(harness_c), "-lm", "-o", str(lib_path),
+    ]
+    if sys.platform == "darwin":
+        cmd.extend(["-Wl,-undefined,dynamic_lookup"])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"UI dispatch compile failed:\n{res.stdout}\n{res.stderr}")
+    lib = ctypes.CDLL(str(lib_path))
+    lib.test_set_guest_callback.argtypes = [GUEST_CALL_CB]
+    lib.test_invoke.argtypes = [ctypes.c_uint32, ctypes.POINTER(Cpu)]
+    lib.test_invoke.restype = ctypes.c_int
+
+    h2 = Harness(nso_path, lib)
+
+    root  = HEAP_BASE + 0x1000
+    ch1   = HEAP_BASE + 0x1200  # 0x0292edc0 self-recursion
+    ch2   = HEAP_BASE + 0x1400  # 0x02b63320 (2i thunk -> 0x0292edc0)
+    ch3   = HEAP_BASE + 0x1600  # 0x02b64e00 (PictureEx::Calculate -> 0x02935620)
+    ch4   = HEAP_BASE + 0x1800  # 0x02b64b30 (WindowEx::Calculate -> 0x0294b020)
+    ctx_p = HEAP_BASE + 0x1c00
+    dinfo = HEAP_BASE + 0x1d00
+    lay_p = HEAP_BASE + 0x1e00
+    vt0   = HEAP_BASE + 0x2000
+    vt1   = HEAP_BASE + 0x2100
+    vt2   = HEAP_BASE + 0x2200
+    vt3   = HEAP_BASE + 0x2300
+    vt4   = HEAP_BASE + 0x2400
+
+    uc_log, c_log = [], []
+
+    def mk_uc_stub(tag, nargs=4):
+        xids = [UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3]
+        def fn(uc, addr, size, ud):
+            uc_log.append((tag, *(uc.reg_read(xids[i]) for i in range(nargs))))
+        return fn
+
+    h2.install_stub(0x0292f060, mk_uc_stub("f060", 2))
+    h2.install_stub(0x02b62880, mk_uc_stub("2880", 4))
+    h2.install_stub(0x02935620, mk_uc_stub("pic_calc", 4))
+    h2.install_stub(0x0294b020, mk_uc_stub("win_calc", 4))
+    h2.install_stub(0x02cd6480, mk_uc_stub("cd6480", 4))
+    h2.install_stub(0x02b61410, mk_uc_stub("b61410", 4))
+    h2.install_stub(0x02b62470, mk_uc_stub("b62470", 4))
+    h2.install_stub(0x02b67fd0, mk_uc_stub("b67fd0", 4))
+    h2.install_stub(0x02b79630, mk_uc_stub("b79630", 4))
+    h2.install_stub(0x02920500, mk_uc_stub("920500", 4))
+    h2.install_stub(0x0249bd80, mk_uc_stub("49bd80", 4))
+    h2.install_stub(0x024c2740, mk_uc_stub("4c2740", 4))
+    h2.install_stub(0x02931f70, mk_uc_stub("931f70", 2))
+
+    c_tags = {
+        0x0292f060: ("f060", 2),
+        0x02b62880: ("2880", 4),
+        0x02935620: ("pic_calc", 4),
+        0x0294b020: ("win_calc", 4),
+        0x02cd6480: ("cd6480", 4),
+        0x02b61410: ("b61410", 4),
+        0x02b62470: ("b62470", 4),
+        0x02b67fd0: ("b67fd0", 4),
+        0x02b79630: ("b79630", 4),
+        0x02920500: ("920500", 4),
+        0x0249bd80: ("49bd80", 4),
+        0x024c2740: ("4c2740", 4),
+        0x02931f70: ("931f70", 2),
+    }
+
+    def c_cb(c, addr):
+        if addr in c_tags:
+            tag, nargs = c_tags[addr]
+            c_log.append((tag, *(c.x[i] for i in range(nargs))))
+        else:
+            raise RuntimeError(f"Unexpected C guest_call 0x{addr:08x}")
+
+    h2._cb_handler = c_cb
+
+    checks = 0
+    for p_ext in (0, HEAP_BASE + 0x2800):
+        for w3_in in (0, 1):
+            h2.reset_heap(0x4000)
+            for p, vt in ((root, vt0), (ch1, vt1), (ch2, vt2), (ch3, vt3), (ch4, vt4)):
+                h2.write_u64(p, vt)
+                h2.write_u64(p + 0x18, 0 if p == root else root)
+                h2.write_u64(p + 0x20, p + 0x20)
+                h2.write_u64(p + 0x28, p + 0x20)
+                h2.write_bytes(p + 0x58, bytes([0x01, 0xff, 0x00, 0x00, 0x00]))
+                h2.write_u8(p + 0x62, 0)
+            h2.write_u64(root + 0x28, ch1 + 8)
+            h2.write_u64(ch1 + 0x10, ch2 + 8)
+            h2.write_u64(ch2 + 0x10, ch3 + 8)
+            h2.write_u64(ch3 + 0x10, ch4 + 8)
+            h2.write_u64(ch4 + 0x10, root + 0x20)
+
+            h2.write_u64(vt0 + 0x98, 0x0292edc0)
+            h2.write_u64(vt1 + 0x98, 0x0292edc0)
+            h2.write_u64(vt2 + 0x98, 0x02b63320)
+            h2.write_u64(vt3 + 0x98, 0x02b64e00)
+            h2.write_u64(vt4 + 0x98, 0x02b64b30)
+
+            h2.write_u64(ch3 + 0x100, p_ext)
+            h2.write_u8(ch3 + 0x108, 1)
+            h2.write_u64(ch4 + 0x130, p_ext)
+            h2.write_u8(ch4 + 0x138, 0)
+
+            h2.write_f32(ctx_p + 0x18, 1.0)
+            h2.write_bytes(ctx_p + 0x1d, bytes([0, 0, 0]))
+            h2.write_u64(ctx_p + 0x20, lay_p)
+
+            uc_log.clear()
+            c_log.clear()
+            h2.run_both(
+                0x0292edc0,
+                x_regs={0: root, 1: dinfo, 2: ctx_p, 3: w3_in},
+                heap_check_len=0x3000,
+            )
+            assert uc_log == c_log, f"Pane dispatch mismatch (ext={p_ext:#x}, w3={w3_in}):\n  UC={uc_log}\n  C ={c_log}"
+            checks += 1
+
+    # Wave H: verify direct C dispatch for all 8 new cross-TU Pane vfn_98 overrides + 0x02931f70
+    wave_h_vfns = [0x02cd6480, 0x02b61410, 0x02b62470, 0x02b67fd0,
+                   0x02b79630, 0x02920500, 0x0249bd80, 0x024c2740]
+    h2.reset_heap(0x5000)
+    h2.write_u64(root, vt0)
+    h2.write_u64(root + 0x18, 0)
+    h2.write_bytes(root + 0x58, bytes([0x01, 0xff, 0x00, 0x00, 0x00]))
+    h2.write_u8(root + 0x62, 2)  # triggers 0x02931f70 capture effect path!
+    # Setup ext-data block for 0x02931f70 lookup on root
+    ext_b8 = HEAP_BASE + 0x3a00
+    h2.write_u64(root + 0xa8, ext_b8)
+    h2.write_u32(ext_b8 + 0x10, 0x20)
+    h2.write_u32(ext_b8 + 0x0c + 0x24, 0x40)
+    h2.write_u8(ext_b8 + 0x0c + 0x60 + 0x0c, 1)
+    h2.write_u32(ext_b8 + 0x0c + 0x28, 0x80)
+    h2.write_u64(ext_b8 + 0x0c + 0xa0 + 8, HEAP_BASE + 0x3f00)
+    h2.write_u64(vt0 + 0x98, 0x0292edc0)
+
+    prev_link = root + 0x28
+    for idx, vfn in enumerate(wave_h_vfns):
+        ch = HEAP_BASE + 0x3000 + idx * 0x100
+        vt = HEAP_BASE + 0x4000 + idx * 0x100
+        h2.write_u64(ch, vt)
+        h2.write_u64(ch + 0x18, root)
+        h2.write_u64(ch + 0x20, ch + 0x20)
+        h2.write_u64(ch + 0x28, ch + 0x20)
+        h2.write_bytes(ch + 0x58, bytes([0x01, 0xff, 0x00, 0x00, 0x00]))
+        h2.write_u64(vt + 0x98, vfn)
+        h2.write_u64(prev_link, ch + 8)
+        prev_link = ch + 0x10
+    h2.write_u64(prev_link, root + 0x20)
+    h2.write_f32(ctx_p + 0x18, 1.0)
+    h2.write_bytes(ctx_p + 0x1d, bytes([0, 0, 0]))
+    h2.write_u64(ctx_p + 0x20, lay_p)
+    uc_log.clear()
+    c_log.clear()
+    h2.run_both(0x0292edc0, x_regs={0: root, 1: dinfo, 2: ctx_p, 3: 1}, heap_check_len=0x4800)
+    assert uc_log == c_log, f"Wave H Pane dispatch mismatch:\n  UC={uc_log}\n  C ={c_log}"
+    checks += 1
+    h2.clear_stubs()
+    return checks
+
+
+def test_02b62880(h, rng):
+    """Wave G Eng 3: 0x02b62880 eui::CaptureTexture::UpdateSizeAndBind (30i)"""
+    cases = 0
+    cap_va = HEAP_BASE + 0x1000
+    pane_va = HEAP_BASE + 0x1400
+    sz_va = HEAP_BASE + 0x1600
+    gptr_va = HEAP_BASE + 0x1800
+    obj_va = HEAP_BASE + 0x1900
+    p18_va = HEAP_BASE + 0x1a00
+    p18_inner = HEAP_BASE + 0x1b00
+    p6e0_va = HEAP_BASE + 0x2400
+
+    # Point GOT slot 0x042e8158 to our heap gptr_va slot
+    orig_got = struct.unpack("<Q", h.mu.mem_read(0x042e8158, 8))[0]
+    h.write_u64(0x042e8158, gptr_va)
+
+    uc_log, c_log = [], []
+    def mk_tail_uc(uc, addr, size, ud):
+        uc_log.append(("2b5d440", uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1), uc.reg_read(UC_ARM64_REG_X2)))
+    def mk_tail_c(cpu, addr):
+        if addr == 0x02b5d440:
+            c_log.append(("2b5d440", cpu.x[0], cpu.x[1], cpu.x[2]))
+
+    h.install_stub(0x02b5d440, mk_tail_uc)
+    h._cb_handler = mk_tail_c
+
+    for trial in range(40):
+        h.reset_heap(0x3000)
+        has_mgr = (trial % 3 != 0)
+        h.write_u64(gptr_va, obj_va if has_mgr else 0)
+        h.write_u64(obj_va + 0x18, p18_va)
+        h.write_u64(p18_va, p18_inner)
+        h.write_u64(p18_inner + 0x6e0, p6e0_va)
+        h.write_f32(p6e0_va + 0x10, rng.uniform(-500.0, 500.0))
+        h.write_f32(p6e0_va + 0x14, rng.uniform(-500.0, 500.0))
+        h.write_f32(p6e0_va + 0x18, rng.uniform(-500.0, 1500.0))
+        h.write_f32(p6e0_va + 0x1c, rng.uniform(-500.0, 1500.0))
+
+        h.write_f32(cap_va + 0x50, rng.uniform(-1000.0, 2000.0))
+        h.write_f32(cap_va + 0x54, rng.uniform(-1000.0, 2000.0))
+        h.write_f32(sz_va + 0x0, rng.choice([1280.0, 1920.0, 640.0, -320.0]))
+        h.write_f32(sz_va + 0x4, rng.choice([720.0, 1080.0, 360.0, -180.0]))
+
+        slot = trial % 4
+        uc_log.clear()
+        c_log.clear()
+        h.run_both(
+            0x02b62880,
+            x_regs={0: cap_va, 1: pane_va, 2: sz_va, 3: slot},
+            heap_check_len=0x2800,
+        )
+        assert uc_log == c_log, f"02b62880#{trial} tail log mismatch: {uc_log} vs {c_log}"
+        cases += 1
+
+    h.write_u64(0x042e8158, orig_got)
+    h.clear_stubs()
+    h._cb_handler = None
+    return cases
+
+
+def test_02b5d440(h, rng):
+    """Wave G Eng 3: 0x02b5d440 eui::Pane::SetTextureToAllMaterials (35i)"""
+    cases = 0
+    pane_va = HEAP_BASE + 0x1000
+    vt_va = HEAP_BASE + 0x1100
+    tex_va = HEAP_BASE + 0x1200
+    mat_base = HEAP_BASE + 0x1400
+    arr_base = HEAP_BASE + 0x1800
+    v50 = STUB_BASE + 0x400
+    v58 = STUB_BASE + 0x420
+
+    mat_cnt_box = [0]
+    def uc_v50(uc, addr, size, ud):
+        uc.reg_write(UC_ARM64_REG_X0, mat_cnt_box[0])
+    def uc_v58(uc, addr, size, ud):
+        idx = uc.reg_read(UC_ARM64_REG_X1) & 0xFFFFFFFF
+        uc.reg_write(UC_ARM64_REG_X0, mat_base + idx * 0x40)
+    def c_stub(cpu, addr):
+        if addr == v50:
+            cpu.x[0] = mat_cnt_box[0]
+        elif addr == v58:
+            idx = cpu.x[1] & 0xFFFFFFFF
+            cpu.x[0] = mat_base + idx * 0x40
+
+    h.install_stub(v50, uc_v50)
+    h.install_stub(v58, uc_v58)
+    h._cb_handler = c_stub
+
+    for trial in range(40):
+        h.reset_heap(0x2000)
+        mcnt = trial % 5
+        mat_cnt_box[0] = mcnt
+        h.write_u64(pane_va, vt_va)
+        h.write_u64(vt_va + 0x50, v50)
+        h.write_u64(vt_va + 0x58, v58)
+        for i in range(mcnt):
+            m_va = mat_base + i * 0x40
+            a_va = arr_base + i * 0x40
+            h.write_u32(m_va + 0x14, rng.randint(0, 3))
+            h.write_u64(m_va + 0x18, a_va)
+        slot = trial % 4
+        h.run_both(
+            0x02b5d440,
+            x_regs={0: pane_va, 1: tex_va, 2: slot},
+            heap_check_len=0x1e00,
+        )
+        cases += 1
+
+    h.clear_stubs()
+    h._cb_handler = None
+    return cases
+
+
+def test_02b63320(h, rng):
+    """Wave H Eng 3: 0x02b63320 PaneEx::Calculate (2i thunk -> 0x0292edc0)"""
+    uc_log, c_log = [], []
+    def uc_edc0(uc, addr, size, ud):
+        uc_log.append((uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1),
+                       uc.reg_read(UC_ARM64_REG_X2), uc.reg_read(UC_ARM64_REG_X3)))
+    def c_cb(cpu, addr):
+        assert addr == 0x0292edc0
+        c_log.append((cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3]))
+    h.install_stub(0x0292edc0, uc_edc0)
+    h._cb_handler = c_cb
+    cases = 0
+    for w3 in (0, 1, 2, 3, 0xffffffff):
+        uc_log.clear(); c_log.clear()
+        h.run_both(0x02b63320, x_regs={0: HEAP_BASE + 0x100, 1: HEAP_BASE + 0x200,
+                                       2: HEAP_BASE + 0x300, 3: w3}, heap_check_len=0x400)
+        assert uc_log == c_log, f"02b63320 mismatch: {uc_log} vs {c_log}"
+        cases += 1
+    h.clear_stubs(); h._cb_handler = None
+    return cases
+
+
+def _test_pane_ex_calc(h, pc, cap_off, flag_off, base_pc):
+    uc_log, c_log = [], []
+    def mk_uc(tag):
+        def fn(uc, addr, size, ud):
+            uc_log.append((tag, uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1),
+                           uc.reg_read(UC_ARM64_REG_X2), uc.reg_read(UC_ARM64_REG_X3)))
+        return fn
+    def c_cb(cpu, addr):
+        if addr == 0x02b62880:
+            c_log.append(("2880", cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3]))
+        elif addr == base_pc:
+            c_log.append(("base", cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3]))
+        else:
+            raise RuntimeError(f"Unexpected call {addr:#x}")
+    h.install_stub(0x02b62880, mk_uc("2880"))
+    h.install_stub(base_pc, mk_uc("base"))
+    h._cb_handler = c_cb
+    pane = HEAP_BASE + 0x1000
+    dinfo = HEAP_BASE + 0x1400
+    ctx = HEAP_BASE + 0x1600
+    lay = HEAP_BASE + 0x1800
+    cases = 0
+    for p_cap in (0, HEAP_BASE + 0x1a00):
+        for fl in (0, 3):
+            for w3 in (0, 1, 2, 0xff):
+                h.reset_heap(0x2000)
+                h.write_u64(pane + cap_off, p_cap)
+                h.write_u8(pane + flag_off, fl)
+                h.write_u64(ctx + 0x20, lay)
+                uc_log.clear(); c_log.clear()
+                h.run_both(pc, x_regs={0: pane, 1: dinfo, 2: ctx, 3: w3}, heap_check_len=0x1c00)
+                assert uc_log == c_log, f"{pc:#x} mismatch: {uc_log} vs {c_log}"
+                cases += 1
+    h.clear_stubs(); h._cb_handler = None
+    return cases
+
+
+def test_02b64e00(h, rng):
+    """Wave H Eng 3: 0x02b64e00 eui::PictureEx::Calculate (23i)"""
+    return _test_pane_ex_calc(h, 0x02b64e00, 0x100, 0x108, 0x02935620)
+
+
+def test_02b64b30(h, rng):
+    """Wave H Eng 3: 0x02b64b30 eui::WindowEx::Calculate (23i)"""
+    return _test_pane_ex_calc(h, 0x02b64b30, 0x130, 0x138, 0x0294b020)
+
+
+def test_wave_q6_g1_flat_terrain_shadow(tmpdir: Path) -> int:
+    """Wave Q6 G1: Non-standalone hle_game_0166cf30 flat terrain / river bank / plateau shadow-only skip.
+    Verifies exact (wy, local_y, spr, main_vis, nz) arguments passed from 0x0166cf30 to
+    acnh_perf_should_skip_flat_terrain_shadow and proves ONLY w0_vis (shadow) is cleared while
+    w26 (main pass) is NEVER touched!
+    """
+    q6_harness = r"""
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "rt.h"
+#undef ACNH_HOT
+#define ACNH_HOT
+#include "cpu.h"
+#include "guest_mem.h"
+#include "game_hot_hle_t3.h"
+
+uint8_t *g_guest_base = NULL;
+typedef void (*GuestCallCb)(Cpu *c, uint64_t addr);
+static GuestCallCb g_cb = NULL;
+void test_set_guest_callback(GuestCallCb cb) { g_cb = cb; }
+void guest_call(Cpu *c, uint64_t addr) { if (g_cb) g_cb(c, addr); }
+void rt_dispatch(Cpu *c) { if (g_cb) g_cb(c, c->pc); }
+void hle_game_0172c120(Cpu *c) { (void)c; }
+void hle_game_0295a910(Cpu *c) { (void)c; }
+void hle_override(uint64_t guest_addr, HostFn fn, const char *name) {
+    (void)guest_addr; (void)fn; (void)name;
+}
+uint64_t ldx32(Cpu *c, uint64_t a) {
+    uint32_t v = 0u; memcpy(&v, c->mem + (uint32_t)a, 4u); return (uint64_t)v;
+}
+uint32_t stx32(Cpu *c, uint64_t a, uint64_t v) {
+    uint32_t w = (uint32_t)v; memcpy(c->mem + (uint32_t)a, &w, 4u); return 0u;
+}
+
+static float g_last_wy = 0.0f, g_last_ly = 0.0f, g_last_spr = 0.0f, g_last_nz = 0.0f;
+static int   g_last_mvis = -1, g_flat_calls = 0;
+static bool  g_q17_shd_clean_off = false;
+
+void mock_q6_reset_flat(void) {
+    g_last_wy = g_last_ly = g_last_spr = g_last_nz = 0.0f;
+    g_last_mvis = -1;
+    g_flat_calls = 0;
+}
+void  mock_q17_set_shd_clean_off(bool en) { g_q17_shd_clean_off = en; }
+int   mock_q6_flat_calls(void) { return g_flat_calls; }
+float mock_q6_last_wy(void)    { return g_last_wy; }
+float mock_q6_last_ly(void)    { return g_last_ly; }
+float mock_q6_last_spr(void)   { return g_last_spr; }
+int   mock_q6_last_mvis(void)  { return g_last_mvis; }
+float mock_q6_last_nz(void)    { return g_last_nz; }
+
+bool acnh_perf_is_shadow_skipped(void) { return false; }
+bool acnh_perf_shadow_preeval_will_skip(void) { return false; }
+bool acnh_perf_depth_shadow_clean_off_active(void) { return g_q17_shd_clean_off; }
+bool acnh_perf_should_cull_small_prop(const uint8_t *m, uint32_t f, float x, float y, float z, float r) {
+    (void)m; (void)f; (void)x; (void)y; (void)z; (void)r; return false;
+}
+bool acnh_perf_should_cull_small_shadow(const uint8_t *m, uint32_t f, float x, float y, float z, float r) {
+    (void)m; (void)f; (void)x; (void)y; (void)z; (void)r; return false;
+}
+bool acnh_perf_should_cull_offscreen_shadow(const uint8_t *m, uint32_t f, float x, float y, float z, float r) {
+    (void)m; (void)f; (void)x; (void)y; (void)z; (void)r; return false;
+}
+void acnh_perf_note_shadow_prop_culled(void) {}
+bool acnh_perf_shadow_small_caster_enabled(void) { return false; }
+bool acnh_perf_should_cull_shadow_texel(float s, float w, float mr, uint32_t ci) {
+    (void)s; (void)w; (void)mr; (void)ci; return false;
+}
+void acnh_perf_note_shadow_l1_texel_culled(void) {}
+bool acnh_perf_should_stagger_skel_distant_rig(uint64_t id, float x, float y, float z, bool st) {
+    (void)id; (void)x; (void)y; (void)z; (void)st; return false;
+}
+
+bool acnh_perf_should_skip_flat_terrain_shadow(float wy, float local_y, float spr,
+                                               bool main_vis, float nz) {
+    g_flat_calls++;
+    g_last_wy = wy; g_last_ly = local_y; g_last_spr = spr;
+    g_last_mvis = main_vis ? 1 : 0; g_last_nz = nz;
+    if (wy >= -20.0f && wy <= 0.5f && local_y >= -6.5f && local_y <= -4.5f &&
+        spr >= 8.5f && spr <= 9.8f) return true;
+    if (wy >= 14.5f && fabsf(local_y) <= 0.25f && spr > 0.1f && spr <= 7.20f &&
+        (!main_vis || (isfinite(nz) && nz > 45.0f))) return true;
+    return (wy >= -20.0f && wy <= 0.5f && fabsf(local_y) <= 0.25f && spr > 0.1f && spr <= 7.20f);
+}
+
+int test_invoke_0166cf30(Cpu *c) {
+    uint32_t n = 0;
+    const GameHotHleEntry *e = game_hot_hle_t3_entries(&n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (e[i].guest_pc == 0x0166cf30u) {
+            g_guest_base = c->mem;
+            e[i].fn(c);
+            return 1;
+        }
+    }
+    return 0;
+}
+"""
+    t3_wrap = f"""
+#include "rt.h"
+#undef ACNH_HOT
+#define ACNH_HOT
+#include "{ROOT / 'runtime' / 'hle' / 'game_hot_hle_t3.c'}"
+"""
+    hc = tmpdir / "harness_q6_g1.c"
+    hc.write_text(q6_harness)
+    wc = tmpdir / "t3_q6_g1_wrap.c"
+    wc.write_text(t3_wrap)
+    so = tmpdir / "libt3_q6_g1.dylib"
+    cmd = [
+        "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        f"-I{ROOT / 'runtime' / 'include'}",
+        str(wc), str(hc), "-lm", "-o", str(so),
+    ]
+    if sys.platform == "darwin":
+        cmd.extend(["-Wl,-undefined,dynamic_lookup"])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Q6 G1 compile failed:\n{res.stdout}\n{res.stderr}")
+    qlib = ctypes.CDLL(str(so))
+    qlib.test_set_guest_callback.argtypes = [GUEST_CALL_CB]
+    qlib.test_invoke_0166cf30.argtypes = [ctypes.POINTER(Cpu)]
+    qlib.test_invoke_0166cf30.restype = ctypes.c_int
+    qlib.mock_q6_reset_flat.argtypes = []
+    qlib.mock_q17_set_shd_clean_off.argtypes = [ctypes.c_bool]
+    qlib.mock_q6_flat_calls.restype = ctypes.c_int
+    qlib.mock_q6_last_wy.restype = ctypes.c_float
+    qlib.mock_q6_last_ly.restype = ctypes.c_float
+    qlib.mock_q6_last_spr.restype = ctypes.c_float
+    qlib.mock_q6_last_mvis.restype = ctypes.c_int
+    qlib.mock_q6_last_nz.restype = ctypes.c_float
+
+    mem = (ctypes.c_uint8 * ARENA_SIZE)()
+    mem_ptr = ctypes.addressof(mem)
+
+    def wr8(va, v):  mem[va] = v & 0xFF
+    def wr32(va, v): struct.pack_into("<I", mem, va, v & 0xFFFFFFFF)
+    def wr64(va, v): struct.pack_into("<Q", mem, va, v & 0xFFFFFFFFFFFFFFFF)
+    def wrf32(va, v): struct.pack_into("<f", mem, va, v)
+
+    base     = HEAP_BASE + 0x1000
+    mgr_slot = base + 0x000
+    mgr      = base + 0x020
+    p58      = base + 0x100
+    h78      = base + 0x1100
+    cam_obj  = base + 0x1300
+    arr_elem = base + 0x3000
+    casc_arr = base + 0x6000
+    g158_slt = base + 0x8000
+    g158     = base + 0x8020
+    g158_arr = base + 0x8060
+    rtti_obj = base + 0x8100
+    rtti_vt  = base + 0x9000
+    rtti_grd = base + 0x9080
+    rtti_typ = base + 0x9090
+
+    wr64(0x042d0780, mgr_slot); wr64(mgr_slot, mgr)
+    wr64(mgr + 0x58, p58); wr64(mgr + 0x78, h78)
+    wr64(p58 + 0xea8 + 0, 0); wr64(p58 + 0xea8 + 16, 0)
+    wrf32(h78 + 0x38, 0.0); wrf32(h78 + 0x3c, 0.0); wrf32(h78 + 0x40, 1.0)
+    # Rodata constants used by helper_0173ca90_inline (with blend=0 -> exact identity!)
+    wrf32(0x039d5bb4, 160.0)
+    wrf32(0x039d5ecc, math.pi / 180.0)
+    wrf32(0x039d6404, 0.001)
+    struct.pack_into("<d", mem, 0x039d4fa8, 2.0 * math.pi)
+    struct.pack_into("<d", mem, 0x039d4eb0, 57600.0)
+    struct.pack_into("<d", mem, 0x039d50b0, -57600.0)
+    wrf32(h78 + 0x58, -10000.0)
+    for k in range(4): wrf32(h78 + 0x60 + k * 4, 0.0)
+    wrf32(h78 + 0x60 + 12, -10000.0)
+    wr64(p58 + 0xe88, cam_obj)
+    wr32(cam_obj + 0x1a70, 1); wr64(cam_obj + 0x1a78, arr_elem)
+    wr32(arr_elem + 0x238, 1); wr32(arr_elem + 0x370, 1); wr64(arr_elem + 0x378, casc_arr)
+    # Cascade 0: huge box [-200..200] so union-of-cascades never masks our G1 assertions
+    planes = [(1,0,0,200), (-1,0,0,200), (0,1,0,200), (0,-1,0,200), (0,0,1,200), (0,0,-1,200)]
+    wr32(casc_arr + 0x438, 6)
+    for idx, (nx, ny, nz, d) in enumerate(planes):
+        off = casc_arr + 0x43c + idx * 16
+        wrf32(off + 0, nx); wrf32(off + 4, ny); wrf32(off + 8, nz); wrf32(off + 12, d)
+
+    rtti_vfn = STUB_BASE + 0x900
+    wr64(0x042e8158, g158_slt); wr64(g158_slt, g158)
+    wr32(g158 + 0x20, 1); wr64(g158 + 0x28, g158_arr); wr64(g158_arr, rtti_obj)
+    wr64(rtti_obj, rtti_vt); wr64(rtti_vt + 0x10, rtti_vfn); wr8(rtti_obj + 0xd48, 0)
+    wr64(0x042e8180, rtti_grd); wr64(0x042e8188, rtti_typ); wr8(rtti_grd, 1)
+
+    # Frustum: identity view (nz = -cz), near = 1.0, far = 120.0, wide side planes d = 100.0
+    fr25 = HEAP_BASE + 0x800
+    wrf32(fr25 + 0x00, 1.0); wrf32(fr25 + 0x14, 1.0); wrf32(fr25 + 0x28, 1.0)
+    wrf32(fr25 + 0xe0, 1.0); wrf32(fr25 + 0xe4, 120.0)
+    for off in (0x134, 0x138, 0x13c, 0x140): wrf32(fr25 + off, 100.0)
+
+    mdl24 = HEAP_BASE + 0x600; mdl18 = HEAP_BASE + 0x640; sp_src = HEAP_BASE + 0x680
+    mtx22 = HEAP_BASE + 0x700
+    wr64(mdl24 + 0x18, mdl18); wr64(mdl18 + 0x38, sp_src)
+
+    wk21 = HEAP_BASE + 0xb00; wk_p8 = HEAP_BASE + 0xb40; wk_s8 = HEAP_BASE + 0xc00
+    wk_vtbl = HEAP_BASE + 0xf00; wk_flag = HEAP_BASE + 0xf40
+    wr64(wk21 + 8, wk_p8); wr64(wk_p8 + 8, wk_s8)
+    wr64(wk_s8 + 0x158, wk_vtbl); wr64(wk_vtbl + 0xf0, STUB_BASE + 0x930); wr8(wk_flag, 1)
+
+    last_vis = [None, None]
+    def cb(cpu_ptr, addr):
+        c = cpu_ptr.contents
+        if addr == rtti_vfn:
+            c.x[0] = 1
+        elif addr == STUB_BASE + 0x930:
+            c.x[0] = wk_flag
+        elif addr == 0x0173ca90:
+            sp_in = c.x[0]
+            for k in range(3):
+                cpu_set_v32(c, k, f32_bits(struct.unpack_from("<f", mem, sp_in + k * 4)[0]))
+        elif addr == 0x0166d220:
+            vis_va = c.x[4]
+            last_vis[0] = mem[vis_va + 0]
+            last_vis[1] = mem[vis_va + 1]
+
+    c_cb = GUEST_CALL_CB(cb)
+    qlib.test_set_guest_callback(c_cb)
+
+    def run_tile(wy, local_y, spr, cz, m11=1.0):
+        # Matrix: horizontal identity (m11=1, m10=0, m12=0) with translation (0, wy, cz)
+        for k in range(12): wrf32(mtx22 + k * 4, 0.0)
+        wrf32(mtx22 + 0x00, 1.0); wrf32(mtx22 + 0x14, m11); wrf32(mtx22 + 0x28, 1.0)
+        wrf32(mtx22 + 0x1c, wy);  wrf32(mtx22 + 0x2c, cz)
+        wrf32(sp_src + 0, 0.0); wrf32(sp_src + 4, local_y); wrf32(sp_src + 8, 0.0); wrf32(sp_src + 12, spr)
+        qlib.mock_q6_reset_flat()
+        c = Cpu()
+        c.mem = mem_ptr
+        c.sp = STACK_BASE + STACK_SIZE - 0x200
+        c.x[0] = wk21; c.x[1] = mdl24; c.x[2] = mtx22; c.x[3] = fr25
+        c.x[4] = 0; c.x[5] = 0; c.x[6] = 0
+        last_vis[0] = last_vis[1] = None
+        assert qlib.test_invoke_0166cf30(ctypes.byref(c)) == 1
+        return last_vis[0], last_vis[1]
+
+    checks = 0
+    # 1) Recessed FldUnitRiver bank slab (wy=0.0, local_y=-5.5, spr=9.0, on-screen cz=-25):
+    #    shadow skipped (w0_vis=0), MAIN PASS 100% PRESERVED (w26=1)!
+    assert run_tile(0.0, -5.5, 9.0, -25.0) == (1, 0), "FldUnitRiver bank must clear shadow ONLY!"
+    assert qlib.mock_q6_flat_calls() == 1 and qlib.mock_q6_last_mvis() == 1
+    checks += 2
+
+    # 2) Far on-screen Level 1-3 flat plateau tile (wy=15.0, local_y=0.0, spr=7.071, cz=-50 -> nz=50 > 45):
+    #    shadow skipped (w0_vis=0), MAIN PASS 100% PRESERVED (w26=1), nz=50.0 passed!
+    assert run_tile(15.0, 0.0, 7.071, -50.0) == (1, 0), "Far Level 1-3 plateau must clear shadow ONLY!"
+    assert abs(qlib.mock_q6_last_nz() - 50.0) < 1e-3 and qlib.mock_q6_last_mvis() == 1
+    checks += 2
+
+    # 3) Close on-screen Level 1-3 flat plateau tile (wy=15.0, local_y=0.0, spr=7.071, cz=-30 -> nz=30 <= 45):
+    #    BOTH main AND shadow preserved!
+    assert run_tile(15.0, 0.0, 7.071, -30.0) == (1, 1), "Close Level 1-3 plateau must keep shadow!"
+    assert abs(qlib.mock_q6_last_nz() - 30.0) < 1e-3
+    checks += 2
+
+    # 4) Off-screen Level 1-3 flat plateau tile (behind camera cz=+25 -> main_vis=0):
+    #    shadow skipped via off-screen branch (main_vis=False)!
+    assert run_tile(15.0, 0.0, 7.071, 25.0) == (0, 0), "Off-screen Level 1-3 plateau must skip shadow!"
+    assert qlib.mock_q6_flat_calls() == 1 and qlib.mock_q6_last_mvis() == 0
+    checks += 2
+
+    # 5) Cliff wall (wy=15.0, local_y=-7.5, spr=9.5) and rotated tile (m11=0.5): BOTH main & shadow preserved!
+    assert run_tile(15.0, -7.5, 9.5, -50.0) == (1, 1), "Cliff wall must NEVER skip shadow!"
+    assert run_tile(0.0, -5.5, 9.0, -25.0, m11=0.5) == (1, 1), "Non-horizontal tile must NOT skip shadow!"
+    assert qlib.mock_q6_flat_calls() == 0
+    checks += 3
+
+    # 6) Wave Q17: acnh_perf_depth_shadow_clean_off_active()==True short-circuits DepthShadow culling ONLY:
+    #    - Main-visible cliff wall & close plateau keep Main Color vis == 1 while shadow vis clears to 0
+    #      WITHOUT running flat-terrain or cascade frustum loops (mock_q6_flat_calls() == 0)!
+    #    - Off-screen tile clears shadow to 0 immediately (0, 0) without running shadow cull!
+    #    - Turning clean-off back to False immediately restores (1, 1)!
+    qlib.mock_q17_set_shd_clean_off(True)
+    assert run_tile(15.0, -7.5, 9.5, -50.0) == (1, 0), "Q17 clean-off must clear ONLY shadow vis, keeping Main Color vis=1!"
+    assert qlib.mock_q6_flat_calls() == 0, "Q17 clean-off must short-circuit before flat/cascade shadow tests!"
+    assert run_tile(15.0, 0.0, 7.071, -30.0) == (1, 0), "Q17 clean-off must keep close plateau Main Color vis=1!"
+    assert qlib.mock_q6_flat_calls() == 0
+    assert run_tile(15.0, 0.0, 7.071, 25.0) == (0, 0), "Q17 clean-off offscreen must return (0, 0)!"
+    assert qlib.mock_q6_flat_calls() == 0
+    qlib.mock_q17_set_shd_clean_off(False)
+    assert run_tile(15.0, -7.5, 9.5, -50.0) == (1, 1), "Q17 clean-off OFF must immediately restore shadow vis=1!"
+    checks += 7
+
     return checks
 
 
@@ -1962,6 +2659,11 @@ def main():
             (0x0166cf30, "0166cf30 (Worker #3 cull & draw submit)",  test_0166cf30),
             (0x0152d260, "0152d260 (Worker #1 2D bitset copy/clr)",  test_0152d260),
             (0x0292edc0, "0292edc0 (Worker #5 ui2d Pane::CalcMtx)",  test_0292edc0),
+            (0x02b62880, "02b62880 (CaptureTex UpdateSizeAndBind)",   test_02b62880),
+            (0x02b5d440, "02b5d440 (Pane::SetTextureToAllMaterials)", test_02b5d440),
+            (0x02b63320, "02b63320 (PaneEx::Calculate 2i thunk)",     test_02b63320),
+            (0x02b64e00, "02b64e00 (PictureEx::Calculate)",           test_02b64e00),
+            (0x02b64b30, "02b64b30 (WindowEx::Calculate)",            test_02b64b30),
         ]
 
         # Ensure every registered entry in game_hot_hle_t3.c has a test!
@@ -1980,6 +2682,12 @@ def main():
 
         w24_checks = test_wave24_shadow_cascade_cull(Path(tmp))
         print(f"[PASS] Wave 24 lossless shadow cascade union cull & RTTI cache : {w24_checks}/{w24_checks} PASSED")
+
+        wf_checks = test_wave_f_pane_calc_dispatch(Path(tmp), nso_path)
+        print(f"[PASS] Wave F Pane::Calculate direct-dispatch & COLD wrappers    : {wf_checks}/{wf_checks} BIT-EXACT (max ULP = 0)")
+
+        wq6_checks = test_wave_q6_g1_flat_terrain_shadow(Path(tmp))
+        print(f"[PASS] Wave Q6 G1 flat terrain/river bank/plateau shadow skip   : {wq6_checks}/{wq6_checks} PASSED")
 
         print(f"\nALL {len(tests)} TIER-3 HLE FUNCTIONS PASSED ({total_cases} total test cases, 0 ULP, 0 RAM diffs)!")
 

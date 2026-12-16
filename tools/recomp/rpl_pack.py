@@ -27,7 +27,7 @@ WUT_ROOT = Path(os.environ.get('DEVKITPRO', '/opt/devkitpro')) / 'wut'
 
 PPC_CFLAGS = [
     '-DESPRESSO', '-D__WIIU__',
-    '-mcpu=750', '-meabi', '-mhard-float', '-Wa,-m750cl',
+    '-mcpu=750', '-meabi', '-mhard-float', '-mpowerpc-gfxopt', '-Wa,-m750cl',
     '-Os', '-ffp-contract=off', '-fdata-sections',
     '-fno-exceptions', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
     '-fno-jump-tables', '-fno-if-conversion', '-fno-if-conversion2',
@@ -36,7 +36,7 @@ PPC_CFLAGS = [
 
 PPC_T0_CFLAGS = [
     '-DESPRESSO', '-D__WIIU__',
-    '-mcpu=750', '-meabi', '-mhard-float', '-Wa,-m750cl',
+    '-mcpu=750', '-meabi', '-mhard-float', '-mpowerpc-gfxopt', '-Wa,-m750cl',
     '-O2', '-ffp-contract=off', '-fdata-sections',
     '-fno-math-errno', '-fno-trapping-math', '-fomit-frame-pointer',
     '-fno-exceptions', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
@@ -46,7 +46,7 @@ PPC_T0_CFLAGS = [
 
 PPC_HOT_PS_CFLAGS = [
     '-DESPRESSO', '-D__WIIU__',
-    '-mcpu=750', '-meabi', '-mhard-float', '-Wa,-m750cl',
+    '-mcpu=750', '-meabi', '-mhard-float', '-mpowerpc-gfxopt', '-Wa,-m750cl',
     '-O3', '-ffp-contract=off', '-fdata-sections',
     '-fno-math-errno', '-fno-trapping-math', '-fomit-frame-pointer',
     '-fno-exceptions', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
@@ -56,7 +56,7 @@ PPC_HOT_PS_CFLAGS = [
 
 PPC_HOT_CFLAGS = [
     '-DESPRESSO', '-D__WIIU__',
-    '-mcpu=750', '-meabi', '-mhard-float', '-Wa,-m750cl',
+    '-mcpu=750', '-meabi', '-mhard-float', '-mpowerpc-gfxopt', '-Wa,-m750cl',
     '-Os', '-ffp-contract=off', '-fdata-sections',
     '-fno-math-errno', '-fno-trapping-math', '-fomit-frame-pointer',
     '-fno-exceptions', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
@@ -97,6 +97,18 @@ def write_rpl_start(path: Path):
 def write_link_ld(path: Path, extra_fimport: str = 'acnh_rt'):
     wut_ld = (WUT_ROOT / 'share/wut.ld').read_text()
     ld = wut_ld.replace('ENTRY(__rpx_start)', 'ENTRY(__rpl_start)')
+    # Keep never-taken *_zzz_slow_*.o / *_slow_*.o strictly LAST in .text, AFTER
+    # libm/libc/libgcc leaves (sinf, cosf, sqrtf, memcpy, _restgpr_*) so active
+    # hot_0 code + math leaves form one contiguous Espresso L2-resident prefix.
+    text_glob = '      *(.text .stub .text.* .gnu.linkonce.t.*)\n'
+    if text_glob in ld:
+        ld = ld.replace(
+            text_glob,
+            '      *(EXCLUDE_FILE(*_zzz_slow_*.o *_slow_*.o) .text .stub .text.* .gnu.linkonce.t.*)\n'
+            '      *_zzz_slow_*.o(.text .stub .text.* .gnu.linkonce.t.*)\n'
+            '      *_slow_*.o(.text .stub .text.* .gnu.linkonce.t.*)\n',
+            1,
+        )
     if extra_fimport and f'.fimport_{extra_fimport}' not in ld:
         inject = (
             f'   .fimport_{extra_fimport} ALIGN(16) : {{\n'
@@ -139,6 +151,8 @@ def main():
     ap.add_argument('--max-text-mib', type=float, default=24.0)
     ap.add_argument('--compile-only', action='store_true', help='Compile .o + generate exports/ld without final link')
     ap.add_argument('--clean-intermediates', action='store_true', help='Remove .o/.elf/.S/.ld after packing .rpl')
+    ap.add_argument('--no-strip-none-relocs', action='store_true',
+                    help='Skip post-elf2rpl R_PPC_NONE relocation stripping')
     ap.add_argument('-j', type=int, default=os.cpu_count() or 4)
     args = ap.parse_args()
 
@@ -184,9 +198,9 @@ def main():
         of = out_dir / (cf.stem + '.o')
         if cf.stem.endswith('_ps'):
             flags = PPC_HOT_PS_CFLAGS
-        elif cf.stem.endswith('_rtcache') or '_t0_' in cf.stem or '_t1_' in cf.stem or '_t2_' in cf.stem or cf.stem.startswith('sdk_hot_'):
+        elif cf.stem.endswith('_rtcache') or '_t0_' in cf.stem or '_t1_' in cf.stem or cf.stem.startswith('sdk_hot_'):
             flags = PPC_T0_CFLAGS
-        elif '_hot_' in cf.stem:
+        elif '_hot_' in cf.stem or '_t2_' in cf.stem:
             flags = PPC_HOT_CFLAGS
         else:
             flags = PPC_CFLAGS
@@ -309,7 +323,25 @@ def main():
     if bad_self_loops:
         sys.exit(f'{rpl_name}: FAILED spin-loop self-branch audit ({len(bad_self_loops)} `b .` insns): {bad_self_loops[:5]}')
     run_cmd(['elf2rpl', '-r', str(elf_path), str(rpl_path)], env, 'elf2rpl')
-    print(f'{rpl_name}: packed {rpl_path} (rpl={rpl_path.stat().st_size:,} B, elf .text={elf_text:,} B / {elf_text/1048576.0:.2f} MiB, lwarx/stwcx rA!=0: 0, b.: 0)')
+    strip_note = ''
+    if not args.no_strip_none_relocs:
+        recomp_dir = str(Path(__file__).resolve().parent)
+        if recomp_dir not in sys.path:
+            sys.path.insert(0, recomp_dir)
+        from strip_rpl_none_relocs import strip_rpl_file
+        readrpl_cand = Path(env['DEVKITPRO']) / 'tools/bin/readrpl'
+        st = strip_rpl_file(
+            rpl_path,
+            rpl_path,
+            verify=True,
+            readrpl_bin=str(readrpl_cand) if readrpl_cand.is_file() else None,
+        )
+        strip_note = (
+            f', stripped R_PPC_NONE={st.stripped_none_relocs:,}/{st.total_relocs_before:,} '
+            f'(disk -{st.old_file_bytes - st.new_file_bytes:,} B, '
+            f'tempSize 0x{st.old_temp_size:x}->0x{st.new_temp_size:x})'
+        )
+    print(f'{rpl_name}: packed {rpl_path} (rpl={rpl_path.stat().st_size:,} B, elf .text={elf_text:,} B / {elf_text/1048576.0:.2f} MiB, lwarx/stwcx rA!=0: 0, b.: 0{strip_note})')
 
     if args.clean_intermediates:
         for f in [*objs, *extra_objs, elf_path, def_path, exp_s, start_c, ld_path]:

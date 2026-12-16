@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-NX_MAIN="${ROOT_DIR}/../nx-main"
+NX_MAIN="${ACNH_NX_MAIN_DIR:-${ROOT_DIR}/../nx-main}"
 OUT_DIR="${ROOT_DIR}/build/shaders"
 OUT_BIN="${OUT_DIR}/maxwell_cli"
 

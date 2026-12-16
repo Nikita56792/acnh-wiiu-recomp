@@ -31,11 +31,23 @@
 #endif
 
 #ifndef GAME_HOT_HLE_STANDALONE
+#include "acnh_perf_hooks.h"
 #include "game_hot_hle_t13_hk.h"
 #include "game_hot_hle_t15_ui_hk.h"
 #include "rt.h"
 extern void hle_nn_os_lock_mutex(Cpu *c);
 extern void hle_nn_os_unlock_mutex(Cpu *c);
+extern uint32_t rt_current_core(const Cpu *c);
+#if !defined(__WIIU__)
+// Wave Q5 + Wave T: Weak fallback stubs for host tests (strong definitions in acnh_perf_hooks.c).
+__attribute__((weak)) uint32_t acnh_perf_get_cloth_lod(uint32_t core_idx) {
+    (void)core_idx;
+    return 0u;
+}
+__attribute__((weak)) void acnh_perf_set_cloth_lod(uint32_t core_idx, uint32_t lod) {
+    (void)core_idx;
+    (void)lod;
+}
 // W28: Weak stubs overridden by strong exports in game_hot_hle_t12_sys.c for Core-2 cloth fan-out.
 __attribute__((weak)) uint32_t t12_amc_can_fanout_cloth(const Cpu *c) {
     (void)c;
@@ -53,9 +65,14 @@ __attribute__((weak)) uint32_t t12_amc_try_fanout_cloth_insts(
     return 0u;
 }
 #else
-#ifndef ACNH_HOT
-#define ACNH_HOT
+extern uint32_t t12_amc_can_fanout_cloth(const Cpu *c);
+extern uint32_t t12_amc_try_fanout_cloth_insts(
+    Cpu *c,
+    uint32_t count,
+    void (*fn)(Cpu *c, uint32_t idx, void *user),
+    void *user);
 #endif
+#else
 void guest_call(Cpu *c, uint64_t addr);
 #endif
 
@@ -107,28 +124,51 @@ ACNH_ALWAYS_INLINE float t17_u32_to_f32(uint32_t u) {
 }
 
 ACNH_ALWAYS_INLINE float t17_fneg(float f) {
+#ifdef __WIIU__
+    float r;
+    __asm__("fneg %0, %1" : "=f"(r) : "f"(f));
+    return r;
+#else
     return t17_u32_to_f32(t17_f32_to_u32(f) ^ 0x80000000u);
+#endif
 }
 
 ACNH_ALWAYS_INLINE float t17_fabs(float f) {
+#ifdef __WIIU__
+    float r;
+    __asm__("fabs %0, %1" : "=f"(r) : "f"(f));
+    return r;
+#else
     return t17_u32_to_f32(t17_f32_to_u32(f) & 0x7fffffffu);
+#endif
 }
 
-// ARM64 fmin/fmax semantics (for finite/non-NaN inputs; matches NaN propagation of ARM64 fmin/fmax).
+// ARM64 fmin/fmax semantics (0-ULP bit-exact including NaN propagation and -0.0/+0.0).
 ACNH_ALWAYS_INLINE float t17_fmin(float a, float b) {
-    if (a != a || b != b) return (a != a) ? a : b;
-    if (a == 0.0f && b == 0.0f) {
+    if (__builtin_expect(a < b, 1)) return a;
+    if (__builtin_expect(b < a, 1)) return b;
+    if (__builtin_expect(a == b, 1)) {
+        if (a != 0.0f) return a;
         return (t17_f32_to_u32(a) & 0x80000000u) ? a : b;
     }
-    return (a < b) ? a : b;
+    return (a != a) ? a : b;
 }
 
 ACNH_ALWAYS_INLINE float t17_fmax(float a, float b) {
-    if (a != a || b != b) return (a != a) ? a : b;
-    if (a == 0.0f && b == 0.0f) {
+    if (__builtin_expect(a > b, 1)) return a;
+    if (__builtin_expect(b > a, 1)) return b;
+    if (__builtin_expect(a == b, 1)) {
+        if (a != 0.0f) return a;
         return (t17_f32_to_u32(a) & 0x80000000u) ? b : a;
     }
-    return (a > b) ? a : b;
+    return (a != a) ? a : b;
+}
+
+// 0-ULP exact t17_fmin(t17_fmax(s, 0.0f), 1.0f): -0.0f -> +0.0f, NaN preserved.
+ACNH_ALWAYS_INLINE float t17_clamp01(float s) {
+    if (s <= 0.0f) return 0.0f;
+    if (s >= 1.0f) return 1.0f;
+    return s;
 }
 
 ACNH_ALWAYS_INLINE float v_get_f32(const Cpu *c, uint32_t reg) {
@@ -264,8 +304,7 @@ static inline float t17_arm_frsqrts_f32(float a, float b) {
     return fmaf(t17_fneg(a), b, 3.0f) * 0.5f;
 }
 
-// 1-step NR with fcmle<=0 zero-mask
-static inline float t17_arm_rsqrt1_safe(float d) {
+static __attribute__((noinline)) float t17_arm_rsqrt1_safe_slow(float d) {
     float r = t17_arm_frsqrte_f32(d);
     float s = t17_arm_frsqrts_f32(d, r * r);
     float out = r * s;
@@ -273,19 +312,64 @@ static inline float t17_arm_rsqrt1_safe(float d) {
     return out;
 }
 
+// 1-step NR with fcmle<=0 zero-mask (fast path for normal positive d >= 2^-125)
+ACNH_ALWAYS_INLINE float t17_arm_rsqrt1_safe(float d) {
+    uint32_t x = t17_f32_to_u32(d);
+    if (__builtin_expect((x - 0x01000000u) < 0x7e800000u, 1)) {
+        uint32_t e   = x >> 23;
+        uint32_t odd = e & 1u;
+        uint32_t idx = ((1u - odd) << 7) + ((x & 0x7fffffu) >> (15u + odd));
+        uint32_t re  = (380u - e) >> 1;
+        float    r   = t17_u32_to_f32((re << 23) | ((uint32_t)t17_rsqrt_tab[idx] << 15));
+        float    s   = fmaf(t17_fneg(d) * 0.5f, r * r, 1.5f);
+        return r * s;
+    }
+    return t17_arm_rsqrt1_safe_slow(d);
+}
+
 // 2-step NR without zero-mask
 static inline float t17_arm_rsqrt2_raw(float d) {
+    uint32_t x = t17_f32_to_u32(d);
+    if (__builtin_expect((x - 0x01000000u) < 0x7e800000u, 1)) {
+        uint32_t e   = x >> 23;
+        uint32_t odd = e & 1u;
+        uint32_t idx = ((1u - odd) << 7) + ((x & 0x7fffffu) >> (15u + odd));
+        uint32_t re  = (380u - e) >> 1;
+        float    r   = t17_u32_to_f32((re << 23) | ((uint32_t)t17_rsqrt_tab[idx] << 15));
+        float    ndh = t17_fneg(d) * 0.5f;
+        r = r * fmaf(ndh, r * r, 1.5f);
+        r = fmaf(ndh, r * r, 1.5f) * r;
+        return r;
+    }
     float r = t17_arm_frsqrte_f32(d);
     r = r * t17_arm_frsqrts_f32(d, r * r);
     r = t17_arm_frsqrts_f32(d, r * r) * r;
     return r;
 }
 
-// 2-step NR with fcmle<=0 zero-mask
-static inline float t17_arm_rsqrt2_safe(float d) {
-    float r = t17_arm_rsqrt2_raw(d);
+static __attribute__((noinline)) float t17_arm_rsqrt2_safe_slow(float d) {
+    float r = t17_arm_frsqrte_f32(d);
+    r = r * t17_arm_frsqrts_f32(d, r * r);
+    r = t17_arm_frsqrts_f32(d, r * r) * r;
     if (d <= 0.0f) return 0.0f;
     return r;
+}
+
+// 2-step NR with fcmle<=0 zero-mask (fast path for normal positive d >= 2^-125)
+ACNH_ALWAYS_INLINE float t17_arm_rsqrt2_safe(float d) {
+    uint32_t x = t17_f32_to_u32(d);
+    if (__builtin_expect((x - 0x01000000u) < 0x7e800000u, 1)) {
+        uint32_t e   = x >> 23;
+        uint32_t odd = e & 1u;
+        uint32_t idx = ((1u - odd) << 7) + ((x & 0x7fffffu) >> (15u + odd));
+        uint32_t re  = (380u - e) >> 1;
+        float    r   = t17_u32_to_f32((re << 23) | ((uint32_t)t17_rsqrt_tab[idx] << 15));
+        float    ndh = t17_fneg(d) * 0.5f;
+        r = r * fmaf(ndh, r * r, 1.5f);
+        r = fmaf(ndh, r * r, 1.5f) * r;
+        return r;
+    }
+    return t17_arm_rsqrt2_safe_slow(d);
 }
 
 // ============================================================================
@@ -343,12 +427,298 @@ ACNH_ALWAYS_INLINE T17Vec4 mat4_xform_pt(T17Vec4 c0, T17Vec4 c1, T17Vec4 c2, T17
     return v4_add(c3, v4_add(t2, v4_add(t0, t1)));
 }
 
+#ifdef __WIIU__
+typedef uint32_t __attribute__((may_alias)) t17_u32a;
+
+// 0-ULP bit-exact Paired-Singles capsule broadphase helpers (self-contained __asm__ blocks:
+// ZERO paired-single values carried in C `double` variables across C code/calls/branches).
+ACNH_ALWAYS_INLINE float t17_cap_proj_ps(
+    const T17Vec4 *p_in, const T17Vec4 *cap_start, const T17Vec4 *cap_axis) {
+    double a0, a1, b0, b1;
+    float proj;
+    __asm__ volatile(
+        "psq_l   %[a0],   0(%[pin]), 0, 0\n\t"
+        "psq_l   %[a1],   8(%[pin]), 0, 0\n\t"
+        "psq_l   %[b0],   0(%[cs]),  0, 0\n\t"
+        "psq_l   %[b1],   8(%[cs]),  0, 0\n\t"
+        "ps_sub  %[a0],   %[a0],     %[b0]\n\t"
+        "ps_sub  %[a1],   %[a1],     %[b1]\n\t"
+        "psq_l   %[b0],   0(%[ca]),  0, 0\n\t"
+        "psq_l   %[b1],   8(%[ca]),  0, 0\n\t"
+        "ps_mul  %[a0],   %[b0],     %[a0]\n\t"
+        "ps_mul  %[a1],   %[b1],     %[a1]\n\t"
+        "ps_sum0 %[a0],   %[a0],     %[a0], %[a0]\n\t"
+        "ps_add  %[proj], %[a0],     %[a1]\n\t"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1),
+          [b0] "=&f"(b0), [b1] "=&f"(b1),
+          [proj] "=&f"(proj)
+        : [pin] "b"(p_in), [cs] "b"(cap_start), [ca] "b"(cap_axis),
+          "m"(*p_in), "m"(*cap_start), "m"(*cap_axis)
+    );
+    return proj;
+}
+
+ACNH_ALWAYS_INLINE float t17_cap_dist2_ps(
+    const T17Vec4 *p_in, const T17Vec4 *cap_start, const T17Vec4 *cap_axis, float t) {
+    double a0, a1, b0, b1;
+    float dot3;
+    __asm__ volatile(
+        "psq_l    %[a0],   0(%[ca]),  0, 0\n\t"
+        "psq_l    %[a1],   8(%[ca]),  0, 0\n\t"
+        "ps_muls0 %[a0],   %[a0],     %[tv]\n\t"
+        "ps_muls0 %[a1],   %[a1],     %[tv]\n\t"
+        "psq_l    %[b0],   0(%[cs]),  0, 0\n\t"
+        "psq_l    %[b1],   8(%[cs]),  0, 0\n\t"
+        "ps_add   %[a0],   %[b0],     %[a0]\n\t"
+        "ps_add   %[a1],   %[b1],     %[a1]\n\t"
+        "psq_l    %[b0],   0(%[pin]), 0, 0\n\t"
+        "psq_l    %[b1],   8(%[pin]), 0, 0\n\t"
+        "ps_sub   %[a0],   %[b0],     %[a0]\n\t"
+        "ps_sub   %[a1],   %[b1],     %[a1]\n\t"
+        "ps_mul   %[a0],   %[a0],     %[a0]\n\t"
+        "ps_mul   %[a1],   %[a1],     %[a1]\n\t"
+        "ps_sum0  %[a0],   %[a0],     %[a0], %[a0]\n\t"
+        "ps_add   %[dot3], %[a0],     %[a1]\n\t"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1),
+          [b0] "=&f"(b0), [b1] "=&f"(b1),
+          [dot3] "=&f"(dot3)
+        : [pin] "b"(p_in), [cs] "b"(cap_start), [ca] "b"(cap_axis),
+          [tv] "f"(t),
+          "m"(*p_in), "m"(*cap_start), "m"(*cap_axis)
+    );
+    return dot3;
+}
+
+ACNH_ALWAYS_INLINE void t17_cap_hit_vectors_ps(
+    const T17Vec4 *p_in, const T17Vec4 *cap_start, const T17Vec4 *cap_axis, float t,
+    T17Vec4 *p_out, T17Vec4 *cp_out, T17Vec4 *df_out) {
+    double a0, a1, b0, b1;
+    __asm__ volatile(
+        "psq_l    %[a0], 0(%[ca]),  0, 0\n\t"
+        "psq_l    %[a1], 8(%[ca]),  0, 0\n\t"
+        "ps_muls0 %[a0], %[a0],     %[tv]\n\t"
+        "ps_muls0 %[a1], %[a1],     %[tv]\n\t"
+        "psq_l    %[b0], 0(%[cs]),  0, 0\n\t"
+        "psq_l    %[b1], 8(%[cs]),  0, 0\n\t"
+        "ps_add   %[a0], %[b0],     %[a0]\n\t"
+        "ps_add   %[a1], %[b1],     %[a1]\n\t"
+        "psq_st   %[a0], 0(%[cp]),  0, 0\n\t"
+        "psq_st   %[a1], 8(%[cp]),  0, 0\n\t"
+        "psq_l    %[b0], 0(%[pin]), 0, 0\n\t"
+        "psq_l    %[b1], 8(%[pin]), 0, 0\n\t"
+        "psq_st   %[b0], 0(%[po]),  0, 0\n\t"
+        "psq_st   %[b1], 8(%[po]),  0, 0\n\t"
+        "ps_sub   %[a0], %[b0],     %[a0]\n\t"
+        "ps_sub   %[a1], %[b1],     %[a1]\n\t"
+        "psq_st   %[a0], 0(%[df]),  0, 0\n\t"
+        "psq_st   %[a1], 8(%[df]),  0, 0\n\t"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1),
+          [b0] "=&f"(b0), [b1] "=&f"(b1),
+          "=m"(*p_out), "=m"(*cp_out), "=m"(*df_out)
+        : [pin] "b"(p_in), [cs] "b"(cap_start), [ca] "b"(cap_axis),
+          [po] "b"(p_out), [cp] "b"(cp_out), [df] "b"(df_out),
+          [tv] "f"(t),
+          "m"(*p_in), "m"(*cap_start), "m"(*cap_axis)
+    );
+}
+
+// 0-ULP bit-exact Paired-Singles distance link solver for native-buffer particle pair (ia, ib).
+// Self-contained __asm__ blocks: df is staged via psq_st into aligned(16) df_buf[4] so ZERO
+// paired-single values survive across t17_arm_rsqrt1_safe(d2) or C scalar math.
+static inline void t17_link_solve_nb_ps(
+    T17Vec4 *pa_ptr, T17Vec4 *pb_ptr,
+    float wa, float wb, float rest, float stiff, float stiffness_scale) {
+    float __attribute__((aligned(16))) df_buf[4];
+    float d2;
+    {
+        double a0, a1, b0, b1;
+        __asm__ volatile(
+            "psq_l   %[a0], 0(%[pa]), 0, 0\n\t"
+            "psq_l   %[a1], 8(%[pa]), 0, 0\n\t"
+            "psq_l   %[b0], 0(%[pb]), 0, 0\n\t"
+            "psq_l   %[b1], 8(%[pb]), 0, 0\n\t"
+            "ps_sub  %[b0], %[b0],    %[a0]\n\t"
+            "ps_sub  %[b1], %[b1],    %[a1]\n\t"
+            "psq_st  %[b0], 0(%[df]), 0, 0\n\t"
+            "psq_st  %[b1], 8(%[df]), 0, 0\n\t"
+            "ps_mul  %[a0], %[b0],    %[b0]\n\t"
+            "ps_mul  %[a1], %[b1],    %[b1]\n\t"
+            "ps_sum0 %[a0], %[a0],    %[a0], %[a0]\n\t"
+            "ps_add  %[d2], %[a0],    %[a1]\n\t"
+            : [d2] "=&f"(d2),
+              [a0] "=&f"(a0), [a1] "=&f"(a1),
+              [b0] "=&f"(b0), [b1] "=&f"(b1),
+              "=m"(df_buf)
+            : [pa] "b"(pa_ptr), [pb] "b"(pb_ptr), [df] "b"(df_buf),
+              "m"(*pa_ptr), "m"(*pb_ptr)
+        );
+    }
+    float invd = t17_arm_rsqrt1_safe(d2);
+    float dist = d2 * invd;
+    float corr = stiffness_scale * ((dist - rest) * stiff);
+    {
+        double df_xy, df_zw, p_xy, p_zw, t0, t1;
+        __asm__ volatile(
+            "psq_l    %[df_xy], 0(%[df]), 0, 0\n\t"
+            "psq_l    %[df_zw], 8(%[df]), 0, 0\n\t"
+            "ps_muls0 %[df_xy], %[df_xy], %[invd]\n\t"
+            "ps_muls0 %[df_zw], %[df_zw], %[invd]\n\t"
+            "ps_muls0 %[df_xy], %[df_xy], %[corr]\n\t"
+            "ps_muls0 %[df_zw], %[df_zw], %[corr]\n\t"
+            "psq_l    %[p_xy],  0(%[pa]), 0, 0\n\t"
+            "psq_l    %[p_zw],  8(%[pa]), 0, 0\n\t"
+            "ps_muls0 %[t0],    %[df_xy], %[wa]\n\t"
+            "ps_muls0 %[t1],    %[df_zw], %[wa]\n\t"
+            "ps_add   %[p_xy],  %[p_xy],  %[t0]\n\t"
+            "ps_add   %[p_zw],  %[p_zw],  %[t1]\n\t"
+            "psq_st   %[p_xy],  0(%[pa]), 0, 0\n\t"
+            "psq_st   %[p_zw],  8(%[pa]), 0, 0\n\t"
+            // Reload pb AFTER storing pa so pa_ptr == pb_ptr matches scalar semantics
+            "psq_l    %[p_xy],  0(%[pb]), 0, 0\n\t"
+            "psq_l    %[p_zw],  8(%[pb]), 0, 0\n\t"
+            "ps_muls0 %[t0],    %[df_xy], %[wb]\n\t"
+            "ps_muls0 %[t1],    %[df_zw], %[wb]\n\t"
+            "ps_sub   %[p_xy],  %[p_xy],  %[t0]\n\t"
+            "ps_sub   %[p_zw],  %[p_zw],  %[t1]\n\t"
+            "psq_st   %[p_xy],  0(%[pb]), 0, 0\n\t"
+            "psq_st   %[p_zw],  8(%[pb]), 0, 0\n\t"
+            : [df_xy] "=&f"(df_xy), [df_zw] "=&f"(df_zw),
+              [p_xy]  "=&f"(p_xy),  [p_zw]  "=&f"(p_zw),
+              [t0]    "=&f"(t0),    [t1]    "=&f"(t1),
+              "+m"(*pa_ptr), "+m"(*pb_ptr)
+            : [df]   "b"(df_buf), [pa] "b"(pa_ptr), [pb] "b"(pb_ptr),
+              [invd] "f"(invd),   [corr] "f"(corr), [wa] "f"(wa), [wb] "f"(wb),
+              "m"(df_buf)
+        );
+    }
+}
+
+// 0-ULP bit-exact Paired-Singles 4x4 collider transform multiply (batched LE->BE stage, NO FMA).
+static inline void t17_collider_mul_4x4_ps(
+    const uint8_t *m, uint32_t off_tf, uint32_t bone_tf, T17Vec4 out[4]) {
+    float __attribute__((aligned(16))) o[16];
+    float __attribute__((aligned(16))) b[16];
+    t17_u32a *ou = (t17_u32a *)o;
+    t17_u32a *bu = (t17_u32a *)b;
+    const uint8_t *os = m + off_tf;
+    const uint8_t *bs = m + bone_tf;
+    for (uint32_t j = 0u; j < 16u; j++) ou[j] = le_ld32(os + (j << 2));
+    for (uint32_t j = 0u; j < 16u; j++) bu[j] = le_ld32(bs + (j << 2));
+
+    double b0a, b0b, b1a, b1b, b2a, b2b, oxy, oz, t0a, t0b, t1a, t1b;
+    __asm__ volatile(
+        "psq_l    %[b0a],  0(%[bp]), 0, 0\n\t"
+        "psq_l    %[b0b],  8(%[bp]), 0, 0\n\t"
+        "psq_l    %[b1a], 16(%[bp]), 0, 0\n\t"
+        "psq_l    %[b1b], 24(%[bp]), 0, 0\n\t"
+        "psq_l    %[b2a], 32(%[bp]), 0, 0\n\t"
+        "psq_l    %[b2b], 40(%[bp]), 0, 0\n\t"
+        // n0 = ((b0*o0.x) + (b1*o0.y)) + (b2*o0.z)
+        "psq_l    %[oxy],  0(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],   8(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "psq_st   %[t0a],  0(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b],  8(%[dp]), 0, 0\n\t"
+        // n1 = (b2*o1.z) + ((b0*o1.x) + (b1*o1.y))
+        "psq_l    %[oxy], 16(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],  24(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "psq_st   %[t0a], 16(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b], 24(%[dp]), 0, 0\n\t"
+        // n2 = (b2*o2.z) + ((b0*o2.x) + (b1*o2.y))
+        "psq_l    %[oxy], 32(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],  40(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t0a], %[t1a]\n\t"
+        "ps_add   %[t0b], %[t0b], %[t1b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "psq_st   %[t0a], 32(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b], 40(%[dp]), 0, 0\n\t"
+        // n3 = (b2*o3.z) + ((b1*o3.y) + (b3 + (b0*o3.x)))
+        "psq_l    %[oxy], 48(%[op]), 0, 0\n\t"
+        "psq_l    %[oz],  56(%[op]), 1, 0\n\t"
+        "ps_muls0 %[t0a], %[b0a], %[oxy]\n\t"
+        "ps_muls0 %[t0b], %[b0b], %[oxy]\n\t"
+        "psq_l    %[b0a], 48(%[bp]), 0, 0\n\t"
+        "psq_l    %[b0b], 56(%[bp]), 0, 0\n\t"
+        "ps_add   %[t0a], %[b0a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[b0b], %[t0b]\n\t"
+        "ps_muls1 %[t1a], %[b1a], %[oxy]\n\t"
+        "ps_muls1 %[t1b], %[b1b], %[oxy]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "ps_muls0 %[t1a], %[b2a], %[oz]\n\t"
+        "ps_muls0 %[t1b], %[b2b], %[oz]\n\t"
+        "ps_add   %[t0a], %[t1a], %[t0a]\n\t"
+        "ps_add   %[t0b], %[t1b], %[t0b]\n\t"
+        "psq_st   %[t0a], 48(%[dp]), 0, 0\n\t"
+        "psq_st   %[t0b], 56(%[dp]), 0, 0\n\t"
+        : [b0a] "=&f"(b0a), [b0b] "=&f"(b0b), [b1a] "=&f"(b1a), [b1b] "=&f"(b1b),
+          [b2a] "=&f"(b2a), [b2b] "=&f"(b2b), [oxy] "=&f"(oxy), [oz] "=&f"(oz),
+          [t0a] "=&f"(t0a), [t0b] "=&f"(t0b), [t1a] "=&f"(t1a), [t1b] "=&f"(t1b),
+          "=m"(*(T17Vec4 (*)[4])out)
+        : [op] "b"(o), [bp] "b"(b), [dp] "b"(out), "m"(o), "m"(b)
+    );
+}
+
+// 0-ULP bit-exact Paired-Singles fixed-particle lerp from LE (prev, cur) pair at `src`.
+static inline void t17_lerp_v4_le_ps(
+    const uint8_t *m, uint32_t src, float t0, float t1, T17Vec4 *out) {
+    float __attribute__((aligned(16))) buf[8];
+    t17_u32a *bu = (t17_u32a *)buf;
+    const uint8_t *sp = m + src;
+    for (uint32_t j = 0u; j < 8u; j++) bu[j] = le_ld32(sp + (j << 2));
+    double a0, a1, b0, b1;
+    __asm__ volatile(
+        "psq_l    %[a0],  0(%[sp]), 0, 0\n\t"
+        "psq_l    %[a1],  8(%[sp]), 0, 0\n\t"
+        "psq_l    %[b0], 16(%[sp]), 0, 0\n\t"
+        "psq_l    %[b1], 24(%[sp]), 0, 0\n\t"
+        "ps_muls0 %[a0], %[a0], %[t0]\n\t"
+        "ps_muls0 %[a1], %[a1], %[t0]\n\t"
+        "ps_muls0 %[b0], %[b0], %[t1]\n\t"
+        "ps_muls0 %[b1], %[b1], %[t1]\n\t"
+        "ps_add   %[a0], %[a0], %[b0]\n\t"
+        "ps_add   %[a1], %[a1], %[b1]\n\t"
+        "psq_st   %[a0],  0(%[dp]), 0, 0\n\t"
+        "psq_st   %[a1],  8(%[dp]), 0, 0\n\t"
+        : [a0] "=&f"(a0), [a1] "=&f"(a1), [b0] "=&f"(b0), [b1] "=&f"(b1),
+          "=m"(*out)
+        : [sp] "b"(buf), [dp] "b"(out), [t0] "f"(t0), [t1] "f"(t1), "m"(buf)
+    );
+}
+#endif
+
 // ============================================================================
 // 1. 0x03139f40: hclCapsuleShape::collideParticles (6,157 insns -> batch-16 + remainder)
 //    Inlines 0x030828a0 (hclCapsuleShape world-space setup, 36 insns).
 // ============================================================================
 
-ACNH_HOT void hle_game_03139f40(Cpu *c) {
+void hle_game_03139f40(Cpu *c) {
     uint8_t *m = c->mem;
     uint32_t collider    = (uint32_t)c->x[0];
     uint32_t indices_arr = (uint32_t)c->x[1];
@@ -413,28 +783,34 @@ ACNH_HOT void hle_game_03139f40(Cpu *c) {
             idx_ptr += 0x20u;
 
             // Load all 16 particle positions before any writes (preserves exact aliasing semantics)
+            const int cap_r_ok = (cap_radius >= 0.0f && cap_radius < 1e17f);
             uint32_t any_hit = 0u;
             for (uint32_t g = 0u; g < 4u; g++) {
                 uint32_t gmask = 0u;
                 for (uint32_t lane = 0u; lane < 4u; lane++) {
                     uint32_t i = (g << 2) + lane;
-                    T17Vec4 p = m_ldv4(m, pos_base + ((uint32_t)pidx[i] << 4));
-                    ppos[i] = p;
+                    T17Vec4 p  = m_ldv4(m, pos_base + ((uint32_t)pidx[i] << 4));
+                    float   rd = prad[i];
 
                     float proj = v4_dot3(cap_axis, v4_sub(p, cap_start));
-                    float t    = t17_fmin(t17_fmax(proj * inv_sq, 0.0f), 1.0f);
+                    float t    = t17_clamp01(proj * inv_sq);
                     T17Vec4 cp = v4_add(cap_start, v4_scale(cap_axis, t));
-                    closest[i] = cp;
-
                     T17Vec4 df = v4_sub(p, cp);
-                    diff[i]    = df;
                     float d2   = eps + v4_dot3(df, df);
+                    if (__builtin_expect(cap_r_ok && rd >= 0.0f && rd < 1e17f, 1)) {
+                        float sum_r = cap_radius + rd;
+                        if (__builtin_expect(d2 > (sum_r * sum_r) * 1.01f + 1e-4f, 1)) {
+                            continue;
+                        }
+                    }
                     float invd = t17_arm_rsqrt2_safe(d2);
-                    inv_dist[i] = invd;
-
                     float dist = d2 * invd;
-                    float pen  = (dist - cap_radius) - prad[i];
+                    float pen  = (dist - cap_radius) - rd;
                     if (pen < 0.0f) {
+                        ppos[i]     = p;
+                        closest[i]  = cp;
+                        diff[i]     = df;
+                        inv_dist[i] = invd;
                         gmask |= (1u << lane);
                     }
                 }
@@ -529,6 +905,13 @@ ACNH_HOT void hle_game_03139f40(Cpu *c) {
 
             T17Vec4 df   = v4_sub(p, cp);
             float   d2   = v4_dot3(df, df);
+            if (__builtin_expect(cap_radius >= 0.0f && cap_radius < 1e17f &&
+                                 prad >= 0.0f && prad < 1e17f, 1)) {
+                float sum_r = cap_radius + prad;
+                if (__builtin_expect(d2 > (sum_r * sum_r) * 1.01f + 1e-4f, 1)) {
+                    continue;
+                }
+            }
             float   invd = t17_arm_rsqrt2_safe(d2);
             float   dist = d2 * invd;
             float   pen  = (dist - cap_radius) - prad;
@@ -564,7 +947,7 @@ ACNH_HOT void hle_game_03139f40(Cpu *c) {
 // Native-endian stack-buffer fast path for hclCapsuleShape::collideParticles (0x03139f40):
 // Operates directly on nb->pos[], nb->prev[], nb->pdata[] (ZERO per-particle LE loads/stores,
 // ZERO guest LIFO rad/fric array copies!). 100% 0-ULP identical to hle_game_03139f40.
-ACNH_HOT void hle_game_03139f40_direct_nb(
+void hle_game_03139f40_direct_nb(
     const uint8_t *m,
     uint32_t collider,
     const uint16_t *pidx_list,
@@ -586,10 +969,10 @@ ACNH_HOT void hle_game_03139f40_direct_nb(
     T17Vec4 local_end   = m_ldv4(m, shape + 0x30u);
     float   cap_radius  = m_ldf32(m, shape + 0x50u);
 
-    T17Vec4 cap_start = mat4_xform_pt(col0, col1, col2, col3, local_start);
+    T17Vec4 __attribute__((aligned(16))) cap_start = mat4_xform_pt(col0, col1, col2, col3, local_start);
     T17Vec4 cap_end   = mat4_xform_pt(col0, col1, col2, col3, local_end);
 
-    T17Vec4 cap_axis = v4_sub(cap_end, cap_start);
+    T17Vec4 __attribute__((aligned(16))) cap_axis = v4_sub(cap_end, cap_start);
     float   axis_d2  = v4_dot3(cap_axis, cap_axis);
     float   axis_inv = t17_arm_rsqrt2_safe(axis_d2);
     float   axis_len = axis_d2 * axis_inv;
@@ -603,6 +986,10 @@ ACNH_HOT void hle_game_03139f40_direct_nb(
     uint32_t num_batches = (num_particles >> 4) & 0xffffu;
     uint32_t cursor = 0u;
     uint8_t  wrote_any = 0u;
+    const int cap_r_ok = (cap_radius >= 0.0f && cap_radius < 1e17f);
+#ifdef __WIIU__
+    const int ps_aligned = (((uintptr_t)pos_nb) & 7u) == 0u;
+#endif
 
     if (num_batches != 0u) {
         T17Vec4 lin_vel = m_ldv4(m, collider + 0x60u);
@@ -612,9 +999,9 @@ ACNH_HOT void hle_game_03139f40_direct_nb(
         for (uint32_t b = 0u; b < num_batches; b++) {
             uint16_t pidx[16];
             float    prad[16];
-            T17Vec4  ppos[16];
-            T17Vec4  closest[16];
-            T17Vec4  diff[16];
+            T17Vec4  ppos[16]    __attribute__((aligned(16)));
+            T17Vec4  closest[16] __attribute__((aligned(16)));
+            T17Vec4  diff[16]    __attribute__((aligned(16)));
             float    inv_dist[16];
             uint32_t hit_mask[4] = { 0u, 0u, 0u, 0u };
 
@@ -624,27 +1011,57 @@ ACNH_HOT void hle_game_03139f40_direct_nb(
                 for (uint32_t lane = 0u; lane < 4u; lane++) {
                     uint32_t i  = (g << 2) + lane;
                     uint16_t id = pidx_list[cursor + i];
-                    pidx[i] = id;
-                    float   rd = pdata_nb[id].rad;
-                    prad[i] = rd;
-                    T17Vec4 p  = pos_nb[id];
-                    ppos[i] = p;
-
-                    float proj = v4_dot3(cap_axis, v4_sub(p, cap_start));
-                    float t    = t17_fmin(t17_fmax(proj * inv_sq, 0.0f), 1.0f);
-                    T17Vec4 cp = v4_add(cap_start, v4_scale(cap_axis, t));
-                    closest[i] = cp;
-
-                    T17Vec4 df = v4_sub(p, cp);
-                    diff[i]    = df;
-                    float d2   = eps + v4_dot3(df, df);
-                    float invd = t17_arm_rsqrt2_safe(d2);
-                    inv_dist[i] = invd;
-
-                    float dist = d2 * invd;
-                    float pen  = (dist - cap_radius) - rd;
-                    if (pen < 0.0f) {
-                        gmask |= (1u << lane);
+                    float   rd  = pdata_nb[id].rad;
+#ifdef __WIIU__
+                    if (__builtin_expect(ps_aligned, 1)) {
+                        float proj = t17_cap_proj_ps(&pos_nb[id], &cap_start, &cap_axis);
+                        float t    = t17_clamp01(proj * inv_sq);
+                        float d2   = eps + t17_cap_dist2_ps(&pos_nb[id], &cap_start, &cap_axis, t);
+                        if (__builtin_expect(cap_r_ok && rd >= 0.0f && rd < 1e17f, 1)) {
+                            float sum_r = cap_radius + rd;
+                            if (__builtin_expect(d2 > (sum_r * sum_r) * 1.01f + 1e-4f, 1)) {
+                                continue;
+                            }
+                        }
+                        float invd = t17_arm_rsqrt2_safe(d2);
+                        float dist = d2 * invd;
+                        float pen  = (dist - cap_radius) - rd;
+                        if (pen < 0.0f) {
+                            pidx[i]     = id;
+                            prad[i]     = rd;
+                            inv_dist[i] = invd;
+                            t17_cap_hit_vectors_ps(&pos_nb[id], &cap_start, &cap_axis, t,
+                                                   &ppos[i], &closest[i], &diff[i]);
+                            gmask |= (1u << lane);
+                        }
+                        continue;
+                    }
+#endif
+                    {
+                        T17Vec4 p  = pos_nb[id];
+                        float proj = v4_dot3(cap_axis, v4_sub(p, cap_start));
+                        float t    = t17_clamp01(proj * inv_sq);
+                        T17Vec4 cp = v4_add(cap_start, v4_scale(cap_axis, t));
+                        T17Vec4 df = v4_sub(p, cp);
+                        float d2   = eps + v4_dot3(df, df);
+                        if (__builtin_expect(cap_r_ok && rd >= 0.0f && rd < 1e17f, 1)) {
+                            float sum_r = cap_radius + rd;
+                            if (__builtin_expect(d2 > (sum_r * sum_r) * 1.01f + 1e-4f, 1)) {
+                                continue;
+                            }
+                        }
+                        float invd = t17_arm_rsqrt2_safe(d2);
+                        float dist = d2 * invd;
+                        float pen  = (dist - cap_radius) - rd;
+                        if (pen < 0.0f) {
+                            pidx[i]     = id;
+                            prad[i]     = rd;
+                            ppos[i]     = p;
+                            closest[i]  = cp;
+                            diff[i]     = df;
+                            inv_dist[i] = invd;
+                            gmask |= (1u << lane);
+                        }
                     }
                 }
                 hit_mask[g] = gmask;
@@ -718,15 +1135,40 @@ ACNH_HOT void hle_game_03139f40_direct_nb(
             uint32_t id = (uint32_t)pidx_list[cursor + r_idx];
             if (__builtin_expect(id >= n_nb, 0)) continue;
 
-            T17Vec4 p    = pos_nb[id];
-            float   proj = v4_dot3(cap_axis, v4_sub(p, cap_start));
-            float   rawt = inv_sq * proj;
-            float   t    = (rawt < 0.0f) ? 0.0f : t17_fmin(rawt, 1.0f);
-            T17Vec4 cp   = v4_add(cap_start, v4_scale(cap_axis, t));
+            T17Vec4 p;
             float   prad = pdata_nb[id].rad;
-
-            T17Vec4 df   = v4_sub(p, cp);
-            float   d2   = v4_dot3(df, df);
+            T17Vec4 cp, df;
+            float   d2;
+#ifdef __WIIU__
+            if (__builtin_expect(ps_aligned, 1)) {
+                float proj = t17_cap_proj_ps(&pos_nb[id], &cap_start, &cap_axis);
+                float rawt = inv_sq * proj;
+                float t    = (rawt < 0.0f) ? 0.0f : t17_fmin(rawt, 1.0f);
+                d2         = t17_cap_dist2_ps(&pos_nb[id], &cap_start, &cap_axis, t);
+                if (__builtin_expect(cap_r_ok && prad >= 0.0f && prad < 1e17f, 1)) {
+                    float sum_r = cap_radius + prad;
+                    if (__builtin_expect(d2 > (sum_r * sum_r) * 1.01f + 1e-4f, 1)) {
+                        continue;
+                    }
+                }
+                t17_cap_hit_vectors_ps(&pos_nb[id], &cap_start, &cap_axis, t, &p, &cp, &df);
+            } else
+#endif
+            {
+                p          = pos_nb[id];
+                float proj = v4_dot3(cap_axis, v4_sub(p, cap_start));
+                float rawt = inv_sq * proj;
+                float t    = (rawt < 0.0f) ? 0.0f : t17_fmin(rawt, 1.0f);
+                cp         = v4_add(cap_start, v4_scale(cap_axis, t));
+                df         = v4_sub(p, cp);
+                d2         = v4_dot3(df, df);
+                if (__builtin_expect(cap_r_ok && prad >= 0.0f && prad < 1e17f, 1)) {
+                    float sum_r = cap_radius + prad;
+                    if (__builtin_expect(d2 > (sum_r * sum_r) * 1.01f + 1e-4f, 1)) {
+                        continue;
+                    }
+                }
+            }
             float   invd = t17_arm_rsqrt2_safe(d2);
             float   dist = d2 * invd;
             float   pen  = (dist - cap_radius) - prad;
@@ -764,7 +1206,7 @@ ACNH_HOT void hle_game_03139f40_direct_nb(
 // 2. 0x030c35e0: hclStandardLinkConstraintSet::solve (81 insns, pure cloth leaf)
 // ============================================================================
 
-ACNH_HOT void hle_game_030c35e0_nb(Cpu *c, ClothNativeBuf *nb) {
+void hle_game_030c35e0_nb(Cpu *c, ClothNativeBuf *nb) {
     float stiffness_scale = v_get_f32(c, 0);
     if (stiffness_scale <= 0.0f) {
         return;
@@ -793,6 +1235,45 @@ ACNH_HOT void hle_game_030c35e0_nb(Cpu *c, ClothNativeBuf *nb) {
             T17Vec4    *pos_nb   = nb->pos;
             ClothPData *pdata_nb = nb->pdata;
             uint32_t    n_nb     = nb->num_parts;
+#ifdef __WIIU__
+            if (__builtin_expect((((uintptr_t)pos_nb) & 7u) == 0u, 1)) {
+                for (int32_t i = 0; i < count; i++, link_ptr += 0x0cu) {
+                    uint32_t ia    = (uint32_t)m_ld16(m, link_ptr + 0x00u);
+                    uint32_t ib    = (uint32_t)m_ld16(m, link_ptr + 0x02u);
+                    float    rest  = m_ldf32(m, link_ptr + 0x04u);
+                    float    stiff = m_ldf32(m, link_ptr + 0x08u);
+
+                    if (__builtin_expect(ia < n_nb && ib < n_nb, 1)) {
+                        t17_link_solve_nb_ps(&pos_nb[ia], &pos_nb[ib],
+                                             pdata_nb[ia].inv_mass, pdata_nb[ib].inv_mass,
+                                             rest, stiff, stiffness_scale);
+                    } else {
+                        cloth_nbuf_flush(m, nb);
+                        uint32_t idx_a = ia << 4;
+                        uint32_t idx_b = ib << 4;
+                        T17Vec4 pa = m_ldv4(m, pos_base + idx_a);
+                        T17Vec4 pb = m_ldv4(m, pos_base + idx_b);
+                        float   wa = m_ldf32(m, pdata_arr + idx_a + 0x04u);
+                        float   wb = m_ldf32(m, pdata_arr + idx_b + 0x04u);
+
+                        T17Vec4 diff = v4_sub(pb, pa);
+                        float   d2   = v4_dot3(diff, diff);
+                        float   invd = t17_arm_rsqrt1_safe(d2);
+                        float   dist = d2 * invd;
+
+                        float   corr = stiffness_scale * ((dist - rest) * stiff);
+                        T17Vec4 dir  = v4_scale(diff, invd);
+                        T17Vec4 disp = v4_scale(dir, corr);
+
+                        m_stv4(m, pos_base + idx_a, v4_add(pa, v4_scale(disp, wa)));
+                        T17Vec4 pb_cur = m_ldv4(m, pos_base + idx_b);
+                        m_stv4(m, pos_base + idx_b, v4_sub(pb_cur, v4_scale(disp, wb)));
+                        nb->valid = 0u;
+                        cloth_nbuf_ensure_valid(m, nb);
+                    }
+                }
+            } else
+#endif
             for (int32_t i = 0; i < count; i++, link_ptr += 0x0cu) {
                 uint32_t ia    = (uint32_t)m_ld16(m, link_ptr + 0x00u);
                 uint32_t ib    = (uint32_t)m_ld16(m, link_ptr + 0x02u);
@@ -800,10 +1281,10 @@ ACNH_HOT void hle_game_030c35e0_nb(Cpu *c, ClothNativeBuf *nb) {
                 float    stiff = m_ldf32(m, link_ptr + 0x08u);
 
                 if (__builtin_expect(ia < n_nb && ib < n_nb, 1)) {
+                    float wa = pdata_nb[ia].inv_mass;
+                    float wb = pdata_nb[ib].inv_mass;
                     T17Vec4 pa = pos_nb[ia];
                     T17Vec4 pb = pos_nb[ib];
-                    float   wa = pdata_nb[ia].inv_mass;
-                    float   wb = pdata_nb[ib].inv_mass;
 
                     T17Vec4 diff = v4_sub(pb, pa);
                     float   d2   = v4_dot3(diff, diff);
@@ -880,7 +1361,7 @@ ACNH_HOT void hle_game_030c35e0_nb(Cpu *c, ClothNativeBuf *nb) {
     }
 }
 
-ACNH_HOT void hle_game_030c35e0(Cpu *c) {
+void hle_game_030c35e0(Cpu *c) {
     hle_game_030c35e0_nb(c, NULL);
 }
 
@@ -935,7 +1416,7 @@ static inline uint32_t t17_atan2_idx(const uint8_t *m, float dx, float dz) {
     }
 }
 
-static ACNH_HOT void hle_game_01c8e620(Cpu *c) {
+static void hle_game_01c8e620(Cpu *c) {
     uint8_t *m      = c->mem;
     uint32_t self   = (uint32_t)c->x[0];
     uint32_t target = (uint32_t)c->x[1];
@@ -1283,7 +1764,13 @@ static void hk_compute_sim_aabb(Cpu *c, uint8_t *m, uint32_t sim_data, uint16_t 
     }
 }
 
-ACNH_HOT void hle_game_0311eda0(Cpu *c) {
+// Forward declarations for Bomb #4 helpers wired inside 0x0311eda0 and 0x03097330
+void hle_game_0311f850(Cpu *c);
+static void hle_game_0311f850_nb(Cpu *c, ClothNativeBuf *nb);
+void hle_game_0305cf70(Cpu *c);
+void hle_game_0305d5e0(Cpu *c);
+
+void hle_game_0311eda0(Cpu *c) {
     uint8_t *m        = c->mem;
     uint32_t op       = (uint32_t)c->x[0];
     uint32_t ctx      = (uint32_t)c->x[1];
@@ -1420,16 +1907,21 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
 
         int32_t num_cols = (int32_t)m_ld32(m, sim_data + 0x170u);
         if (num_cols >= 1) {
-            uint32_t ts_arr = m_ldp32(m, cloth_inst + 0x30u);
-            uint32_t ts_obj = m_ldp32(m, ts_arr + (uint32_t)(col_ts_idx << 3));
+            uint32_t ts_arr  = m_ldp32(m, cloth_inst + 0x30u);
+            uint32_t ts_obj  = m_ldp32(m, ts_arr + (uint32_t)(col_ts_idx << 3));
+            uint32_t idx_arr = m_ldp32(m, col_desc + 0x08u);
+            uint32_t tf_base = m_ldp32(m, ts_obj + 0x18u);
+            uint32_t off_arr = m_ldp32(m, col_desc + 0x18u);
+            uint32_t col_arr = m_ldp32(m, sim_data + 0x168u);
             for (int32_t i = 0; i < num_cols; i++) {
-                uint32_t idx_arr  = m_ldp32(m, col_desc + 0x08u);
-                uint32_t tf_base  = m_ldp32(m, ts_obj + 0x18u);
                 int32_t  bidx     = (int32_t)m_ld32(m, idx_arr + (uint32_t)(i << 2));
-                uint32_t off_arr  = m_ldp32(m, col_desc + 0x18u);
                 uint32_t off_tf   = off_arr + (uint32_t)(i << 6);
                 uint32_t bone_tf  = tf_base + (uint32_t)(bidx << 6);
 
+                T17Vec4 __attribute__((aligned(16))) new_tf[4];
+#ifdef __WIIU__
+                t17_collider_mul_4x4_ps(m, off_tf, bone_tf, new_tf);
+#else
                 T17Vec4 o0 = m_ldv4(m, off_tf + 0x00u);
                 T17Vec4 o1 = m_ldv4(m, off_tf + 0x10u);
                 T17Vec4 o2 = m_ldv4(m, off_tf + 0x20u);
@@ -1441,15 +1933,13 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
                 T17Vec4 b3 = m_ldv4(m, bone_tf + 0x30u);
 
                 // Exact matrix mul order from 0x0311ef98..0x0311eff8
-                T17Vec4 n0 = v4_add(v4_add(v4_scale(b0, o0.x), v4_scale(b1, o0.y)), v4_scale(b2, o0.z));
-                T17Vec4 n1 = v4_add(v4_scale(b2, o1.z), v4_add(v4_scale(b0, o1.x), v4_scale(b1, o1.y)));
-                T17Vec4 n2 = v4_add(v4_scale(b2, o2.z), v4_add(v4_scale(b0, o2.x), v4_scale(b1, o2.y)));
-                T17Vec4 n3 = v4_add(v4_scale(b2, o3.z), v4_add(v4_scale(b1, o3.y), v4_add(b3, v4_scale(b0, o3.x))));
-
-                uint32_t col_arr  = m_ldp32(m, sim_data + 0x168u);
+                new_tf[0] = v4_add(v4_add(v4_scale(b0, o0.x), v4_scale(b1, o0.y)), v4_scale(b2, o0.z));
+                new_tf[1] = v4_add(v4_scale(b2, o1.z), v4_add(v4_scale(b0, o1.x), v4_scale(b1, o1.y)));
+                new_tf[2] = v4_add(v4_scale(b2, o2.z), v4_add(v4_scale(b0, o2.x), v4_scale(b1, o2.y)));
+                new_tf[3] = v4_add(v4_scale(b2, o3.z), v4_add(v4_scale(b1, o3.y), v4_add(b3, v4_scale(b0, o3.x))));
+#endif
                 uint32_t collider = m_ldp32(m, col_arr + (uint32_t)(i << 3));
 
-                T17Vec4 new_tf[4] = { n0, n1, n2, n3 };
                 hk_update_collider_vel(c, m, collider, new_tf, dt);
             }
         }
@@ -1484,6 +1974,16 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
         uint32_t cfgs   = m_ldp32(m, op_ptr + 0x50u);
         num_substeps    = (uint32_t)m_ld8(m, cfgs + (uint32_t)(cfg_idx * 0x30) + 0x28u);
     }
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Wave Q5 + Wave Q8 Rank 2.3: Cloth Sub-Step LOD (lod >= 1 -> 1 substep strictly at exact 1/30s dt;
+    // preserves 30 Hz fixed particles with zero detachment and zero Verlet dt^2 collapse).
+    {
+        uint32_t cloth_lod = acnh_perf_get_cloth_lod(rt_current_core(c));
+        if (__builtin_expect(cloth_lod >= 1u && num_substeps > 1u && dt <= (1.0f / 30.0f + 1e-4f), 0)) {
+            num_substeps = 1u;
+        }
+    }
+#endif
 
     // 5. Build activeColliders array (simData+0x190)
     int32_t  num_per_inst = (int32_t)m_ld32(m, sim_data + 0x170u);
@@ -1530,20 +2030,20 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
     uint32_t cfg_struct = configs_base + (uint32_t)(cfg_idx * 0x30);
     if (base_cols >= 1) {
         uint32_t dst_base = m_ldp32(m, sim_data + 0x190u);
+        uint32_t col_arr  = m_ldp32(m, sim_data + 0x168u);
+        uint32_t ext_arr  = m_ldp32(m, sim_data + 0x178u);
+        uint32_t en_arr   = m_ldp32(m, cfg_struct + 0x18u);
         uint8_t  all_en   = m_ld8(m, cfg_struct + 0x2au);
         for (int32_t i = 0; i < base_cols; i++) {
             uint32_t dst = dst_base + (uint32_t)(i * 0xa0);
             if (i < num_per_inst) {
-                uint32_t col_arr = m_ldp32(m, sim_data + 0x168u);
-                uint32_t src     = m_ldp32(m, col_arr + (uint32_t)(i << 3));
+                uint32_t src = m_ldp32(m, col_arr + (uint32_t)(i << 3));
                 memcpy(m + dst, m + src, 0xa0u);
                 if (m_ld8(m, dst + 0x9fu) != 0u && all_en == 0u) {
-                    uint32_t en_arr = m_ldp32(m, cfg_struct + 0x18u);
                     m_st8(m, dst + 0x9fu, m_ld8(m, en_arr + (uint32_t)i));
                 }
             } else {
-                uint32_t ext_arr = m_ldp32(m, sim_data + 0x178u);
-                uint32_t src     = m_ldp32(m, ext_arr + (uint32_t)((i - num_per_inst) << 3));
+                uint32_t src = m_ldp32(m, ext_arr + (uint32_t)((i - num_per_inst) << 3));
                 memcpy(m + dst, m + src, 0xa0u);
             }
         }
@@ -1582,18 +2082,18 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
     // Snapshot fixed particles (prev, cur) into lifo_buf
     num_fixed = (int32_t)m_ld32(m, setup_data + 0x58u);
     if (num_fixed >= 1) {
-        uint32_t dst = (uint32_t)lifo_buf;
+        uint32_t fixed_arr = m_ldp32(m, setup_data + 0x50u);
+        uint32_t dst       = (uint32_t)lifo_buf;
         for (int32_t i = 0; i < num_fixed; i++, dst += 0x20u) {
-            uint32_t fixed_arr = m_ldp32(m, setup_data + 0x50u);
-            uint32_t poff      = (uint32_t)m_ld16(m, fixed_arr + (uint32_t)(i << 1)) << 4;
+            uint32_t poff = (uint32_t)m_ld16(m, fixed_arr + (uint32_t)(i << 1)) << 4;
             memcpy(m + dst,         m + prev_base + poff, 16u);
             memcpy(m + dst + 0x10u, m + pos_base  + poff, 16u);
         }
     }
 
-    // 7. Sub-step simulation loop (with native-endian stack scratch buffer when N <= CLOTH_NBUF_MAX)
+    // 7. Sub-step simulation loop (with 16-byte aligned pos/prev/pdata native-endian stack buffer)
 #if !defined(GAME_HOT_HLE_STANDALONE) || defined(CLOTH_CHAIN_TEST)
-    ClothNativeBuf  nb_storage;
+    ClothNativeBuf nb;
     ClothNativeBuf *nb_ptr = NULL;
     if (num_substeps != 0u) {
         uint32_t nb_n_sim   = m_ld32(m, sim_data + 0x28u);
@@ -1606,9 +2106,9 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
             (pos_base + nb_bytes <= prev_base || prev_base + nb_bytes <= pos_base) &&
             (pos_base + nb_bytes <= pdata_base || pdata_base + nb_bytes <= pos_base) &&
             (prev_base + nb_bytes <= pdata_base || pdata_base + nb_bytes <= prev_base)) {
-            cloth_nbuf_load_all(m, &nb_storage, sim_data, setup_data,
+            cloth_nbuf_load_all(m, &nb, sim_data, setup_data,
                                 pos_base, prev_base, pdata_base, nb_n_sim);
-            nb_ptr = &nb_storage;
+            nb_ptr = &nb;
         }
     }
 #else
@@ -1735,9 +2235,14 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
                     cloth_nbuf_ensure_valid(m, nb_ptr);
                     uint32_t n_nb = nb_ptr->num_parts;
                     for (int32_t i = 0; i < nf; i++, src += 0x20u) {
+                        T17Vec4 __attribute__((aligned(16))) p_lerp;
+#ifdef __WIIU__
+                        t17_lerp_v4_le_ps(m, src, t0, t1, &p_lerp);
+#else
                         T17Vec4 p_prev = m_ldv4(m, src);
                         T17Vec4 p_cur  = m_ldv4(m, src + 0x10u);
-                        T17Vec4 p_lerp = v4_add(v4_scale(p_prev, t0), v4_scale(p_cur, t1));
+                        p_lerp = v4_add(v4_scale(p_prev, t0), v4_scale(p_cur, t1));
+#endif
                         uint32_t pid   = (uint32_t)m_ld16(m, fixed_arr + (uint32_t)(i << 1));
                         if (__builtin_expect(pid < n_nb, 1)) {
                             nb_ptr->prev[pid] = p_lerp;
@@ -1752,9 +2257,14 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
                     }
                 } else {
                     for (int32_t i = 0; i < nf; i++, src += 0x20u) {
+                        T17Vec4 __attribute__((aligned(16))) p_lerp;
+#ifdef __WIIU__
+                        t17_lerp_v4_le_ps(m, src, t0, t1, &p_lerp);
+#else
                         T17Vec4 p_prev = m_ldv4(m, src);
                         T17Vec4 p_cur  = m_ldv4(m, src + 0x10u);
-                        T17Vec4 p_lerp = v4_add(v4_scale(p_prev, t0), v4_scale(p_cur, t1));
+                        p_lerp = v4_add(v4_scale(p_prev, t0), v4_scale(p_cur, t1));
+#endif
                         uint32_t poff  = (uint32_t)m_ld16(m, fixed_arr + (uint32_t)(i << 1)) << 4;
                         m_stv4(m, prev_base + poff, p_lerp);
                         m_stv4(m, pos_base  + poff, p_lerp);
@@ -1816,12 +2326,14 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
     // 9. Copy updated collider transforms back from activeColliders -> colliders
     if ((int32_t)m_ld32(m, col_desc + 0x00u) >= 0) {
         int32_t num_cols = (int32_t)m_ld32(m, sim_data + 0x170u);
-        for (int32_t i = 0; i < num_cols; i++) {
+        if (num_cols >= 1) {
             uint32_t col_arr = m_ldp32(m, sim_data + 0x168u);
             uint32_t act_arr = m_ldp32(m, sim_data + 0x190u);
-            uint32_t dst_col = m_ldp32(m, col_arr + (uint32_t)(i << 3));
-            uint32_t src_col = act_arr + (uint32_t)(i * 0xa0);
-            memcpy(m + dst_col + 0x20u, m + src_col + 0x20u, 0x40u);
+            for (int32_t i = 0; i < num_cols; i++) {
+                uint32_t dst_col = m_ldp32(m, col_arr + (uint32_t)(i << 3));
+                uint32_t src_col = act_arr + (uint32_t)(i * 0xa0);
+                memcpy(m + dst_col + 0x20u, m + src_col + 0x20u, 0x40u);
+            }
         }
     }
 
@@ -1852,10 +2364,14 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
         t17_monitor_end(c, ms, 0x0396dc87ull, 0x0311f704ull);
     }
 
-    // 11. Optional vertex normal recomputation (0x0311f850)
+    // 11. Optional vertex normal recomputation (0x0311f850) — reuses native nb_ptr->pos & dead nb_ptr->prev!
     if (m_ld8(m, m_ldp32(m, sim_data + 0x18u) + 0x60u) != 0u) {
         c->x[1] = (uint64_t)sim_data;
+#ifndef GAME_HOT_HLE_STANDALONE
+        hle_game_0311f850_nb(c, nb_ptr);
+#else
         t17_call(c, 0x0311f850ull, 0x0311f718ull);
+#endif
     }
 
     // 12. Optional debug/stats callback (0x031201d0, with fast-out for empty listener list)
@@ -1905,6 +2421,73 @@ ACNH_HOT void hle_game_0311eda0(Cpu *c) {
 //    Eliminates 14x TLS 0x02f86e40, 9x monitor calls, and 2x empty listener calls.
 // ============================================================================
 
+// ============================================================================
+// 5a. Vtable [+0x28] 9-insn operator entry-point wrappers (Wave F Bug #1):
+//     - 0x0318a350: hclSimpleMeshBoneDeformOperator::operate -> 0x0318a380
+//     - 0x030a3da0: hclBoneSpaceSkinPOperator::operate       -> 0x030a3dd0
+//     - 0x030b20f0: hclObjectSpaceSkinPOperator::operate     -> 0x030b2120
+// ============================================================================
+
+void hle_game_0318a350(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t op   = (uint32_t)c->x[0];
+    uint32_t ctx  = (uint32_t)c->x[1];
+    uint32_t inst = m_ldp32(m, ctx + 0x10u);
+    uint32_t bufs = m_ldp32(m, inst + 0x20u);
+    uint32_t xfs  = m_ldp32(m, inst + 0x30u);
+    int32_t  i0   = (int32_t)m_ld32(m, op + 0x48u);
+    int32_t  i1   = (int32_t)m_ld32(m, op + 0x4cu);
+    uint32_t b0   = m_ldp32(m, bufs + ((uint32_t)i0 << 3));
+    int32_t  bidx = (int32_t)m_ld32(m, b0 + 0x110u);
+    c->x[1] = m_ld64(m, bufs + ((uint32_t)bidx << 3));
+    c->x[2] = m_ld64(m, xfs  + ((uint32_t)i1 << 3));
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_0318a380(c);
+#else
+    t17_call(c, 0x0318a380ull, c->x[30]);
+#endif
+}
+
+void hle_game_030a3da0(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t op   = (uint32_t)c->x[0];
+    uint32_t ctx  = (uint32_t)c->x[1];
+    uint32_t inst = m_ldp32(m, ctx + 0x10u);
+    uint32_t bufs = m_ldp32(m, inst + 0x20u);
+    uint32_t xfs  = m_ldp32(m, inst + 0x30u);
+    int32_t  i0   = (int32_t)m_ld32(m, op + 0x58u);
+    int32_t  i1   = (int32_t)m_ld32(m, op + 0x5cu);
+    uint32_t b0   = m_ldp32(m, bufs + ((uint32_t)i0 << 3));
+    int32_t  bidx = (int32_t)m_ld32(m, b0 + 0x110u);
+    c->x[2] = m_ld64(m, bufs + ((uint32_t)bidx << 3));
+    c->x[1] = m_ld64(m, xfs  + ((uint32_t)i1 << 3));
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_030a3dd0(c);
+#else
+    t17_call(c, 0x030a3dd0ull, c->x[30]);
+#endif
+}
+
+void hle_game_030b20f0(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t op   = (uint32_t)c->x[0];
+    uint32_t ctx  = (uint32_t)c->x[1];
+    uint32_t inst = m_ldp32(m, ctx + 0x10u);
+    uint32_t bufs = m_ldp32(m, inst + 0x20u);
+    uint32_t xfs  = m_ldp32(m, inst + 0x30u);
+    int32_t  i0   = (int32_t)m_ld32(m, op + 0x68u);
+    int32_t  i1   = (int32_t)m_ld32(m, op + 0x6cu);
+    uint32_t b0   = m_ldp32(m, bufs + ((uint32_t)i0 << 3));
+    int32_t  bidx = (int32_t)m_ld32(m, b0 + 0x110u);
+    c->x[2] = m_ld64(m, bufs + ((uint32_t)bidx << 3));
+    c->x[1] = m_ld64(m, xfs  + ((uint32_t)i1 << 3));
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_030b2120(c);
+#else
+    t17_call(c, 0x030b2120ull, c->x[30]);
+#endif
+}
+
 // Direct-C dispatch for hot Havok cloth operators from hclWorld::step (zero rt_dispatch!)
 ACNH_ALWAYS_INLINE void t17_call_cloth_op(Cpu *c, uint64_t fn, uint64_t ret_lr) {
 #ifndef GAME_HOT_HLE_STANDALONE
@@ -1912,12 +2495,24 @@ ACNH_ALWAYS_INLINE void t17_call_cloth_op(Cpu *c, uint64_t fn, uint64_t ret_lr) 
         hle_game_0311eda0(c);
         return;
     }
+    if (fn == 0x0318a350ull) {
+        hle_game_0318a350(c);
+        return;
+    }
     if (fn == 0x0318a370ull || fn == 0x0318a380ull) {
         hle_game_0318a380(c);
         return;
     }
+    if (fn == 0x030a3da0ull) {
+        hle_game_030a3da0(c);
+        return;
+    }
     if (fn == 0x030a3dc0ull || fn == 0x030a3dd0ull) {
         hle_game_030a3dd0(c);
+        return;
+    }
+    if (fn == 0x030b20f0ull) {
+        hle_game_030b20f0(c);
         return;
     }
     if (fn == 0x030b2110ull || fn == 0x030b2120ull) {
@@ -2040,7 +2635,11 @@ static void t17_hcl_step_one_instance(Cpu *c,
     // Pre-operator pass: 0x0305cf70(inst, ctx_va)
     c->x[0] = (uint64_t)inst;
     c->x[1] = (uint64_t)ctx_va;
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_0305cf70(c);
+#else
     t17_call(c, 0x0305cf70ull, 0x030975b0ull);
+#endif
 
     ms = t17_tls_get(c, ms_key, 0x030975bcull);
     if (__builtin_expect(ms != 0ull, 0)) {
@@ -2119,7 +2718,11 @@ static void t17_hcl_step_one_instance(Cpu *c,
     // Post-operator pass: 0x0305d5e0(inst, ctx_va)
     c->x[0] = (uint64_t)inst;
     c->x[1] = (uint64_t)ctx_va;
+#ifndef GAME_HOT_HLE_STANDALONE
+    hle_game_0305d5e0(c);
+#else
     t17_call(c, 0x0305d5e0ull, 0x0309769cull);
+#endif
 
     ms = t17_tls_get(c, ms_key, 0x030976a4ull);
     if (__builtin_expect(ms != 0ull, 0)) {
@@ -2132,16 +2735,28 @@ typedef struct T17HclBatch {
     uint32_t world;
     float    dt;
     uint16_t ms_key;
+    uint32_t cloth_lod;
     uint32_t insts[16];
 } T17HclBatch;
 
 static void t17_hcl_c2_worker(Cpu *c, uint32_t idx, void *user) {
     const T17HclBatch *b = (const T17HclBatch *)user;
+    // Wave T: Synchronize Core-1 actor cloth_lod onto whichever core claims this cloth instance
+    // (specifically Core 2, which otherwise reads stale s_cloth_lod_core[2] and randomly toggles
+    // BendLink/substep LOD across frames depending on work-stealing).
+    uint32_t cur_core = rt_current_core(c);
+    uint32_t prev_lod = acnh_perf_get_cloth_lod(cur_core);
+    if (prev_lod != b->cloth_lod) {
+        acnh_perf_set_cloth_lod(cur_core, b->cloth_lod);
+    }
     uint64_t saved_sp = c->sp;
     uint32_t frame    = (uint32_t)(saved_sp - 0xe0ull);
     c->sp             = (uint64_t)frame;
     t17_hcl_step_one_instance(c, b->world, b->insts[idx], b->dt, 0u, b->ms_key, frame);
     c->sp             = saved_sp;
+    if (prev_lod != b->cloth_lod) {
+        acnh_perf_set_cloth_lod(cur_core, prev_lod);
+    }
 }
 
 static int t17_hcl_insts_disjoint(const uint8_t *m, uint32_t world,
@@ -2239,7 +2854,7 @@ static uint32_t t17_find_alt_hcl_ctx(const uint8_t *m, uint32_t hcl_ctx_a, uint3
 }
 #endif
 
-ACNH_HOT void hle_game_03097330_ex(Cpu *c, uint32_t alt_hcl_ctx) {
+void hle_game_03097330_ex(Cpu *c, uint32_t alt_hcl_ctx) {
     uint8_t *m        = c->mem;
     uint32_t world    = (uint32_t)c->x[0];
     uint64_t arg1     = c->x[1];
@@ -2262,77 +2877,77 @@ ACNH_HOT void hle_game_03097330_ex(Cpu *c, uint32_t alt_hcl_ctx) {
     //     slot under mutex world+0x100, binds it via 0x0305d310, runs operators on its own
     //     Cpu + C-stack ClothNativeBuf + Havok TLS LIFO router, and releases via 0x030971d0.
     //   - world+0xe0..0xfc are saved/restored around the join barrier so world state is unchanged.
-    if (__builtin_expect(t12_amc_can_fanout_cloth(c) != 0u && arg1 != 0ull &&
+    int32_t num_insts_p = (inst_arr != 0u) ? (int32_t)m_ld32(m, inst_arr + 0x08u) : 0;
+    if (__builtin_expect(num_insts_p >= 2 && num_insts_p <= 16 && arg1 != 0ull &&
                          (m_ld64(m, world + 0xc0u) & ~3ull) == 0ull &&
-                         m_ld32(m, world + 0x58u) == 0u, 0)) {
-        int32_t num_insts_p = (int32_t)m_ld32(m, inst_arr + 0x08u);
-        if (num_insts_p >= 2 && num_insts_p <= 16) {
-            uint32_t hcl_ctx_b = t17_find_alt_hcl_ctx(m, (uint32_t)arg1, alt_hcl_ctx);
-            if (hcl_ctx_b != 0u && hcl_ctx_b != (uint32_t)arg1) {
-                T17HclBatch batch;
-                batch.world  = world;
-                batch.dt     = dt;
-                batch.ms_key = ms_key;
-                uint32_t n_act = 0u;
-                uint32_t arr_ptr = m_ldp32(m, inst_arr);
-                for (int32_t i = 0; i < num_insts_p; i++) {
-                    uint32_t inst = m_ldp32(m, arr_ptr + ((uint32_t)i << 3));
-                    if (inst == 0u || m_ld8(m, inst + 0x130u) == 0u) {
-                        continue;
-                    }
-                    uint32_t cd = m_ldp32(m, inst + 0x18u);
-                    int32_t  si = (int32_t)m_ld32(m, inst + 0x134u);
-                    uint32_t sa = m_ldp32(m, cd + 0x60u);
-                    uint32_t st = m_ldp32(m, sa + ((uint32_t)si << 3));
-                    if (m_ld32(m, st + 0x28u) == 0u) {
-                        continue;
-                    }
-                    batch.insts[n_act++] = inst;
+                         m_ld32(m, world + 0x58u) == 0u &&
+                         t12_amc_can_fanout_cloth(c) != 0u, 0)) {
+        uint32_t hcl_ctx_b = t17_find_alt_hcl_ctx(m, (uint32_t)arg1, alt_hcl_ctx);
+        if (hcl_ctx_b != 0u && hcl_ctx_b != (uint32_t)arg1) {
+            T17HclBatch batch;
+            batch.world     = world;
+            batch.dt        = dt;
+            batch.ms_key    = ms_key;
+            batch.cloth_lod = acnh_perf_get_cloth_lod(rt_current_core(c));
+            uint32_t n_act = 0u;
+            uint32_t arr_ptr = m_ldp32(m, inst_arr);
+            for (int32_t i = 0; i < num_insts_p; i++) {
+                uint32_t inst = m_ldp32(m, arr_ptr + ((uint32_t)i << 3));
+                if (inst == 0u || m_ld8(m, inst + 0x130u) == 0u) {
+                    continue;
                 }
-                if (n_act >= 2u && t17_hcl_insts_disjoint(m, world, batch.insts, n_act)) {
-                    // Empty pre-step list normalization (matches 0x0309739c fast-out)
-                    m_st64(m, world + 0xc0u, 0ull);
+                uint32_t cd = m_ldp32(m, inst + 0x18u);
+                int32_t  si = (int32_t)m_ld32(m, inst + 0x134u);
+                uint32_t sa = m_ldp32(m, cd + 0x60u);
+                uint32_t st = m_ldp32(m, sa + ((uint32_t)si << 3));
+                if (m_ld32(m, st + 0x28u) == 0u) {
+                    continue;
+                }
+                batch.insts[n_act++] = inst;
+            }
+            if (n_act >= 2u && t17_hcl_insts_disjoint(m, world, batch.insts, n_act)) {
+                // Empty pre-step list normalization (matches 0x0309739c fast-out)
+                m_st64(m, world + 0xc0u, 0ull);
 
-                    uint64_t old_bufs = m_ld64(m, world + 0xe0u);
-                    uint64_t old_bn_c = m_ld64(m, world + 0xe8u);
-                    uint64_t old_used = m_ld64(m, world + 0xf0u);
-                    uint64_t old_un_c = m_ld64(m, world + 0xf8u);
+                uint64_t old_bufs = m_ld64(m, world + 0xe0u);
+                uint64_t old_bn_c = m_ld64(m, world + 0xe8u);
+                uint64_t old_used = m_ld64(m, world + 0xf0u);
+                uint64_t old_un_c = m_ld64(m, world + 0xf8u);
 
-                    uint32_t scratch_arr_va = frame + 0x00u; // uint64_t[2]
-                    uint32_t used_arr_va    = frame + 0x10u; // uint8_t[2]
-                    m_st64(m, scratch_arr_va + 0u, arg1);
-                    m_st64(m, scratch_arr_va + 8u, (uint64_t)hcl_ctx_b);
-                    m_st8(m, used_arr_va + 0u, 0u);
-                    m_st8(m, used_arr_va + 1u, 0u);
+                uint32_t scratch_arr_va = frame + 0x00u; // uint64_t[2]
+                uint32_t used_arr_va    = frame + 0x10u; // uint8_t[2]
+                m_st64(m, scratch_arr_va + 0u, arg1);
+                m_st64(m, scratch_arr_va + 8u, (uint64_t)hcl_ctx_b);
+                m_st8(m, used_arr_va + 0u, 0u);
+                m_st8(m, used_arr_va + 1u, 0u);
 
-                    m_st64(m, world + 0xe0u, (uint64_t)scratch_arr_va);
-                    m_st32(m, world + 0xe8u, 2u);
-                    m_st32(m, world + 0xecu, 0x80000002u);
-                    m_st64(m, world + 0xf0u, (uint64_t)used_arr_va);
-                    m_st32(m, world + 0xf8u, 2u);
-                    m_st32(m, world + 0xfcu, 0x80000002u);
+                m_st64(m, world + 0xe0u, (uint64_t)scratch_arr_va);
+                m_st32(m, world + 0xe8u, 2u);
+                m_st32(m, world + 0xecu, 0x80000002u);
+                m_st64(m, world + 0xf0u, (uint64_t)used_arr_va);
+                m_st32(m, world + 0xf8u, 2u);
+                m_st32(m, world + 0xfcu, 0x80000002u);
 
-                    uint32_t fanned = t12_amc_try_fanout_cloth_insts(
-                        c, n_act, t17_hcl_c2_worker, &batch);
+                uint32_t fanned = t12_amc_try_fanout_cloth_insts(
+                    c, n_act, t17_hcl_c2_worker, &batch);
 
-                    m_st64(m, world + 0xe0u, old_bufs);
-                    m_st64(m, world + 0xe8u, old_bn_c);
-                    m_st64(m, world + 0xf0u, old_used);
-                    m_st64(m, world + 0xf8u, old_un_c);
+                m_st64(m, world + 0xe0u, old_bufs);
+                m_st64(m, world + 0xe8u, old_bn_c);
+                m_st64(m, world + 0xf0u, old_used);
+                m_st64(m, world + 0xf8u, old_un_c);
 
-                    if (fanned != 0u) {
-                        uint32_t post_va = world + 0xc8u;
-                        if (__builtin_expect((m_ld64(m, post_va) & ~3ull) == 0ull, 1)) {
-                            m_st64(m, post_va, 0ull);
-                        } else {
-                            v_set_f32_zero_hi(c, 0, dt);
-                            c->x[0] = (uint64_t)post_va;
-                            c->x[1] = (uint64_t)world;
-                            t17_call(c, 0x03097250ull, 0x03097704ull);
-                        }
-                        c->sp = saved_sp;
-                        return;
+                if (fanned != 0u) {
+                    uint32_t post_va = world + 0xc8u;
+                    if (__builtin_expect((m_ld64(m, post_va) & ~3ull) == 0ull, 1)) {
+                        m_st64(m, post_va, 0ull);
+                    } else {
+                        v_set_f32_zero_hi(c, 0, dt);
+                        c->x[0] = (uint64_t)post_va;
+                        c->x[1] = (uint64_t)world;
+                        t17_call(c, 0x03097250ull, 0x03097704ull);
                     }
+                    c->sp = saved_sp;
+                    return;
                 }
             }
         }
@@ -2432,7 +3047,7 @@ ACNH_HOT void hle_game_03097330_ex(Cpu *c, uint32_t alt_hcl_ctx) {
     c->sp = saved_sp;
 }
 
-ACNH_HOT void hle_game_03097330(Cpu *c) {
+void hle_game_03097330(Cpu *c) {
     hle_game_03097330_ex(c, 0u);
 }
 
@@ -2744,7 +3359,7 @@ ACNH_ALWAYS_INLINE void t17_qp_inv_mul(Cpu *c, uint32_t out_va, uint32_t a_va, u
 //    HLE'd 0x02f577f0 / 0x02f57ac0 / 0x02f57fe0.
 // ============================================================================
 
-static ACNH_HOT void hle_game_02f449b0(Cpu *c) {
+static void hle_game_02f449b0(Cpu *c) {
     uint8_t *m    = c->mem;
     uint32_t self = (uint32_t)c->x[0];
     uint32_t m34  = (uint32_t)c->x[1];
@@ -3473,6 +4088,17 @@ static ACNH_HOT void hle_game_02f449b0(Cpu *c) {
 // 7. 0x02f49150: Phive Bone Position/Rotation Constraint Solver (646 insns)
 // ============================================================================
 
+#ifndef GAME_HOT_HLE_STANDALONE
+#if !defined(__WIIU__)
+// Weak fallback overridden by strong hle_game_02f49c30 in game_hot_hle_t18_phive.c
+__attribute__((weak)) void hle_game_02f49c30(Cpu *c) {
+    t17_call(c, 0x02f49c30ull, c->x[30]);
+}
+#else
+extern void hle_game_02f49c30(Cpu *c);
+#endif
+#endif
+
 static inline float t17_02f49150_eval_chan(Cpu *c, uint8_t *m, uint32_t self, int32_t cidx) {
     uint32_t cfg = m_ldp32(m, self + 0x10u);
     uint32_t cnt = m_ld32(m, cfg + 0x1f0u);
@@ -3485,13 +4111,21 @@ static inline float t17_02f49150_eval_chan(Cpu *c, uint8_t *m, uint32_t self, in
     if (s1 >= 0) {
         c->x[0] = (uint64_t)self;
         c->x[1] = (uint64_t)(uint32_t)s1;
+#ifndef GAME_HOT_HLE_STANDALONE
+        hle_game_02f49c30(c);
+#else
         t17_call(c, 0x02f49c30ull, 0x02f492a0ull);
+#endif
         acc = v_get_f32(c, 0) + 0.0f;
     }
     if (s2 >= 0) {
         c->x[0] = (uint64_t)self;
         c->x[1] = (uint64_t)(uint32_t)s2;
+#ifndef GAME_HOT_HLE_STANDALONE
+        hle_game_02f49c30(c);
+#else
         t17_call(c, 0x02f49c30ull, 0x02f492b8ull);
+#endif
         acc = acc + v_get_f32(c, 0);
     }
 
@@ -3505,7 +4139,7 @@ static inline float t17_02f49150_eval_chan(Cpu *c, uint8_t *m, uint32_t self, in
     return (acc < lo) ? lo : cl;
 }
 
-static ACNH_HOT void hle_game_02f49150(Cpu *c) {
+static void hle_game_02f49150(Cpu *c) {
     uint8_t *m      = c->mem;
     uint32_t self   = (uint32_t)c->x[0];
     uint32_t param  = (uint32_t)c->x[1];
@@ -3706,6 +4340,619 @@ static ACNH_HOT void hle_game_02f49150(Cpu *c) {
 }
 
 // ============================================================================
+// 5b. 0x0305cf70: hclClothInstance pre-operator pass (230 insns + inlined 0x0305d310 & 0x03097240)
+// 5c. 0x0305d5e0: hclClothInstance post-operator pass (155 insns + inlined 0x03097240 & 0x030971d0)
+// 5d. 0x0311f850: hclSimulateOperator vertex normal recomputation (607 insns, 0-ULP)
+// ============================================================================
+
+static uint64_t t17_setup_scratch_0305d310(Cpu *c, uint32_t cloth_inst, uint32_t world, uint64_t scratch_ptr) {
+    uint8_t *m = c->mem;
+    uint32_t ms_key_va = m_ldp32(m, 0x0432a848u);
+    uint64_t ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d348ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_begin(c, ms, 0x039c05fbull, 0x0305d358ull);
+    }
+
+    int32_t  t_cnt = (int32_t)m_ld32(m, cloth_inst + 0x90u);
+    int32_t  st_i  = (int32_t)m_ld32(m, cloth_inst + 0x134u);
+    uint32_t ov_exec = 0u;
+    if (t_cnt >= 1) {
+        uint32_t t_arr = m_ldp32(m, cloth_inst + 0x88u);
+        for (int32_t k = 0; k < t_cnt; k++) {
+            uint32_t ent = t_arr + ((uint32_t)k << 4);
+            if ((int32_t)m_ld32(m, ent) == st_i) {
+                uint32_t tp = m_ldp32(m, ent + 8u);
+                if (tp != 0u) {
+                    ov_exec = m_ldp32(m, tp + 0x18u);
+                }
+                break;
+            }
+        }
+    }
+
+    uint32_t cd    = m_ldp32(m, cloth_inst + 0x18u);
+    uint32_t state = m_ldp32(m, m_ldp32(m, cd + 0x60u) + ((uint32_t)(int64_t)st_i << 3));
+    int32_t  n_ops = (int32_t)m_ld32(m, state + 0x28u);
+    uint32_t max_temp = 0u;
+
+    if (n_ops >= 1) {
+        for (int32_t idx = 0; idx < n_ops; idx++) {
+            if (ov_exec != 0u) {
+                int32_t rep = (int32_t)m_ld32(m, m_ldp32(m, ov_exec + 0x18u) + ((uint32_t)idx << 2));
+                if (rep < 1) {
+                    continue;
+                }
+            }
+            uint32_t cd_cur = m_ldp32(m, cloth_inst + 0x18u);
+            int32_t  op_i   = (int32_t)m_ld32(m, m_ldp32(m, state + 0x20u) + ((uint32_t)idx << 2));
+            uint32_t op     = m_ldp32(m, m_ldp32(m, cd_cur + 0x50u) + ((uint32_t)(int64_t)op_i << 3));
+            uint64_t fn48   = m_ld64(m, m_ldp32(m, op) + 0x48u);
+            uint32_t add0;
+            if (__builtin_expect(fn48 == 0x0311c7b0ull || fn48 == 0x03120e40ull, 1)) {
+                add0 = 0u;
+            } else {
+                c->x[0] = (uint64_t)op;
+                c->x[1] = (uint64_t)world;
+                c->x[2] = (uint64_t)cloth_inst;
+                c->x[3] = scratch_ptr;
+                t17_call(c, fn48, (ov_exec != 0u) ? 0x0305d40cull : 0x0305d470ull);
+                add0 = (uint32_t)c->x[0];
+            }
+            scratch_ptr += (uint64_t)add0;
+
+            uint64_t fn50 = m_ld64(m, m_ldp32(m, op) + 0x50u);
+            uint32_t req1;
+            if (__builtin_expect(fn50 == 0x0311c7c0ull, 1)) {
+                req1 = 0u;
+            } else {
+                c->x[0] = (uint64_t)op;
+                c->x[1] = (uint64_t)cloth_inst;
+                t17_call(c, fn50, (ov_exec != 0u) ? 0x0305d424ull : 0x0305d488ull);
+                req1 = (uint32_t)c->x[0];
+            }
+            if (req1 > max_temp) max_temp = req1;
+            n_ops = (int32_t)m_ld32(m, state + 0x28u);
+        }
+
+        if (n_ops >= 1) {
+            for (int32_t idx = 0; idx < n_ops; idx++) {
+                if (ov_exec != 0u) {
+                    int32_t rep = (int32_t)m_ld32(m, m_ldp32(m, ov_exec + 0x18u) + ((uint32_t)idx << 2));
+                    if (rep < 1) {
+                        continue;
+                    }
+                }
+                uint32_t cd_cur = m_ldp32(m, cloth_inst + 0x18u);
+                int32_t  op_i   = (int32_t)m_ld32(m, m_ldp32(m, state + 0x20u) + ((uint32_t)idx << 2));
+                uint32_t op     = m_ldp32(m, m_ldp32(m, cd_cur + 0x50u) + ((uint32_t)(int64_t)op_i << 3));
+                uint64_t fn58   = m_ld64(m, m_ldp32(m, op) + 0x58u);
+                if (__builtin_expect(fn58 != 0x0311c7d0ull, 0)) {
+                    c->x[0] = (uint64_t)op;
+                    c->x[1] = (uint64_t)cloth_inst;
+                    c->x[2] = scratch_ptr;
+                    t17_call(c, fn58, (ov_exec != 0u) ? 0x0305d4e8ull : 0x0305d524ull);
+                }
+                n_ops = (int32_t)m_ld32(m, state + 0x28u);
+            }
+        }
+    }
+
+    uint32_t buf_list = (ov_exec == 0u) ? (state + 0x30u) : (ov_exec + 0x28u);
+    scratch_ptr += (uint64_t)max_temp;
+    int32_t n_bufs = (int32_t)m_ld32(m, buf_list + 8u);
+    for (int32_t idx = 0; idx < n_bufs; idx++) {
+        int32_t  b_idx = (int32_t)m_ld32(m, m_ldp32(m, buf_list) + ((uint32_t)idx << 4));
+        uint32_t buf   = m_ldp32(m, m_ldp32(m, cloth_inst + 0x20u) + ((uint32_t)(int64_t)b_idx << 3));
+        if (buf != 0u) {
+            uint64_t fn28 = m_ld64(m, m_ldp32(m, buf) + 0x28u);
+            c->x[0] = (uint64_t)buf;
+            c->x[1] = scratch_ptr;
+            t17_call(c, fn28, 0x0305d588ull);
+            scratch_ptr = c->x[0];
+            n_bufs = (int32_t)m_ld32(m, buf_list + 8u);
+        }
+    }
+
+    ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d5a8ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_end(c, ms, 0x0396dc87ull, 0x0305d5b8ull);
+    }
+    return scratch_ptr;
+}
+
+void hle_game_0305cf70(Cpu *c) {
+    uint8_t *m = c->mem;
+    uint32_t cloth_inst = (uint32_t)c->x[0];
+    uint32_t ctx        = (uint32_t)c->x[1];
+
+    uint32_t inst  = m_ldp32(m, ctx + 0x10u);
+    int32_t  t_cnt = (int32_t)m_ld32(m, cloth_inst + 0x90u);
+    uint32_t cd    = m_ldp32(m, inst + 0x18u);
+    int32_t  st_i  = (int32_t)m_ld32(m, inst + 0x134u);
+
+    uint32_t ov_exec = 0u;
+    if (t_cnt >= 1) {
+        uint32_t t_arr = m_ldp32(m, cloth_inst + 0x88u);
+        for (int32_t k = 0; k < t_cnt; k++) {
+            uint32_t ent = t_arr + ((uint32_t)k << 4);
+            if ((int32_t)m_ld32(m, ent) == st_i) {
+                uint32_t tp = m_ldp32(m, ent + 8u);
+                if (tp != 0u) {
+                    ov_exec = m_ldp32(m, tp + 0x18u);
+                }
+                break;
+            }
+        }
+    }
+
+    uint32_t state = m_ldp32(m, m_ldp32(m, cd + 0x60u) + ((uint32_t)(int64_t)st_i << 3));
+    uint32_t ms_key_va = m_ldp32(m, 0x0432a848u);
+
+    if (__builtin_expect(m_ld8(m, cd + 0x90u) != 0u, 0)) {
+        uint64_t ms0 = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d01cull);
+        if (ms0 != 0ull) {
+            c->x[0] = ms0;
+            c->x[1] = 0x0394a930ull;
+            t17_call(c, 0x02fb8100ull, 0x0305d02cull);
+        }
+        uint64_t ms1 = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d034ull);
+        if (ms1 != 0ull) {
+            c->x[0] = ms1;
+            t17_call(c, 0x02fb8130ull, 0x0305d03cull);
+        }
+    }
+
+    m_st32(m, ctx + 0x24u, 0u);
+    uint32_t buf_list = (ov_exec == 0u) ? (state + 0x30u) : (ov_exec + 0x28u);
+
+    uint64_t ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d060ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_begin(c, ms, 0x039b4944ull, 0x0305d070ull);
+    }
+
+    int32_t n_bufs = (int32_t)m_ld32(m, buf_list + 8u);
+    for (int32_t idx = 0; idx < n_bufs; idx++) {
+        uint32_t ent        = m_ldp32(m, buf_list) + ((uint32_t)idx << 4);
+        int32_t  b_idx      = (int32_t)m_ld32(m, ent);
+        int32_t  shadow_idx = (int32_t)m_ld32(m, ent + 0xcu);
+        uint32_t bufs_arr   = m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x20u);
+        uint32_t buf        = m_ldp32(m, bufs_arr + ((uint32_t)(int64_t)b_idx << 3));
+
+        if (m_ld8(m, ctx + 0x20u) != 0u) {
+            uint64_t fn30 = m_ld64(m, m_ldp32(m, buf) + 0x30u);
+            c->x[0] = (uint64_t)buf;
+            c->x[1] = (uint64_t)(ent + 4u);
+            t17_call(c, fn30, 0x0305d134ull);
+        }
+
+        if (shadow_idx != b_idx) {
+            uint32_t bufs_arr2 = m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x20u);
+            uint32_t sbuf      = m_ldp32(m, bufs_arr2 + ((uint32_t)(int64_t)shadow_idx << 3));
+            m_st32(m, buf + 0x110u, (uint32_t)shadow_idx);
+
+            // Copy [0xd0..0x10f] then [0x90..0xcf] (matches exact ARM64 q0 loads/stores)
+            memcpy(m + sbuf + 0xd0u, m + buf + 0xd0u, 0x40u);
+            memcpy(m + sbuf + 0x90u, m + buf + 0x90u, 0x40u);
+
+            if (m_ld32(m, sbuf + 0x38u) == 0u) {
+                uint64_t v0 = m_ld64(m, buf + 0x30u);
+                uint64_t v1 = m_ld64(m, buf + 0x36u);
+                m_st64(m, sbuf + 0x36u, v1);
+                m_st64(m, sbuf + 0x30u, v0);
+            }
+            if (m_ld32(m, sbuf + 0x20u) == 0u) {
+                memcpy(m + sbuf + 0x18u, m + buf + 0x18u, 20u);
+            }
+            if (m_ld32(m, sbuf + 0x48u) == 0u) {
+                memcpy(m + sbuf + 0x40u, m + buf + 0x40u, 20u);
+            }
+            if (m_ld32(m, sbuf + 0x60u) == 0u) {
+                memcpy(m + sbuf + 0x58u, m + buf + 0x58u, 20u);
+            }
+            if (m_ld32(m, sbuf + 0x78u) == 0u) {
+                memcpy(m + sbuf + 0x70u, m + buf + 0x70u, 20u);
+            }
+        }
+        n_bufs = (int32_t)m_ld32(m, buf_list + 8u);
+    }
+
+    ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d1d4ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_end(c, ms, 0x0396dc87ull, 0x0305d1e4ull);
+    }
+
+    int32_t n_xfs = (int32_t)m_ld32(m, state + 0x48u);
+    for (int32_t idx = 0; idx < n_xfs; idx++) {
+        if (m_ld8(m, ctx + 0x20u) != 0u) {
+            uint32_t ent    = m_ldp32(m, state + 0x40u) + ((uint32_t)idx << 5);
+            int32_t  xf_idx = (int32_t)m_ld32(m, ent);
+            uint32_t xf     = m_ldp32(m, m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x30u) + ((uint32_t)(int64_t)xf_idx << 3));
+            uint64_t fn20   = m_ld64(m, m_ldp32(m, xf) + 0x20u);
+            c->x[0] = (uint64_t)xf;
+            c->x[1] = (uint64_t)(ent + 8u);
+            t17_call(c, fn20, 0x0305d228ull);
+            n_xfs = (int32_t)m_ld32(m, state + 0x48u);
+        }
+    }
+
+    uint32_t world = m_ldp32(m, ctx + 8u);
+    if ((int32_t)m_ld32(m, world + 0xe8u) > 0) {
+        (void)t17_setup_scratch_0305d310(c, cloth_inst, world, m_ld64(m, ctx + 0x18u));
+    }
+
+    ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d264ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_begin(c, ms, 0x0396e8e7ull, 0x0305d274ull);
+    }
+
+    int32_t n_ops = (int32_t)m_ld32(m, state + 0x28u);
+    for (int32_t idx = 0; idx < n_ops; idx++) {
+        int32_t  op_i  = (int32_t)m_ld32(m, m_ldp32(m, state + 0x20u) + ((uint32_t)idx << 2));
+        uint32_t op    = m_ldp32(m, m_ldp32(m, m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x18u) + 0x50u) + ((uint32_t)(int64_t)op_i << 3));
+        uint64_t fn20  = m_ld64(m, m_ldp32(m, op) + 0x20u);
+        if (__builtin_expect(fn20 != 0x0311c790ull, 0)) {
+            c->x[0] = (uint64_t)op;
+            c->x[1] = (uint64_t)ctx;
+            t17_call(c, fn20, 0x0305d2acull);
+        }
+        n_ops = (int32_t)m_ld32(m, state + 0x28u);
+    }
+
+    ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d2c4ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_end(c, ms, 0x0396dc87ull, c->x[30]);
+    }
+}
+
+void hle_game_0305d5e0(Cpu *c) {
+    uint8_t *m = c->mem;
+    uint32_t ctx = (uint32_t)c->x[1];
+
+    uint32_t inst  = m_ldp32(m, ctx + 0x10u);
+    uint32_t cd    = m_ldp32(m, inst + 0x18u);
+    int32_t  st_i  = (int32_t)m_ld32(m, inst + 0x134u);
+    uint32_t state = m_ldp32(m, m_ldp32(m, cd + 0x60u) + ((uint32_t)(int64_t)st_i << 3));
+    m_st32(m, inst + 0x60u, m_ld32(m, ctx + 0x24u));
+
+    uint32_t ms_key_va = m_ldp32(m, 0x0432a848u);
+    uint64_t ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d628ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_begin(c, ms, 0x039a551cull, 0x0305d638ull);
+    }
+
+    int32_t n_bufs = (int32_t)m_ld32(m, state + 0x38u);
+    for (int32_t idx = 0; idx < n_bufs; idx++) {
+        uint32_t ent        = m_ldp32(m, state + 0x30u) + ((uint32_t)idx << 4);
+        int32_t  b_idx      = (int32_t)m_ld32(m, ent);
+        int32_t  shadow_idx = (int32_t)m_ld32(m, ent + 0xcu);
+
+        if (m_ld8(m, ctx + 0x20u) != 0u) {
+            uint32_t buf  = m_ldp32(m, m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x20u) + ((uint32_t)(int64_t)b_idx << 3));
+            uint64_t fn38 = m_ld64(m, m_ldp32(m, buf) + 0x38u);
+            c->x[0] = (uint64_t)buf;
+            t17_call(c, fn38, 0x0305d6dcull);
+        }
+
+        uint32_t bufs_arr = m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x20u);
+        uint32_t buf      = m_ldp32(m, bufs_arr + ((uint32_t)(int64_t)b_idx << 3));
+        m_st32(m, buf + 0x110u, (uint32_t)b_idx);
+
+        if (b_idx != shadow_idx) {
+            uint32_t sbuf = m_ldp32(m, bufs_arr + ((uint32_t)(int64_t)shadow_idx << 3));
+            if (m_ld64(m, sbuf + 0x30u) == m_ld64(m, buf + 0x30u)) m_st32(m, sbuf + 0x38u, 0u);
+            if (m_ld64(m, sbuf + 0x18u) == m_ld64(m, buf + 0x18u)) m_st32(m, sbuf + 0x20u, 0u);
+            if (m_ld64(m, sbuf + 0x40u) == m_ld64(m, buf + 0x40u)) m_st32(m, sbuf + 0x48u, 0u);
+            if (m_ld64(m, sbuf + 0x58u) == m_ld64(m, buf + 0x58u)) m_st32(m, sbuf + 0x60u, 0u);
+            if (m_ld64(m, sbuf + 0x70u) == m_ld64(m, buf + 0x70u)) m_st32(m, sbuf + 0x78u, 0u);
+        }
+        n_bufs = (int32_t)m_ld32(m, state + 0x38u);
+    }
+
+    ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d770ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_end(c, ms, 0x0396dc87ull, 0x0305d780ull);
+    }
+
+    if (m_ld8(m, ctx + 0x20u) != 0u) {
+        int32_t n_xfs = (int32_t)m_ld32(m, state + 0x48u);
+        for (int32_t idx = 0; idx < n_xfs; idx++) {
+            int32_t  xf_idx = (int32_t)m_ld32(m, m_ldp32(m, state + 0x40u) + ((uint32_t)idx << 5));
+            uint32_t xf     = m_ldp32(m, m_ldp32(m, m_ldp32(m, ctx + 0x10u) + 0x30u) + ((uint32_t)(int64_t)xf_idx << 3));
+            uint64_t fn28   = m_ld64(m, m_ldp32(m, xf) + 0x28u);
+            c->x[0] = (uint64_t)xf;
+            t17_call(c, fn28, 0x0305d7bcull);
+            n_xfs = (int32_t)m_ld32(m, state + 0x48u);
+        }
+    }
+
+    uint32_t world = m_ldp32(m, ctx + 8u);
+    if ((int32_t)m_ld32(m, world + 0xe8u) > 0) {
+        ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d7e8ull);
+        if (__builtin_expect(ms != 0ull, 0)) {
+            t17_monitor_begin(c, ms, 0x03955123ull, 0x0305d7f8ull);
+        }
+        uint64_t scr_ptr = m_ld64(m, ctx + 0x18u);
+        uint32_t mtx_va  = world + 0x100u;
+        t17_lock_mutex(c, mtx_va, 0x030971f4ull);
+        int32_t n_scr = (int32_t)m_ld32(m, world + 0xe8u);
+        if (n_scr >= 1) {
+            uint32_t scr_arr = m_ldp32(m, world + 0xe0u);
+            for (int32_t k = 0; k < n_scr; k++) {
+                if (m_ld64(m, scr_arr + ((uint32_t)k << 3)) == scr_ptr) {
+                    m_st8(m, m_ldp32(m, world + 0xf0u) + (uint32_t)k, 0u);
+                    break;
+                }
+            }
+        }
+        t17_unlock_mutex(c, mtx_va, 0x0305d804ull);
+        m_st64(m, ctx + 0x18u, 0ull);
+
+        ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0305d810ull);
+        if (__builtin_expect(ms != 0ull, 0)) {
+            t17_monitor_end(c, ms, 0x0396dc87ull, c->x[30]);
+        }
+    }
+}
+
+static void hle_game_0311f850_nb(Cpu *c, ClothNativeBuf *nb) {
+    uint8_t *m = c->mem;
+    uint32_t sim_data  = (uint32_t)c->x[1];
+    uint32_t ms_key_va = m_ldp32(m, 0x0432a848u);
+
+    uint64_t ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x0311f894ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_begin(c, ms, 0x03963bdeull, 0x0311f8a4ull);
+    }
+
+    uint32_t setup   = m_ldp32(m, sim_data + 0x18u);
+    uint32_t pos_va  = m_ldp32(m, sim_data + 0x20u);
+    uint32_t norm_va = m_ldp32(m, sim_data + 0x40u);
+    int32_t  n_idx   = (int32_t)m_ld32(m, setup + 0x168u);
+    int32_t  n_tris  = n_idx / 3;
+    int32_t  n_verts = (int32_t)m_ld32(m, setup + 0x48u);
+
+    uint32_t idx_va   = m_ldp32(m, setup + 0x160u);
+    uint32_t flips_va = m_ldp32(m, setup + 0x170u);
+    int32_t  n_blocks = (n_idx >= 24) ? (n_tris >> 3) : 0;
+    int32_t  rem      = n_tris & 7;
+    int32_t  total    = (n_blocks << 3) + rem;
+
+    // Native-endian + Paired-Singles fast path reusing nb->pos[] and dead nb->prev[] (zero extra stack!)
+    if (nb != NULL && nb->valid &&
+        nb->pos_base == pos_va &&
+        n_verts >= 1 && (uint32_t)n_verts == nb->num_parts &&
+        (uint32_t)n_verts <= CLOTH_NBUF_MAX &&
+        pos_va != norm_va) {
+        const uint32_t u_verts = (uint32_t)n_verts;
+        int all_in_bounds = 1;
+        uint32_t chk_idx = idx_va;
+        for (int32_t t = 0; t < total; t++, chk_idx += 6u) {
+            uint32_t a = (uint32_t)m_ld16(m, chk_idx + 0u);
+            uint32_t b = (uint32_t)m_ld16(m, chk_idx + 2u);
+            uint32_t d = (uint32_t)m_ld16(m, chk_idx + 4u);
+            if (__builtin_expect(a >= u_verts || b >= u_verts || d >= u_verts, 0)) {
+                all_in_bounds = 0;
+                break;
+            }
+        }
+        if (__builtin_expect(all_in_bounds, 1)) {
+            nb->valid = 0u; // nb->prev[] is repurposed as native normal accumulator after final flush
+            const T17Vec4 *pos_nb  = nb->pos;
+            T17Vec4       *norm_nb = nb->prev;
+            memset(norm_nb, 0, (size_t)u_verts * sizeof(T17Vec4));
+
+            uint32_t cur_idx = idx_va;
+#ifdef __WIIU__
+            if (__builtin_expect((((uintptr_t)pos_nb) & 7u) == 0u &&
+                                 (((uintptr_t)norm_nb) & 7u) == 0u, 1)) {
+                for (int32_t t = 0; t < total; t++, cur_idx += 6u) {
+                    uint32_t i0 = (uint32_t)m_ld16(m, cur_idx + 0u);
+                    uint32_t i1 = (uint32_t)m_ld16(m, cur_idx + 2u);
+                    uint32_t i2 = (uint32_t)m_ld16(m, cur_idx + 4u);
+
+                    uint32_t fbyte = (uint32_t)m_ld8(m, flips_va + (uint32_t)(t >> 3));
+                    uint32_t fbit  = (fbyte >> (7u - ((uint32_t)t & 7u))) & 1u;
+                    float    scale = (fbit != 0u) ? -6.0f : 1.0f;
+
+                    double p0a, p0b, p1a, p1b, p2a, p2b, e1a, e1b, e2a, e2b, t0, t1, cxy, czw;
+                    __asm__ volatile(
+                        "psq_l      %[p0a],  0(%[p0]), 0, 0\n\t"
+                        "psq_l      %[p0b],  8(%[p0]), 0, 0\n\t"
+                        "psq_l      %[p1a],  0(%[p1]), 0, 0\n\t"
+                        "psq_l      %[p1b],  8(%[p1]), 0, 0\n\t"
+                        "psq_l      %[p2a],  0(%[p2]), 0, 0\n\t"
+                        "psq_l      %[p2b],  8(%[p2]), 0, 0\n\t"
+                        "ps_sub     %[e1a],  %[p1a],  %[p0a]\n\t"
+                        "ps_sub     %[e1b],  %[p1b],  %[p0b]\n\t"
+                        "ps_sub     %[e2a],  %[p2a],  %[p0a]\n\t"
+                        "ps_sub     %[e2b],  %[p2b],  %[p0b]\n\t"
+                        // cxy = { e1y*e2z - e1z*e2y, e1z*e2x - e1x*e2z }
+                        "ps_merge10 %[t0],   %[e1a],  %[e1b]\n\t"
+                        "ps_merge00 %[t1],   %[e2b],  %[e2a]\n\t"
+                        "ps_mul     %[cxy],  %[t0],   %[t1]\n\t"
+                        "ps_merge00 %[t0],   %[e1b],  %[e1a]\n\t"
+                        "ps_merge10 %[t1],   %[e2a],  %[e2b]\n\t"
+                        "ps_mul     %[t0],   %[t0],   %[t1]\n\t"
+                        "ps_sub     %[cxy],  %[cxy],  %[t0]\n\t"
+                        // czw = { e1x*e2y - e1y*e2x, cx }
+                        "ps_merge10 %[t0],   %[e2a],  %[e2a]\n\t"
+                        "ps_mul     %[t0],   %[e1a],  %[t0]\n\t"
+                        "ps_merge11 %[t1],   %[t0],   %[t0]\n\t"
+                        "ps_sub     %[t0],   %[t0],   %[t1]\n\t"
+                        "ps_merge00 %[czw],  %[t0],   %[cxy]\n\t"
+                        // Scale by 1.0f or -6.0f
+                        "ps_muls0   %[cxy],  %[cxy],  %[sc]\n\t"
+                        "ps_muls0   %[czw],  %[czw],  %[sc]\n\t"
+                        // Accumulate into norm_nb[i0], norm_nb[i1], norm_nb[i2]
+                        "psq_l      %[t0],   0(%[n0]), 0, 0\n\t"
+                        "psq_l      %[t1],   8(%[n0]), 0, 0\n\t"
+                        "ps_add     %[t0],   %[t0],   %[cxy]\n\t"
+                        "ps_add     %[t1],   %[t1],   %[czw]\n\t"
+                        "psq_st     %[t0],   0(%[n0]), 0, 0\n\t"
+                        "psq_st     %[t1],   8(%[n0]), 0, 0\n\t"
+                        "psq_l      %[t0],   0(%[n1]), 0, 0\n\t"
+                        "psq_l      %[t1],   8(%[n1]), 0, 0\n\t"
+                        "ps_add     %[t0],   %[t0],   %[cxy]\n\t"
+                        "ps_add     %[t1],   %[t1],   %[czw]\n\t"
+                        "psq_st     %[t0],   0(%[n1]), 0, 0\n\t"
+                        "psq_st     %[t1],   8(%[n1]), 0, 0\n\t"
+                        "psq_l      %[t0],   0(%[n2]), 0, 0\n\t"
+                        "psq_l      %[t1],   8(%[n2]), 0, 0\n\t"
+                        "ps_add     %[t0],   %[t0],   %[cxy]\n\t"
+                        "ps_add     %[t1],   %[t1],   %[czw]\n\t"
+                        "psq_st     %[t0],   0(%[n2]), 0, 0\n\t"
+                        "psq_st     %[t1],   8(%[n2]), 0, 0\n\t"
+                        : [p0a] "=&f"(p0a), [p0b] "=&f"(p0b),
+                          [p1a] "=&f"(p1a), [p1b] "=&f"(p1b),
+                          [p2a] "=&f"(p2a), [p2b] "=&f"(p2b),
+                          [e1a] "=&f"(e1a), [e1b] "=&f"(e1b),
+                          [e2a] "=&f"(e2a), [e2b] "=&f"(e2b),
+                          [t0] "=&f"(t0), [t1] "=&f"(t1),
+                          [cxy] "=&f"(cxy), [czw] "=&f"(czw)
+                        : [p0] "b"(&pos_nb[i0]), [p1] "b"(&pos_nb[i1]), [p2] "b"(&pos_nb[i2]),
+                          [n0] "b"(&norm_nb[i0]), [n1] "b"(&norm_nb[i1]), [n2] "b"(&norm_nb[i2]),
+                          [sc] "f"(scale)
+                        : "memory"
+                    );
+                }
+
+                for (uint32_t vi = 0u; vi < u_verts; vi++) {
+                    float d2;
+                    {
+                        double nxy, nzw;
+                        __asm__ volatile(
+                            "psq_l   %[nxy], 0(%[np]), 0, 0\n\t"
+                            "psq_l   %[nzw], 8(%[np]), 0, 0\n\t"
+                            "ps_mul  %[nxy], %[nxy],   %[nxy]\n\t"
+                            "ps_mul  %[nzw], %[nzw],   %[nzw]\n\t"
+                            "ps_sum0 %[nxy], %[nxy],   %[nxy], %[nxy]\n\t"
+                            "ps_add  %[d2],  %[nxy],   %[nzw]\n\t"
+                            : [nxy] "=&f"(nxy), [nzw] "=&f"(nzw),
+                              [d2]  "=&f"(d2)
+                            : [np] "b"(&norm_nb[vi]), "m"(norm_nb[vi])
+                        );
+                    }
+                    float inv = t17_arm_rsqrt1_safe(d2);
+                    {
+                        double nxy, nzw;
+                        __asm__ volatile(
+                            "psq_l    %[nxy], 0(%[np]), 0, 0\n\t"
+                            "psq_l    %[nzw], 8(%[np]), 0, 0\n\t"
+                            "ps_muls0 %[nxy], %[nxy], %[iv]\n\t"
+                            "ps_muls0 %[nzw], %[nzw], %[iv]\n\t"
+                            "psq_st   %[nxy], 0(%[np]), 0, 0\n\t"
+                            "psq_st   %[nzw], 8(%[np]), 0, 0\n\t"
+                            : [nxy] "=&f"(nxy), [nzw] "=&f"(nzw), "+m"(norm_nb[vi])
+                            : [iv] "f"(inv), [np] "b"(&norm_nb[vi])
+                        );
+                    }
+                }
+                const t17_u32a *nu = (const t17_u32a *)norm_nb;
+                uint8_t *dst = m + norm_va;
+                for (uint32_t k = 0u; k < (u_verts << 2); k++) {
+                    le_st32(dst + (k << 2), nu[k]);
+                }
+            } else
+#endif
+            {
+                for (int32_t t = 0; t < total; t++, cur_idx += 6u) {
+                    uint32_t i0 = (uint32_t)m_ld16(m, cur_idx + 0u);
+                    uint32_t i1 = (uint32_t)m_ld16(m, cur_idx + 2u);
+                    uint32_t i2 = (uint32_t)m_ld16(m, cur_idx + 4u);
+
+                    T17Vec4 p0 = pos_nb[i0];
+                    T17Vec4 p1 = pos_nb[i1];
+                    T17Vec4 p2 = pos_nb[i2];
+
+                    float e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
+                    float e2x = p2.x - p0.x, e2y = p2.y - p0.y, e2z = p2.z - p0.z;
+
+                    float cx = (e1y * e2z) - (e1z * e2y);
+                    float cy = (e1z * e2x) - (e1x * e2z);
+                    float cz = (e1x * e2y) - (e1y * e2x);
+
+                    uint32_t fbyte = (uint32_t)m_ld8(m, flips_va + (uint32_t)(t >> 3));
+                    uint32_t fbit  = (fbyte >> (7u - ((uint32_t)t & 7u))) & 1u;
+                    float    scale = (fbit != 0u) ? -6.0f : 1.0f;
+
+                    T17Vec4 fn = { cx * scale, cy * scale, cz * scale, cx * scale };
+                    norm_nb[i0] = v4_add(norm_nb[i0], fn);
+                    norm_nb[i1] = v4_add(norm_nb[i1], fn);
+                    norm_nb[i2] = v4_add(norm_nb[i2], fn);
+                }
+                for (uint32_t vi = 0u; vi < u_verts; vi++) {
+                    T17Vec4 n   = norm_nb[vi];
+                    float   d2  = ((n.x * n.x) + (n.y * n.y)) + (n.z * n.z);
+                    float   inv = t17_arm_rsqrt1_safe(d2);
+                    T17Vec4 out = { n.x * inv, n.y * inv, n.z * inv, n.w * inv };
+                    m_stv4(m, norm_va + (vi << 4), out);
+                }
+            }
+
+            ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x03120160ull);
+            if (__builtin_expect(ms != 0ull, 0)) {
+                t17_monitor_end(c, ms, 0x0396dc87ull, c->x[30]);
+            }
+            return;
+        }
+    }
+
+    if (n_verts >= 1) {
+        memset(m + norm_va, 0, (size_t)(uint32_t)n_verts << 4);
+    }
+
+    uint32_t cur_idx = idx_va;
+    for (int32_t t = 0; t < total; t++, cur_idx += 6u) {
+        uint32_t i0 = (uint32_t)m_ld16(m, cur_idx + 0u) << 4;
+        uint32_t i1 = (uint32_t)m_ld16(m, cur_idx + 2u) << 4;
+        uint32_t i2 = (uint32_t)m_ld16(m, cur_idx + 4u) << 4;
+
+        T17Vec4 p0 = m_ldv4(m, pos_va + i0);
+        T17Vec4 p1 = m_ldv4(m, pos_va + i1);
+        T17Vec4 p2 = m_ldv4(m, pos_va + i2);
+
+        float e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
+        float e2x = p2.x - p0.x, e2y = p2.y - p0.y, e2z = p2.z - p0.z;
+
+        // Exact NEON cross product with w = cross.x (ext #4 + mov d[1], v0.d[0])
+        float cx = (e1y * e2z) - (e1z * e2y);
+        float cy = (e1z * e2x) - (e1x * e2z);
+        float cz = (e1x * e2y) - (e1y * e2x);
+
+        uint32_t fbyte = (uint32_t)m_ld8(m, flips_va + (uint32_t)(t >> 3));
+        uint32_t fbit  = (fbyte >> (7u - ((uint32_t)t & 7u))) & 1u;
+        float    scale = (fbit != 0u) ? -6.0f : 1.0f;
+
+        T17Vec4 fn = { cx * scale, cy * scale, cz * scale, cx * scale };
+
+        T17Vec4 n0 = m_ldv4(m, norm_va + i0);
+        m_stv4(m, norm_va + i0, v4_add(n0, fn));
+        T17Vec4 n1 = m_ldv4(m, norm_va + i1);
+        m_stv4(m, norm_va + i1, v4_add(n1, fn));
+        T17Vec4 n2 = m_ldv4(m, norm_va + i2);
+        m_stv4(m, norm_va + i2, v4_add(n2, fn));
+    }
+
+    for (int32_t vi = 0; vi < n_verts; vi++) {
+        uint32_t off = norm_va + ((uint32_t)vi << 4);
+        T17Vec4  n   = m_ldv4(m, off);
+        float    d2  = ((n.x * n.x) + (n.y * n.y)) + (n.z * n.z);
+        float    inv = t17_arm_rsqrt1_safe(d2);
+        T17Vec4  out = { n.x * inv, n.y * inv, n.z * inv, n.w * inv };
+        m_stv4(m, off, out);
+    }
+
+    ms = t17_tls_get(c, m_ld16(m, ms_key_va), 0x03120160ull);
+    if (__builtin_expect(ms != 0ull, 0)) {
+        t17_monitor_end(c, ms, 0x0396dc87ull, c->x[30]);
+    }
+}
+
+void hle_game_0311f850(Cpu *c) {
+    hle_game_0311f850_nb(c, NULL);
+}
+
+// ============================================================================
 // Registration table
 // ============================================================================
 
@@ -3714,6 +4961,12 @@ static const GameHotHleEntry g_game_hot_hle_t17_cloth_table[] = {
     { 0x0311eda0u, hle_game_0311eda0, "game_0311eda0_hcl_simulate_op" },
     { 0x030c35e0u, hle_game_030c35e0, "game_030c35e0_hcl_link_solve" },
     { 0x03097330u, hle_game_03097330, "game_03097330_hcl_world_step" },
+    { 0x0318a350u, hle_game_0318a350, "game_0318a350_hcl_mesh_deform_wrap" },
+    { 0x030a3da0u, hle_game_030a3da0, "game_030a3da0_hcl_bone_skin_wrap" },
+    { 0x030b20f0u, hle_game_030b20f0, "game_030b20f0_hcl_obj_skin_wrap" },
+    { 0x0305cf70u, hle_game_0305cf70, "game_0305cf70_hcl_inst_pre_op" },
+    { 0x0305d5e0u, hle_game_0305d5e0, "game_0305d5e0_hcl_inst_post_op" },
+    { 0x0311f850u, hle_game_0311f850, "game_0311f850_hcl_recompute_normals" },
 #ifdef GAME_HOT_HLE_STANDALONE
     { 0x01c8e620u, hle_game_01c8e620, "game_01c8e620_actor_sight_sensor" },
     { 0x02f449b0u, hle_game_02f449b0, "game_02f449b0_phive_ik_spring" },

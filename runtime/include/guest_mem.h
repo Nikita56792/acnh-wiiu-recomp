@@ -50,6 +50,20 @@ ACNH_ALWAYS_INLINE uint32_t le_ld32(const void *p) {
     uint32_t v = *(const acnh_u32u *)p;
     return ACNH_HOST_BE ? __builtin_bswap32(v) : v;
 }
+// Indexed base+offset 32-bit LE load: emits `lwbrx %val, %mem, %ea` directly (avoids `add` + rA=0 overhead).
+ACNH_ALWAYS_INLINE uint32_t le_ld32_off(const uint8_t *mem, uint32_t ea) {
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    uint32_t val;
+    __asm__ (
+        "lwbrx %[val], %[mem], %[ea]"
+        : [val]"=r"(val)
+        : [mem]"b"(mem), [ea]"b"(ea), "m"(*(const char (*)[])mem)
+    );
+    return val;
+#else
+    return le_ld32(mem + ea);
+#endif
+}
 ACNH_ALWAYS_INLINE uint64_t le_ld64(const void *p) {
 #if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
     const uint8_t *src = (const uint8_t *)p;
@@ -100,6 +114,18 @@ ACNH_ALWAYS_INLINE double le_ldf64(const void *p) {
 ACNH_ALWAYS_INLINE void le_st8(void *p, uint8_t v)   { *(acnh_u8a *)p = v; }
 ACNH_ALWAYS_INLINE void le_st16(void *p, uint16_t v) { *(acnh_u16u *)p = ACNH_HOST_BE ? __builtin_bswap16(v) : v; }
 ACNH_ALWAYS_INLINE void le_st32(void *p, uint32_t v) { *(acnh_u32u *)p = ACNH_HOST_BE ? __builtin_bswap32(v) : v; }
+// Indexed base+offset 32-bit LE store: emits `stwbrx %val, %mem, %ea` directly (avoids `add` + rA=0 overhead).
+ACNH_ALWAYS_INLINE void le_st32_off(uint8_t *mem, uint32_t ea, uint32_t v) {
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    __asm__ (
+        "stwbrx %[val], %[mem], %[ea]"
+        : "+m"(*(char (*)[])mem)
+        : [mem]"b"(mem), [ea]"b"(ea), [val]"r"(v)
+    );
+#else
+    le_st32(mem + ea, v);
+#endif
+}
 ACNH_ALWAYS_INLINE void le_st64(void *p, uint64_t v) {
 #if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
     uint8_t *dst = (uint8_t *)p;

@@ -22,6 +22,18 @@
 #include "game_hot_hle_t12_nvn.h"
 #include "nvn.h"
 #include "rt.h"
+#ifdef __WIIU__
+extern int t12_0166d670_draw_3lists(Cpu *c, uint64_t self_u, uint32_t arg,
+                                    uint32_t list0, uint32_t list1, uint32_t list2,
+                                    uint32_t mat_mgr, uint32_t last_sp);
+#else
+__attribute__((weak)) int t12_0166d670_draw_3lists(Cpu *c, uint64_t self_u, uint32_t arg,
+                                                   uint32_t list0, uint32_t list1, uint32_t list2,
+                                                   uint32_t mat_mgr, uint32_t last_sp) {
+    (void)c; (void)self_u; (void)arg; (void)list0; (void)list1; (void)list2; (void)mat_mgr; (void)last_sp;
+    return 0;
+}
+#endif
 #else
 #ifndef ACNH_HOT
 #define ACNH_HOT
@@ -87,9 +99,35 @@ ACNH_ALWAYS_INLINE void fld_call(Cpu *c, uint64_t target, uint64_t ret_lr) {
     c->x[30] = saved_lr;
 }
 
-// Direct C call into already-HLE'd Tier-12 NVN bridge functions when linked into acnh.rpx;
+ACNH_ALWAYS_INLINE void fld_tailcall(Cpu *c, uint64_t target) {
+#ifdef GAME_HOT_HLE_STANDALONE
+    guest_call(c, target);
+#else
+    c->pc = target;
+    rt_dispatch(c);
+#endif
+}
+
+// Direct C call into already-HLE'd Tier-12/21/24/39 functions when linked into acnh.rpx;
 // falls back to guest_call(c, target) under GAME_HOT_HLE_STANDALONE for Unicorn diff testing.
 #ifndef GAME_HOT_HLE_STANDALONE
+#define FLD_WEAK_FALLBACK(sym, pc_u64) \
+    __attribute__((weak)) void sym(Cpu *c) { \
+        c->pc = (pc_u64); \
+        rt_dispatch(c); \
+    }
+
+FLD_WEAK_FALLBACK(hle_game_029daa30, 0x029daa30ull)
+FLD_WEAK_FALLBACK(hle_game_029dab90, 0x029dab90ull)
+FLD_WEAK_FALLBACK(hle_game_029c3a70, 0x029c3a70ull)
+FLD_WEAK_FALLBACK(hle_game_028fa680, 0x028fa680ull)
+FLD_WEAK_FALLBACK(hle_game_02adcdf0, 0x02adcdf0ull)
+FLD_WEAK_FALLBACK(hle_game_02a2cf90, 0x02a2cf90ull)
+FLD_WEAK_FALLBACK(hle_game_02ac3670, 0x02ac3670ull)
+FLD_WEAK_FALLBACK(hle_game_02ae76c0, 0x02ae76c0ull)
+FLD_WEAK_FALLBACK(hle_game_02addf10, 0x02addf10ull)
+#undef FLD_WEAK_FALLBACK
+
 #define FLD_CALL_HLE(c, direct_fn, target_va, ret_lr) \
     do {                                              \
         uint64_t _saved_lr = (c)->x[30];              \
@@ -98,7 +136,38 @@ ACNH_ALWAYS_INLINE void fld_call(Cpu *c, uint64_t target, uint64_t ret_lr) {
         (c)->x[30] = _saved_lr;                       \
     } while (0)
 
+#define FLD_TAILCALL_HLE(c, direct_fn, target_va) \
+    do {                                          \
+        (void)(target_va);                        \
+        direct_fn((c));                           \
+    } while (0)
+
 static uint32_t s_va_nvnCommandBufferCallCommands = 0u;
+static uint32_t s_va_nvnCommandBufferBindUniformBuffer = 0u;
+#ifdef __WIIU__
+static uint32_t s_got_042d0780 = 0u;
+static uint32_t s_got_042d1b78 = 0u;
+#endif
+
+#ifndef __WIIU__
+// Weak fallbacks when cmdbuf.c is not linked in standalone host tests; strongly overridden by cmdbuf.c in full runtime.
+__attribute__((weak)) NvnCmdBufEx *nvn_resolve_cbx(const uint8_t *mem, uint32_t cmdbuf_va) {
+    (void)mem;
+    (void)cmdbuf_va;
+    return NULL;
+}
+__attribute__((weak)) void nvn_cbx_bind_ubo4(NvnCmdBufEx *cbx, uint32_t slot,
+                                             uint64_t gpu_addr, uint64_t size) {
+    (void)cbx; (void)slot; (void)gpu_addr; (void)size;
+}
+__attribute__((weak)) void nvn_cbx_call_cmd1(NvnCmdBufEx *cbx, uint64_t handle) {
+    (void)cbx; (void)handle;
+}
+__attribute__((weak)) int nvn_pool_is_cpu_cached(const uint8_t *mem, uint32_t pool_va) {
+    (void)mem; (void)pool_va;
+    return -1;
+}
+#endif
 
 ACNH_ALWAYS_INLINE void fld_call_nvn_call_commands(Cpu *c, uint64_t ret_lr) {
     const uint8_t *m = c->mem;
@@ -106,14 +175,49 @@ ACNH_ALWAYS_INLINE void fld_call_nvn_call_commands(Cpu *c, uint64_t ret_lr) {
     uint64_t fn_va   = m_ld64(m, slot_va);
     if (__builtin_expect(fn_va == (uint64_t)s_va_nvnCommandBufferCallCommands &&
                          s_va_nvnCommandBufferCallCommands != 0u, 1)) {
+        if (__builtin_expect(c->x[1] == 1ull, 1)) {
+            NvnCmdBufEx *cbx = nvn_resolve_cbx(m, (uint32_t)c->x[0]);
+            if (__builtin_expect(cbx != NULL, 1)) {
+                nvn_cbx_call_cmd1(cbx, m_ld64(m, (uint32_t)c->x[2]));
+                return;
+            }
+        }
         hle_nvnCommandBufferCallCommands(c);
         return;
     }
     fld_call(c, fn_va, ret_lr);
 }
+
+// Wave N: Direct-C fast path for 1-handle CallCommands (avoids c->x[0..2] stores/reloads on hot path)
+ACNH_ALWAYS_INLINE void fld_call_nvn_call_cmd1(Cpu *c, uint32_t cmdbuf,
+                                               uint32_t handle_va, uint64_t ret_lr) {
+    const uint8_t *m = c->mem;
+    uint32_t slot_va = m_ldp32(m, 0x042e71c8u);
+    uint64_t fn_va   = m_ld64(m, slot_va);
+    if (__builtin_expect(fn_va == (uint64_t)s_va_nvnCommandBufferCallCommands &&
+                         s_va_nvnCommandBufferCallCommands != 0u, 1)) {
+        NvnCmdBufEx *cbx = nvn_resolve_cbx(m, cmdbuf);
+        if (__builtin_expect(cbx != NULL, 1)) {
+            nvn_cbx_call_cmd1(cbx, m_ld64(m, handle_va));
+            return;
+        }
+        c->x[0] = (uint64_t)cmdbuf;
+        c->x[1] = 1ull;
+        c->x[2] = (uint64_t)handle_va;
+        hle_nvnCommandBufferCallCommands(c);
+        return;
+    }
+    c->x[0] = (uint64_t)cmdbuf;
+    c->x[1] = 1ull;
+    c->x[2] = (uint64_t)handle_va;
+    fld_call(c, fn_va, ret_lr);
+}
 #else
 #define FLD_CALL_HLE(c, direct_fn, target_va, ret_lr) \
     fld_call((c), (target_va), (ret_lr))
+
+#define FLD_TAILCALL_HLE(c, direct_fn, target_va) \
+    fld_tailcall((c), (target_va))
 
 ACNH_ALWAYS_INLINE void fld_call_nvn_call_commands(Cpu *c, uint64_t ret_lr) {
     const uint8_t *m = c->mem;
@@ -121,7 +225,21 @@ ACNH_ALWAYS_INLINE void fld_call_nvn_call_commands(Cpu *c, uint64_t ret_lr) {
     uint64_t fn_va   = m_ld64(m, slot_va);
     fld_call(c, fn_va, ret_lr);
 }
+
+ACNH_ALWAYS_INLINE void fld_call_nvn_call_cmd1(Cpu *c, uint32_t cmdbuf,
+                                               uint32_t handle_va, uint64_t ret_lr) {
+    c->x[0] = (uint64_t)cmdbuf;
+    c->x[1] = 1ull;
+    c->x[2] = (uint64_t)handle_va;
+    fld_call_nvn_call_commands(c, ret_lr);
+}
 #endif
+
+// Forward declarations for intra-TU Wave J direct HLEs (P2.1 & P2.2)
+void hle_game_02951f30(Cpu *c);
+void hle_game_02adf390(Cpu *c);
+void hle_game_02adcbf0(Cpu *c);
+void hle_game_02adf3e0(Cpu *c);
 
 // ============================================================================
 // Shared inlined ground-attribute helpers (0x01880740, 0x0118b570, 0x01181cd0)
@@ -315,6 +433,21 @@ static inline void fld_flush_mem_pool(Cpu *c, uint64_t mem_pool, uint32_t pool_o
     if (mem_pool == 0ull) return;
     const uint8_t *m = c->mem;
     uint64_t fn_get_flags = m_ld64(m, m_ldp32(m, 0x04317b00u));
+#ifndef GAME_HOT_HLE_STANDALONE
+    if (__builtin_expect(fn_get_flags >= HLE_BASE, 1)) {
+        int cached = nvn_pool_is_cpu_cached(m, (uint32_t)mem_pool);
+        if (__builtin_expect(cached >= 0, 1)) {
+            if (cached != 0) {
+                uint64_t fn_flush = m_ld64(m, m_ldp32(m, 0x04317fc8u));
+                c->x[0] = mem_pool;
+                c->x[1] = (uint64_t)pool_off;
+                c->x[2] = (uint64_t)flush_sz;
+                fld_call(c, fn_flush, 0x0176f34cull);
+            }
+            return;
+        }
+    }
+#endif
     c->x[0] = mem_pool;
     fld_call(c, fn_get_flags, 0x029c3a9cull);
     if (((uint32_t)c->x[0] & 4u) != 0u) {
@@ -484,7 +617,7 @@ ACNH_HOT void hle_game_0176d7e0(Cpu *c) {
     }
 
     // Final GPU memory pool flush (inlined 0x029c3a70, align == 0x100 from 0x029dad00)
-#ifndef GAME_HOT_HLE_STANDALONE
+#if !defined(GAME_HOT_HLE_STANDALONE) && defined(ACNH_W22_ENV_DIAG)
     // W22 diagnostic: scan the uploaded env UBO half for NaN/Inf/huge words (rate-limited).
     {
         static uint32_t s_w22_calls = 0u, s_w22_bad = 0u;
@@ -555,6 +688,9 @@ ACNH_ALWAYS_INLINE void fld_bind_ubo_01661000(Cpu *c, uint32_t ubo, uint64_t cmd
     uint32_t aligned_sz;
     if (__builtin_expect(align_fn == 0x029dad00ull, 1)) {
         aligned_sz = (sz30 + 0xffu) & ~0xffu;
+    } else if (align_fn == 0x029c4910ull) {
+        uint32_t a = m_ld32(m, ubo + 0x7cu);
+        aligned_sz = (sz30 + a - 1u) & (0u - a);
     } else {
         c->x[0] = (uint64_t)ubo;
         fld_call(c, align_fn, align1_lr);
@@ -568,9 +704,31 @@ ACNH_ALWAYS_INLINE void fld_bind_ubo_01661000(Cpu *c, uint32_t ubo, uint64_t cmd
     }
 
     uint64_t gpu_addr = base70 + idx25 * (uint64_t)aligned_sz;
-    m_st64(m, sp8_va, gpu_addr);
-    uint32_t sz_arg = m_ld32(m, ubo + 0x30u);
+    uint32_t sz_arg   = m_ld32(m, ubo + 0x30u);
 
+#ifndef GAME_HOT_HLE_STANDALONE
+    {
+        uint32_t loc32 = m_ld32(m, loc_ptr);
+        if (__builtin_expect(loc32 == 0xffffffffu, 0)) {
+            m_st64(m, sp8_va, gpu_addr);
+            return;
+        }
+        uint32_t vt = m_ldp32(m, ubo);
+        if (__builtin_expect(m_ld64(m, vt + 0x40u) == 0x029dad40ull &&
+                             s_va_nvnCommandBufferBindUniformBuffer != 0u, 1)) {
+            uint32_t slot_va = m_ldp32(m, 0x04317c90u);
+            if (__builtin_expect(m_ld64(m, slot_va) == (uint64_t)s_va_nvnCommandBufferBindUniformBuffer, 1)) {
+                NvnCmdBufEx *cbx = nvn_resolve_cbx(m, m_ldp32(m, (uint32_t)cmd_ctx + 0xc0u));
+                if (__builtin_expect(cbx != NULL, 1)) {
+                    nvn_cbx_bind_ubo4(cbx, loc32, gpu_addr, (uint64_t)sz_arg);
+                    return;
+                }
+            }
+        }
+    }
+#endif
+
+    m_st64(m, sp8_va, gpu_addr);
     c->x[0] = (uint64_t)ubo;
     c->x[1] = cmd_ctx;
     c->x[2] = (uint64_t)sp8_va;
@@ -616,7 +774,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
         c->x[0] = (uint64_t)self;
         c->x[1] = (uint64_t)ctx;
         c->x[2] = (uint64_t)x23;
-        fld_call(c, 0x02adcbf0ull, 0x02adc570ull);
+        FLD_CALL_HLE(c, hle_game_02adcbf0, 0x02adcbf0ull, 0x02adc570ull);
         cur_1c0 = 0ull;
         m_st64(m, self + 0x1c0u, 0ull);
         flags36 = m_ld16(m, self + 0x36u);
@@ -635,7 +793,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
             if (x24 != m_ld64(m, self + 0x1d0u)) {
                 c->x[0] = (uint64_t)self;
                 c->x[1] = x24;
-                fld_call(c, 0x02adcdf0ull, 0x02adc5d4ull);
+                FLD_CALL_HLE(c, hle_game_02adcdf0, 0x02adcdf0ull, 0x02adc5d4ull);
                 new_flags = (uint16_t)(m_ld16(m, self + 0x36u) | 0x80u);
                 m_st64(m, self + 0x1d0u, x24);
                 m_st16(m, self + 0x36u, new_flags);
@@ -645,10 +803,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
         if ((new_flags & 0x20u) != 0u && (m_ld8(m, x23 + 0x18u) & 1u) != 0u) {
             if ((m_ld8(m, x23 + 0x18u) & 2u) != 0u) {
                 uint32_t cmdbuf = m_ldp32(m, m_ldp32(m, self + 0x18u) + 0xc0u);
-                c->x[0] = (uint64_t)cmdbuf;
-                c->x[1] = 1ull;
-                c->x[2] = (uint64_t)(x23 + 0x10u);
-                fld_call_nvn_call_commands(c, 0x02adc6e0ull);
+                fld_call_nvn_call_cmd1(c, cmdbuf, x23 + 0x10u, 0x02adc6e0ull);
             }
         } else {
             c->x[0] = x21;
@@ -656,7 +811,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
             c->x[2] = m_ld64(m, ctx + 0x28u);
             c->x[3] = (uint64_t)m_ld8(m, self + 0x21u);
             c->x[4] = (uint64_t)(uint32_t)w22;
-            fld_call(c, 0x02ac3670ull, 0x02adc608ull);
+            FLD_CALL_HLE(c, hle_game_02ac3670, 0x02ac3670ull, 0x02adc608ull);
         }
     }
 
@@ -703,10 +858,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
             used_cmdlist = 1;
             if ((cmd_fl & 1u) != 0u) {
                 uint32_t cmdbuf = m_ldp32(m, m_ldp32(m, self + 0x18u) + 0xc0u);
-                c->x[0] = (uint64_t)cmdbuf;
-                c->x[1] = 1ull;
-                c->x[2] = (uint64_t)(cmd_entry + 0x270u);
-                fld_call_nvn_call_commands(c, 0x02adc7c8ull);
+                fld_call_nvn_call_cmd1(c, cmdbuf, cmd_entry + 0x270u, 0x02adc7c8ull);
 
                 if (m_ld8(m, self + 0x20u) != 0u && (m_ld8(m, ctx + 0x25au) & 2u) != 0u) {
                     uint64_t p21 = m_ld64(m, self + 0x18u);
@@ -732,7 +884,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
                     c->x[2] = arg2;
                     c->x[3] = 0x100ull;
                     c->x[4] = (uint64_t)x24_sub;
-                    fld_call(c, 0x02a2cf90ull, 0x02adcbdcull);
+                    FLD_CALL_HLE(c, hle_game_02a2cf90, 0x02a2cf90ull, 0x02adcbdcull);
                 }
             }
         }
@@ -747,7 +899,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
         c->x[3] = m_ld64(m, (uint32_t)entry56 + 0x30u);
         c->x[4] = (uint64_t)m_ld8(m, self + 0x20u);
         c->x[5] = (uint64_t)x24_sub;
-        fld_call(c, 0x02ae76c0ull, 0x02adc738ull);
+        FLD_CALL_HLE(c, hle_game_02ae76c0, 0x02ae76c0ull, 0x02adc738ull);
     }
 
     // ---- 4. Cull / polygon / depth dirty state ----
@@ -816,7 +968,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
         if (m_ld64(m, obj10 + 0x310u) != 0ull) {
             c->x[0] = (uint64_t)obj10;
             c->x[1] = (uint64_t)(uint32_t)(int32_t)(int8_t)b259;
-            fld_call(c, 0x02adf3e0ull, 0x02adc908ull);
+            FLD_CALL_HLE(c, hle_game_02adf3e0, 0x02adf3e0ull, 0x02adc908ull);
             uint32_t ubo     = (uint32_t)c->x[0];
             uint64_t cmd_ctx = m_ld64(m, self + 0x18u);
             fld_bind_ubo_01661000(c, ubo, cmd_ctx, sp8_va, self + 0x164u,
@@ -838,7 +990,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
         c->x[2] = x2;
         c->x[3] = x3;
         c->x[4] = (uint64_t)w21;
-        fld_call(c, 0x02a2cf90ull, 0x02adc9b4ull);
+        FLD_CALL_HLE(c, hle_game_02a2cf90, 0x02a2cf90ull, 0x02adc9b4ull);
 
         uint64_t p22  = m_ld64(m, self + 0x18u);
         uint64_t p23  = (uint64_t)(self + 0x160u);
@@ -863,7 +1015,7 @@ ACNH_HOT void hle_game_02adc4e0(Cpu *c) {
         c->x[2] = arg2;
         c->x[3] = 0x100ull;
         c->x[4] = (uint64_t)w21;
-        fld_call(c, 0x02a2cf90ull, 0x02adcb48ull);
+        FLD_CALL_HLE(c, hle_game_02a2cf90, 0x02a2cf90ull, 0x02adcb48ull);
     }
 
     // ---- 8. sead::GraphicsContext::apply when bit 7 of self+0x36 is set ----
@@ -908,6 +1060,125 @@ ACNH_HOT void hle_game_01667700(Cpu *c) {
     uint32_t pass  = m_ld8(m, m_ldp32(m, arg) + 0x21u);
     uint32_t w23_b = (pass - 0xdu) & 0xffu;
 
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Wave Q11 (Cut #4b): Fast empty-list early-out BEFORE stack adjust, global GOT chases,
+    // or cross-TU call into t12_0166d670_draw_3lists / hle_game_0166d670; also skips empty
+    // individual buckets in fallback and redundant self+0x488/+0x490 reload when !do_first3!
+    uint32_t l0 = x21 + 0x20u;
+    uint32_t l1 = x21 + 0x38u;
+    uint32_t l2 = x21 + 0x50u;
+    int do_first3 = 0;
+    int ne0 = 0, ne1 = 0, ne2 = 0;
+
+    if (__builtin_expect(w23_b >= 2u, 1)) {
+        ne0 = (m_ld64(m, l0 + 8u) != (uint64_t)l0);
+        ne1 = (m_ld64(m, l1 + 8u) != (uint64_t)l1);
+        ne2 = (m_ld64(m, l2 + 8u) != (uint64_t)l2);
+        if ((ne0 | ne1 | ne2) == 0) {
+            return;
+        }
+        do_first3 = 1;
+    } else if (w23_b == 1u) {
+        uint32_t l3 = x21 + 0x68u;
+        if (m_ld64(m, l3 + 8u) == (uint64_t)l3) {
+            return;
+        }
+    } else {
+        uint32_t l3 = x21 + 0x68u;
+        ne0 = (m_ld64(m, l0 + 8u) != (uint64_t)l0);
+        ne1 = (m_ld64(m, l1 + 8u) != (uint64_t)l1);
+        ne2 = (m_ld64(m, l2 + 8u) != (uint64_t)l2);
+        int ne3 = (m_ld64(m, l3 + 8u) != (uint64_t)l3);
+        if ((ne0 | ne1 | ne2) != 0) {
+#ifdef __WIIU__
+            uint32_t g0780 = s_got_042d0780;
+            if (__builtin_expect(g0780 == 0u, 0)) {
+                g0780 = m_ldp32(m, 0x042d0780u);
+                s_got_042d0780 = g0780;
+            }
+            int32_t g140 = (int32_t)m_ld32(m, m_ldp32(m, g0780) + 0x140u);
+#else
+            int32_t g140 = (int32_t)m_ld32(m, m_ldp32(m, m_ldp32(m, 0x042d0780u)) + 0x140u);
+#endif
+            do_first3 = (g140 < 2);
+        }
+        if (!do_first3 && !ne3) {
+            return;
+        }
+    }
+
+    uint64_t saved_sp = c->sp;
+    uint32_t sp_va    = (uint32_t)(saved_sp - 0x40ull);
+    uint32_t sp8_va   = sp_va + 8u;
+    c->sp = (uint64_t)sp_va;
+
+#ifdef __WIIU__
+    uint32_t g1b78 = s_got_042d1b78;
+    if (__builtin_expect(g1b78 == 0u, 0)) {
+        g1b78 = m_ldp32(m, 0x042d1b78u);
+        s_got_042d1b78 = g1b78;
+    }
+    uint64_t ctx58 = m_ld64(m, m_ldp32(m, g1b78) + 0x58u);
+#else
+    uint64_t ctx58 = m_ld64(m, m_ldp32(m, m_ldp32(m, 0x042d1b78u)) + 0x58u);
+#endif
+    m_st64(m, sp8_va, ctx58);
+
+    if (do_first3) {
+        // Wave O (Cut O2): Merge the 3 per-core buckets into ONE active_nodes[512] scan ->
+        // unblocks t22_try_active_list_smp (3-way in Wave Q11!) & emits CMD_CALL_UBO_BATCH!
+        int merged_done = t12_0166d670_draw_3lists(c, (uint64_t)self, arg,
+                                                   l0, l1, l2, x21, sp8_va);
+        if (!merged_done) {
+            if (ne0) {
+                c->x[0] = (uint64_t)self;
+                c->x[1] = (uint64_t)arg;
+                c->x[2] = (uint64_t)l0;
+                c->x[3] = (uint64_t)x21;
+                c->x[4] = (uint64_t)sp8_va;
+                FLD_CALL_HLE(c, hle_game_0166d670, 0x0166d670ull, 0x016677ccull);
+            }
+            if (ne1) {
+                c->x[0] = (uint64_t)self;
+                c->x[1] = (uint64_t)arg;
+                c->x[2] = (uint64_t)l1;
+                c->x[3] = (uint64_t)x21;
+                c->x[4] = (uint64_t)sp8_va;
+                FLD_CALL_HLE(c, hle_game_0166d670, 0x0166d670ull, 0x016677e4ull);
+            }
+            if (ne2) {
+                c->x[0] = (uint64_t)self;
+                c->x[1] = (uint64_t)arg;
+                c->x[2] = (uint64_t)l2;
+                c->x[3] = (uint64_t)x21;
+                c->x[4] = (uint64_t)sp8_va;
+                FLD_CALL_HLE(c, hle_game_0166d670, 0x0166d670ull, 0x016677fcull);
+            }
+        }
+    }
+
+    if (w23_b <= 1u) {
+        uint32_t elem = x21;
+        if (do_first3) {
+            uint32_t cnt2 = m_ld32(m, self + 0x488u);
+            uint32_t arr2 = m_ldp32(m, self + 0x490u);
+            elem = (cnt2 > (uint32_t)w22)
+                 ? (arr2 + (uint32_t)((int64_t)w22 * 0x4a8ll))
+                 : arr2;
+        }
+        uint32_t l3 = elem + 0x68u;
+        if (m_ld64(m, l3 + 8u) != (uint64_t)l3) {
+            c->x[0] = (uint64_t)self;
+            c->x[1] = (uint64_t)arg;
+            c->x[2] = (uint64_t)l3;
+            c->x[3] = (uint64_t)x21;
+            c->x[4] = (uint64_t)sp8_va;
+            FLD_CALL_HLE(c, hle_game_0166d670, 0x0166d670ull, 0x01667838ull);
+        }
+    }
+
+    c->sp = saved_sp;
+#else
     uint64_t saved_sp = c->sp;
     uint32_t sp_va    = (uint32_t)(saved_sp - 0x40ull);
     uint32_t sp8_va   = sp_va + 8u;
@@ -963,6 +1234,7 @@ ACNH_HOT void hle_game_01667700(Cpu *c) {
     }
 
     c->sp = saved_sp;
+#endif
 }
 
 // ============================================================================
@@ -1065,6 +1337,500 @@ ACNH_HOT void hle_game_025c0760(Cpu *c) {
 }
 
 // ============================================================================
+// 6. 0x02951f30 (18 insns, Wave J P2.2): nn::g3d::ShaderProgram::Load
+//    Tail-calls 0x028fa680(cmd_ctx, shader_obj, 0x3f) when bits 2/4/3 of +0x34 set.
+// ============================================================================
+
+ACNH_HOT void hle_game_02951f30(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t self = (uint32_t)c->x[0];
+    uint64_t cmd  = c->x[1];
+    uint16_t flg  = m_ld16(m, self + 0x34u);
+    uint32_t idx;
+    if ((flg & 4u) != 0u) {
+        idx = 0u;
+    } else if ((flg & 0x10u) != 0u) {
+        idx = 1u;
+    } else if ((flg & 8u) != 0u) {
+        idx = 2u;
+    } else {
+        return;
+    }
+    uint32_t tbl   = m_ldp32(m, 0x04318ad0u);
+    uint32_t base  = m_ldp32(m, self + 0x20u);
+    uint64_t off   = m_ld64(m, tbl + (idx << 3));
+    uint32_t entry = m_ldp32(m, (uint32_t)((uint64_t)base + off));
+    uint64_t prog  = m_ld64(m, entry + 0x68u);
+    c->x[0] = cmd;
+    c->x[1] = prog;
+    c->x[2] = 0x3full;
+    FLD_TAILCALL_HLE(c, hle_game_028fa680, 0x028fa680ull);
+}
+
+// ============================================================================
+// 7. 0x02adf390 (20 insns, Wave J P2.2): gsys::ModelSceneEnv::bindTexture
+//    Tail-calls 0x02a2cf90 when [self+0x380] != 0.
+// ============================================================================
+
+ACNH_HOT void hle_game_02adf390(Cpu *c) {
+    const uint8_t *m = c->mem;
+    uint32_t self = (uint32_t)c->x[0];
+    uint64_t x1   = c->x[1];
+    uint64_t x2   = c->x[2];
+    uint64_t p380 = m_ld64(m, self + 0x380u);
+    if (p380 == 0ull) return;
+    uint32_t x8   = (uint32_t)p380;
+    uint32_t x9   = m_ldp32(m, x8 + 0x120u);
+    uint64_t x4   = (uint64_t)(m_ld8(m, x8 + 0x2e5u) & 3u);
+    uint64_t arg2 = 0ull;
+    if ((m_ld8(m, x9 + 8u) & 1u) != 0u) {
+        uint64_t p40 = m_ld64(m, x9 + 0x40u);
+        if (p40 != 0ull) {
+            arg2 = p40 + x4 * 0x48ull;
+        }
+    }
+    c->x[0] = x1;
+    c->x[1] = x2;
+    c->x[2] = arg2;
+    c->x[3] = m_ld64(m, x9 + 0x60u);
+    c->x[4] = x4;
+    FLD_TAILCALL_HLE(c, hle_game_02a2cf90, 0x02a2cf90ull);
+}
+
+// ============================================================================
+// 8. 0x02adcbf0 (118 insns, Wave J P2.2): gsys::ModelMaterial::apply
+//    Direct-calls hle_game_02951f30, hle_game_02adf390, hle_game_01661000,
+//    hle_game_029d9dc0, and inlines UBO alignment vfn+0x20 (0x029dad00 / 0x029c4910).
+// ============================================================================
+
+ACNH_HOT void hle_game_02adcbf0(Cpu *c) {
+    uint8_t *m    = c->mem;
+    uint32_t self = (uint32_t)c->x[0];
+    uint32_t x2   = (uint32_t)c->x[2];
+
+    uint64_t saved_sp = c->sp;
+    uint32_t sp_va    = (uint32_t)(saved_sp - 0x60ull);
+    c->sp = (uint64_t)sp_va;
+
+    uint64_t x24_64 = m_ld64(m, x2 + 8u);
+    uint32_t x24    = (uint32_t)x24_64;
+    m_st64(m, self + 0x1c8u, x24_64);
+
+    c->x[0] = m_ld64(m, x2);
+    c->x[1] = m_ld64(m, self + 0x18u) + 8ull;
+    FLD_CALL_HLE(c, hle_game_02951f30, 0x02951f30ull, 0x02adcc28ull);
+
+    uint32_t id0 = m_ld32(m, x24);
+    if (id0 != m_ld32(m, self + 0x148u)) {
+        m_st32(m, self + 0x148u, id0);
+        m_st32(m, self + 0x158u, m_ld32(m, x24 + 0x9cu));
+        m_st32(m, self + 0x160u, m_ld32(m, x24 + 0xa4u));
+
+        uint32_t loc94_va = x24 + 0x94u;
+        uint32_t locb8_va = x24 + 0xb8u;
+        uint32_t loc94    = m_ld32(m, loc94_va);
+        if (m_ld32(m, self + 0x150u) != loc94) {
+            uint32_t ubo     = m_ldp32(m, self + 0x28u);
+            uint64_t cmd_ctx = m_ld64(m, self + 0x18u);
+            m_st32(m, self + 0x150u, loc94);
+            fld_bind_ubo_01661000(c, ubo, cmd_ctx, sp_va + 8u, loc94_va,
+                                  0x02adcd70ull, 0x02adcd88ull, 0x02adcdb4ull);
+        }
+
+        uint32_t locb8 = m_ld32(m, locb8_va);
+        if (m_ld32(m, self + 0x174u) != locb8) {
+            c->x[0] = m_ld64(m, self + 0x10u);
+            c->x[1] = m_ld64(m, self + 0x18u);
+            c->x[2] = (uint64_t)locb8_va;
+            m_st32(m, self + 0x174u, locb8);
+            FLD_CALL_HLE(c, hle_game_02adf390, 0x02adf390ull, 0x02adcdd4ull);
+        }
+
+        uint32_t loca8 = m_ld32(m, x24 + 0xa8u);
+        if (m_ld32(m, self + 0x164u) != loca8) {
+            m_st32(m, self + 0x164u, loca8);
+            m_st8(m, self + 0x34u, 0xffu);
+        }
+    }
+
+    uint32_t id4 = m_ld32(m, x24 + 4u);
+    if (id4 != m_ld32(m, self + 0x40u)) {
+        m_st32(m, self + 0x40u, id4);
+        uint32_t mask = m_ld32(m, x24 + 0xcu) & 0x1fffffffu;
+        while (mask != 0u) {
+            uint32_t i = (uint32_t)__builtin_ctz(mask);
+            mask &= mask - 1u;
+            c->x[0] = m_ld64(m, self + 0x48u + (i << 3));
+            c->x[1] = m_ld64(m, self + 0x18u);
+            c->x[2] = (uint64_t)(x24 + 0x10u + (i << 2));
+            c->x[3] = 0ull;
+            c->x[4] = 1ull;
+            FLD_CALL_HLE(c, hle_game_029d9dc0, 0x029d9dc0ull, 0x02adcce4ull);
+        }
+
+        uint32_t loc88 = m_ld32(m, x24 + 0x88u);
+        if (m_ld32(m, self + 0x188u) != loc88) {
+            m_st32(m, self + 0x188u, loc88);
+            m_st64(m, self + 0x190u, 0ull);
+        }
+
+        uint32_t loc8c = m_ld32(m, x24 + 0x8cu);
+        if (m_ld32(m, self + 0x18cu) != loc8c) {
+            m_st32(m, self + 0x18cu, loc8c);
+            m_st64(m, self + 0x198u, 0ull);
+        }
+    }
+
+    c->sp = saved_sp;
+}
+
+// ============================================================================
+// 9. 0x02adf3e0 (1,086L Tier-1, Wave J P2.1): gsys::ModelSceneEnv::updateFogUBO
+//    - Replaces >40 dead vfn+0x20 (0x029c4910/0x029dad00) indirect calls with one upfront check.
+//    - Inlines 9-insn Color4f scale leaf 0x029a60a0 (0-ULP FP_CONTRACT OFF).
+//    - Direct-calls hle_game_029daa30, hle_game_029dab90, and hle_game_029c3a70.
+// ============================================================================
+
+ACNH_ALWAYS_INLINE void fld_scale_color4f(uint8_t *m, uint32_t dst_va, uint32_t src_va, float s) {
+    m_stf32(m, dst_va + 0u,  m_ldf32(m, src_va + 0u)  * s);
+    m_stf32(m, dst_va + 4u,  m_ldf32(m, src_va + 4u)  * s);
+    m_stf32(m, dst_va + 8u,  m_ldf32(m, src_va + 8u)  * s);
+    m_stf32(m, dst_va + 12u, m_ldf32(m, src_va + 12u) * s);
+}
+
+ACNH_ALWAYS_INLINE void fld_store_default_color(uint8_t *m, uint32_t dst_va) {
+    m_st64(m, dst_va + 0u, 0ull);
+    m_st64(m, dst_va + 8u, 0x3f80000000000000ull);
+}
+
+static void fld_ensure_rtti_guard(Cpu *c, uint32_t guard_got, uint32_t ti_got,
+                                  uint64_t lr_acq, uint64_t lr_rel) {
+    uint8_t *m = c->mem;
+    uint32_t guard_va = m_ldp32(m, guard_got);
+    if (__builtin_expect((m_ld8(m, guard_va) & 1u) != 0u, 1)) {
+        return;
+    }
+    c->x[0] = (uint64_t)guard_va;
+    fld_call(c, 0x0320e3e0ull, lr_acq);
+    if ((uint32_t)c->x[0] != 0u) {
+        uint64_t vt = (uint64_t)m_ldp32(m, 0x042e7dd8u) + 0x10ull;
+        m_st64(m, m_ldp32(m, ti_got), vt);
+        c->x[0] = (uint64_t)guard_va;
+        fld_call(c, 0x0320e3f0ull, lr_rel);
+    }
+}
+
+static uint64_t fld_env_lookup_rtti(Cpu *c, uint64_t grp, uint32_t type_got,
+                                    uint32_t elem_idx, uint32_t guard_got, uint32_t ti_got,
+                                    uint64_t lr_acq, uint64_t lr_rel, uint64_t lr_rtti) {
+    const uint8_t *m = c->mem;
+    int64_t  ti   = (int64_t)(int16_t)m_ld16(m, m_ldp32(m, m_ldp32(m, type_got)));
+    uint64_t tbl  = m_ld64(m, (uint32_t)grp + 0x20u);
+    uint32_t cnt  = m_ld32(m, (uint32_t)grp + 0x18u);
+    uint64_t ent  = (cnt > (uint32_t)ti) ? (tbl + ((uint64_t)ti << 2)) : tbl;
+    uint32_t num  = m_ld16(m, (uint32_t)ent + 2u);
+    uint64_t obj  = 0ull;
+    if (num > elem_idx) {
+        uint32_t base = m_ld16(m, (uint32_t)ent);
+        uint64_t ptrs = m_ld64(m, (uint32_t)grp + 0x30u);
+        obj = m_ld64(m, (uint32_t)(ptrs + (((uint64_t)base + (uint64_t)elem_idx) << 3)));
+    }
+    fld_ensure_rtti_guard(c, guard_got, ti_got, lr_acq, lr_rel);
+    if (obj != 0ull) {
+        uint64_t vfn48 = m_ld64(m, m_ldp32(m, (uint32_t)obj) + 0x48u);
+        c->x[0] = obj;
+        c->x[1] = (uint64_t)m_ldp32(m, ti_got);
+        fld_call(c, vfn48, lr_rtti);
+        if ((c->x[0] & 1ull) == 0ull) {
+            obj = 0ull;
+        }
+    }
+    return obj;
+}
+
+static void fld_fog_ubo_write(Cpu *c, uint32_t x19, uint32_t slot, uint64_t src_va,
+                              int skip_v20, uint64_t lr1, uint64_t lr2, uint64_t lr3) {
+    const uint8_t *m = c->mem;
+    uint64_t ubo_buf = m_ld64(m, x19 + 0x10u);
+    if (__builtin_expect(!skip_v20, 0)) {
+        uint64_t vfn1 = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+        c->x[0] = (uint64_t)x19;
+        fld_call(c, vfn1, lr1);
+        uint64_t vfn2 = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+        c->x[0] = (uint64_t)x19;
+        fld_call(c, vfn2, lr2);
+    }
+    c->x[0] = (uint64_t)x19;
+    c->x[1] = ubo_buf;
+    c->x[2] = (uint64_t)slot;
+    c->x[3] = src_va;
+    c->x[4] = 0ull;
+    c->x[5] = 1ull;
+    FLD_CALL_HLE(c, hle_game_029daa30, 0x029daa30ull, lr3);
+}
+
+ACNH_ALWAYS_INLINE uint64_t fld_dir_vec3_addr(const uint8_t *m, uint32_t self, uint32_t obj,
+                                              uint32_t cnt_off, uint32_t ptr_off) {
+    uint32_t b8  = (uint32_t)m_ld8(m, self + 8u);
+    uint32_t cnt = m_ld32(m, obj + cnt_off);
+    uint64_t arr = m_ld64(m, obj + ptr_off);
+    return (cnt > b8) ? (arr + (uint64_t)b8 * 12ull) : arr;
+}
+
+ACNH_HOT void hle_game_02adf3e0(Cpu *c) {
+    uint8_t *m    = c->mem;
+    uint32_t self = (uint32_t)c->x[0];
+    uint32_t w21  = (uint32_t)c->x[1];
+
+    if (w21 == 0xffffffffu) {
+        c->x[0] = m_ld64(m, self + 0x390u);
+        return;
+    }
+
+    uint64_t arr390 = m_ld64(m, self + 0x390u);
+    uint32_t cnt388 = m_ld32(m, self + 0x388u);
+    uint64_t x19_64 = (cnt388 > w21)
+                    ? (arr390 + (uint64_t)((int64_t)(int32_t)w21 * 0xb8ll))
+                    : arr390;
+    uint32_t x19    = (uint32_t)x19_64;
+    uint8_t  flg    = m_ld8(m, x19 + 0xb0u);
+    if ((flg & 1u) == 0u) {
+        c->x[0] = x19_64;
+        return;
+    }
+    m_st8(m, x19 + 0xb0u, (uint8_t)(flg & 0xfeu));
+
+    uint64_t saved_sp = c->sp;
+    uint32_t sp32     = (uint32_t)(saved_sp - 0xa0ull);
+    c->sp = (uint64_t)sp32;
+
+    uint32_t env_mgr = m_ldp32(m, self + 0x310u);
+    uint64_t x25     = 0ull;
+    if (m_ld32(m, env_mgr + 0x1e8u) > w21) {
+        uint64_t arr = m_ld64(m, env_mgr + 0x1f0u);
+        x25 = m_ld64(m, (uint32_t)(arr + ((uint64_t)(int64_t)(int32_t)w21 << 3)));
+    }
+
+    // Single upfront check for dead side-effect-free vfn+0x20 (0x029c4910 or 0x029dad00)
+    uint64_t vt20    = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+    int      skip_v20 = (vt20 == 0x029c4910ull || vt20 == 0x029dad00ull);
+
+    // ---- Section A: DirectionalLight[0] (slots 4, 0x20, 5, 6, 7) ----
+    uint64_t dl0 = fld_env_lookup_rtti(c, x25, 0x042e8520u, 0u, 0x042e8528u, 0x042e8530u,
+                                       0x02adf69cull, 0x02adf6c4ull, 0x02adf4e4ull);
+    if (dl0 != 0ull && m_ld8(m, (uint32_t)dl0 + 0x58u) != 0u) {
+        uint32_t o  = (uint32_t)dl0;
+        float    s8 = m_ldf32(m, o + 0x1a0u);
+        fld_scale_color4f(m, sp32 + 0x18u, o + 0x128u, s8);
+        fld_scale_color4f(m, sp32 + 0x08u, o + 0x150u, s8);
+
+        fld_fog_ubo_write(c, x19, 4u, fld_dir_vec3_addr(m, self, o, 0x1f0u, 0x1f8u),
+                          skip_v20, 0x02adf558ull, 0x02adf568ull, 0x02adf584ull);
+        fld_fog_ubo_write(c, x19, 0x20u, fld_dir_vec3_addr(m, self, o, 0x200u, 0x208u),
+                          skip_v20, 0x02adf5b0ull, 0x02adf5c0ull, 0x02adf5dcull);
+        m_st32(m, sp32 + 0x3cu, m_ld32(m, o + 0x1a0u));
+        fld_fog_ubo_write(c, x19, 5u, (uint64_t)(sp32 + 0x3cu),
+                          skip_v20, 0x02adf5f4ull, 0x02adf604ull, 0x02adf624ull);
+        fld_fog_ubo_write(c, x19, 6u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adf638ull, 0x02adf648ull, 0x02adf664ull);
+        fld_fog_ubo_write(c, x19, 7u, (uint64_t)(sp32 + 0x08u),
+                          skip_v20, 0x02adf678ull, 0x02adf688ull, 0x02adf754ull);
+    } else {
+        fld_store_default_color(m, sp32 + 0x18u);
+        fld_fog_ubo_write(c, x19, 6u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adf6e4ull, 0x02adf6f4ull, 0x02adf710ull);
+        fld_store_default_color(m, sp32 + 0x18u);
+        fld_fog_ubo_write(c, x19, 7u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adf728ull, 0x02adf738ull, 0x02adf754ull);
+    }
+
+    // ---- Section B: DirectionalLight[1] (slots 8, 0x21, 9, 0xa) ----
+    uint64_t dl1 = fld_env_lookup_rtti(c, x25, 0x042e8520u, 1u, 0x042e8528u, 0x042e8530u,
+                                       0x02adf940ull, 0x02adf968ull, 0x02adf7c0ull);
+    if (dl1 != 0ull && m_ld8(m, (uint32_t)dl1 + 0x58u) != 0u) {
+        uint32_t o  = (uint32_t)dl1;
+        float    s8 = m_ldf32(m, o + 0x1a0u);
+        fld_scale_color4f(m, sp32 + 0x18u, o + 0x128u, s8);
+        fld_scale_color4f(m, sp32 + 0x08u, o + 0x150u, s8);
+
+        fld_fog_ubo_write(c, x19, 8u, fld_dir_vec3_addr(m, self, o, 0x1f0u, 0x1f8u),
+                          skip_v20, 0x02adf840ull, 0x02adf850ull, 0x02adf86cull);
+        fld_fog_ubo_write(c, x19, 0x21u, fld_dir_vec3_addr(m, self, o, 0x200u, 0x208u),
+                          skip_v20, 0x02adf898ull, 0x02adf8a8ull, 0x02adf8c4ull);
+        fld_fog_ubo_write(c, x19, 9u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adf8d8ull, 0x02adf8e8ull, 0x02adf904ull);
+        fld_fog_ubo_write(c, x19, 0xau, (uint64_t)(sp32 + 0x08u),
+                          skip_v20, 0x02adf918ull, 0x02adf928ull, 0x02adf9f8ull);
+    } else {
+        fld_store_default_color(m, sp32 + 0x18u);
+        fld_fog_ubo_write(c, x19, 9u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adf988ull, 0x02adf998ull, 0x02adf9b4ull);
+        fld_store_default_color(m, sp32 + 0x18u);
+        fld_fog_ubo_write(c, x19, 0xau, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adf9ccull, 0x02adf9dcull, 0x02adf9f8ull);
+    }
+
+    // ---- Section C: AmbientLight[0] (slot 0) ----
+    uint64_t amb = fld_env_lookup_rtti(c, x25, 0x04319e18u, 0u, 0x04319e08u, 0x04319e10u,
+                                       0x02adfaacull, 0x02adfad4ull, 0x02adfa74ull);
+    if (amb != 0ull && m_ld8(m, (uint32_t)amb + 0x58u) != 0u) {
+        uint32_t o = (uint32_t)amb;
+        fld_scale_color4f(m, sp32 + 0x18u, o + 0x128u, m_ldf32(m, o + 0x150u));
+    } else {
+        fld_store_default_color(m, sp32 + 0x18u);
+    }
+    fld_fog_ubo_write(c, x19, 0u, (uint64_t)(sp32 + 0x18u),
+                      skip_v20, 0x02adfaf4ull, 0x02adfb04ull, 0x02adfb20ull);
+
+    // ---- Section D: HemisphereLight[0] (slots 1, 2, 3, 0x1f) ----
+    uint64_t hemi = fld_env_lookup_rtti(c, x25, 0x042e7dc0u, 0u, 0x042e7dc8u, 0x042e7dd0u,
+                                        0x02adfd04ull, 0x02adfd2cull, 0x02adfb9cull);
+    if (hemi != 0ull && m_ld8(m, (uint32_t)hemi + 0x58u) != 0u) {
+        uint32_t o  = (uint32_t)hemi;
+        float    s8 = m_ldf32(m, o + 0x178u);
+        fld_scale_color4f(m, sp32 + 0x18u, o + 0x128u, s8);
+        fld_scale_color4f(m, sp32 + 0x08u, o + 0x150u, s8);
+
+        fld_fog_ubo_write(c, x19, 1u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adfbf4ull, 0x02adfc04ull, 0x02adfc20ull);
+        fld_fog_ubo_write(c, x19, 2u, (uint64_t)(sp32 + 0x08u),
+                          skip_v20, 0x02adfc34ull, 0x02adfc44ull, 0x02adfc60ull);
+        fld_fog_ubo_write(c, x19, 3u, fld_dir_vec3_addr(m, self, o, 0x1a8u, 0x1b0u),
+                          skip_v20, 0x02adfc90ull, 0x02adfca0ull, 0x02adfcbcull);
+        fld_fog_ubo_write(c, x19, 0x1fu, hemi + 0x198ull,
+                          skip_v20, 0x02adfcd4ull, 0x02adfce4ull, 0x02adfdbcull);
+    } else {
+        fld_store_default_color(m, sp32 + 0x18u);
+        fld_fog_ubo_write(c, x19, 1u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adfd4cull, 0x02adfd5cull, 0x02adfd78ull);
+        fld_store_default_color(m, sp32 + 0x18u);
+        fld_fog_ubo_write(c, x19, 2u, (uint64_t)(sp32 + 0x18u),
+                          skip_v20, 0x02adfd90ull, 0x02adfda0ull, 0x02adfdbcull);
+    }
+
+    // ---- Section E: 4 Fog layers (0x0b, 0x10, 0x15, 0x1a) via 0x02addf10 ----
+    int32_t  i78     = (int32_t)(int16_t)m_ld16(m, x19 + 0x78u);
+    uint32_t s8_bits = 0u;
+    uint64_t x24_env = x25;
+    if (i78 != -1) {
+        int32_t i7a = (int32_t)(int16_t)m_ld16(m, x19 + 0x7au);
+        if (i7a != -1) {
+            uint32_t mgr = m_ldp32(m, self + 0x310u);
+            uint32_t cnt = m_ld32(m, mgr + 0x1e8u);
+            if (cnt > (uint32_t)i78) {
+                uint64_t arr = m_ld64(m, mgr + 0x1f0u);
+                x25 = m_ld64(m, (uint32_t)(arr + ((uint64_t)(int64_t)i78 << 3)));
+            } else {
+                x25 = 0ull;
+            }
+            if (cnt > (uint32_t)i7a) {
+                uint64_t arr = m_ld64(m, mgr + 0x1f0u);
+                x24_env = m_ld64(m, (uint32_t)(arr + ((uint64_t)(int64_t)i7a << 3)));
+            } else {
+                x24_env = 0ull;
+            }
+            s8_bits = m_ld32(m, x19 + 0x7cu);
+        }
+    }
+
+    static const uint32_t k_fog_slots[4] = { 0x0bu, 0x10u, 0x15u, 0x1au };
+    static const uint32_t k_fog_s1[4]    = { 0u, 0u, 0x3f800000u, 0u };
+    static const uint64_t k_fog_lr[4][7] = {
+        { 0x02adff24ull, 0x02adff4cull, 0x02adfea0ull, 0x02adff60ull, 0x02adff88ull, 0x02adff0cull, 0x02adffa8ull },
+        { 0x02ae00a0ull, 0x02ae00c8ull, 0x02ae0014ull, 0x02ae00dcull, 0x02ae0104ull, 0x02ae0088ull, 0x02ae0124ull },
+        { 0x02ae021cull, 0x02ae0244ull, 0x02ae0190ull, 0x02ae0258ull, 0x02ae0280ull, 0x02ae0204ull, 0x02ae02a0ull },
+        { 0x02ae0398ull, 0x02ae03c0ull, 0x02ae030cull, 0x02ae03d4ull, 0x02ae03fcull, 0x02ae0380ull, 0x02ae041cull },
+    };
+
+    for (uint32_t k = 0u; k < 4u; k++) {
+        uint64_t fog_a = fld_env_lookup_rtti(c, x25, 0x042e7de0u, k, 0x042e7de8u, 0x042e7df0u,
+                                             k_fog_lr[k][0], k_fog_lr[k][1], k_fog_lr[k][2]);
+        uint64_t fog_b = fld_env_lookup_rtti(c, x24_env, 0x042e7de0u, k, 0x042e7de8u, 0x042e7df0u,
+                                             k_fog_lr[k][3], k_fog_lr[k][4], k_fog_lr[k][5]);
+        memset(c->v[0].b, 0, 16);
+        le_st32(c->v[0].b, s8_bits);
+        memset(c->v[1].b, 0, 16);
+        le_st32(c->v[1].b, k_fog_s1[k]);
+        c->x[0] = fog_a;
+        c->x[1] = fog_b;
+        c->x[2] = x19_64;
+        c->x[3] = (uint64_t)k_fog_slots[k];
+        FLD_CALL_HLE(c, hle_game_02addf10, 0x02addf10ull, k_fog_lr[k][6]);
+    }
+
+    // ---- Section F: Custom callback + slot 0x22 via hle_game_029dab90 ----
+    uint64_t cb_buf = m_ld64(m, x19 + 0x80u);
+    if (cb_buf != 0ull) {
+        m_st32(m, sp32 + 0x18u, (uint32_t)m_ld8(m, self + 8u));
+        m_st32(m, sp32 + 0x1cu, w21);
+        m_st64(m, sp32 + 0x20u, cb_buf);
+        m_st64(m, sp32 + 0x28u, m_ld64(m, self + 0x310u));
+
+        uint32_t cb_this = x19 + 0x90u;
+        uint64_t cb_fn   = m_ld64(m, m_ldp32(m, cb_this));
+        c->x[0] = (uint64_t)cb_this;
+        c->x[1] = (uint64_t)(sp32 + 0x18u);
+        fld_call(c, cb_fn, 0x02ae0448ull);
+
+        uint64_t src80   = m_ld64(m, x19 + 0x80u);
+        uint32_t sz88    = m_ld32(m, x19 + 0x88u);
+        uint64_t ubo_buf = m_ld64(m, x19 + 0x10u);
+        if (__builtin_expect(!skip_v20, 0)) {
+            uint64_t vfn1 = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+            c->x[0] = x19_64;
+            fld_call(c, vfn1, 0x02ae0464ull);
+            uint64_t vfn2 = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+            c->x[0] = x19_64;
+            fld_call(c, vfn2, 0x02ae0474ull);
+        }
+        c->x[0] = x19_64;
+        c->x[1] = ubo_buf;
+        c->x[2] = 0x22ull;
+        c->x[3] = src80;
+        c->x[4] = 0ull;
+        c->x[5] = 1ull;
+        c->x[6] = (uint64_t)sz88;
+        FLD_CALL_HLE(c, hle_game_029dab90, 0x029dab90ull, 0x02ae0494ull);
+    }
+
+    // ---- Section G: Final GPU memory pool cache flush via hle_game_029c3a70 ----
+    uint32_t w20_idx = (uint32_t)m_ld16(m, x19 + 0x3au) * (uint32_t)m_ld8(m, x19 + 0x39u);
+    uint32_t sz30    = m_ld32(m, x19 + 0x30u);
+    uint64_t vfn_al  = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+    uint32_t aligned;
+    if (__builtin_expect(vfn_al == 0x029c4910ull, 1)) {
+        uint32_t a = m_ld32(m, x19 + 0x7cu);
+        aligned = (sz30 + a - 1u) & (0u - a);
+    } else if (vfn_al == 0x029dad00ull) {
+        aligned = (sz30 + 0xffu) & ~0xffu;
+    } else {
+        c->x[0] = x19_64;
+        fld_call(c, vfn_al, 0x02ae04b4ull);
+        uint32_t a1 = (uint32_t)c->x[0];
+        uint64_t vfn_al2 = m_ld64(m, m_ldp32(m, x19) + 0x20u);
+        c->x[0] = x19_64;
+        fld_call(c, vfn_al2, 0x02ae04ccull);
+        uint32_t a2 = (uint32_t)c->x[0];
+        aligned = (sz30 + a1 - 1u) & (0u - a2);
+    }
+
+    uint32_t off18 = m_ld32(m, x19 + 0x18u) + w20_idx * aligned;
+    uint32_t hi1c  = m_ld32(m, x19 + 0x1cu);
+    uint64_t p20   = m_ld64(m, x19 + 0x20u);
+    uint64_t p28   = m_ld64(m, x19 + 0x28u);
+    m_st32(m, sp32 + 0x18u, off18);
+    m_st32(m, sp32 + 0x1cu, hi1c);
+    m_st64(m, sp32 + 0x20u, p20);
+    m_st64(m, sp32 + 0x28u, p28);
+    c->x[0] = (uint64_t)(sp32 + 0x18u);
+    c->x[1] = (uint64_t)m_ld32(m, x19 + 0x30u);
+    FLD_CALL_HLE(c, hle_game_029c3a70, 0x029c3a70ull, 0x02ae04f4ull);
+
+    c->sp   = saved_sp;
+    c->x[0] = x19_64;
+}
+
+// ============================================================================
 // Registration table
 // ============================================================================
 
@@ -1074,6 +1840,10 @@ static const GameHotHleEntry g_game_hot_hle_t13_fld_table[] = {
     { 0x02adc4e0u, hle_game_02adc4e0, "game_02adc4e0_gsys_IModelProcedural_draw" },
     { 0x01667700u, hle_game_01667700, "game_01667700_field_draw_list_wrapper" },
     { 0x025c0760u, hle_game_025c0760, "game_025c0760_npc_field_ground_query" },
+    { 0x02951f30u, hle_game_02951f30, "game_02951f30_g3d_ShaderProgram_load" },
+    { 0x02adf390u, hle_game_02adf390, "game_02adf390_ModelSceneEnv_bindTex" },
+    { 0x02adcbf0u, hle_game_02adcbf0, "game_02adcbf0_gsys_ModelMaterial_apply" },
+    { 0x02adf3e0u, hle_game_02adf3e0, "game_02adf3e0_ModelSceneEnv_updateFogUBO" },
 };
 
 const GameHotHleEntry *game_hot_hle_t13_fld_entries(uint32_t *out_count) {
@@ -1088,6 +1858,12 @@ const GameHotHleEntry *game_hot_hle_t13_fld_entries(uint32_t *out_count) {
 void game_hot_hle_t13_fld_register(void) {
     s_va_nvnCommandBufferCallCommands = (uint32_t)hle_register(
         "nvnCommandBufferCallCommands", hle_nvnCommandBufferCallCommands);
+    s_va_nvnCommandBufferBindUniformBuffer = (uint32_t)hle_register(
+        "nvnCommandBufferBindUniformBuffer", hle_nvnCommandBufferBindUniformBuffer);
+#ifdef __WIIU__
+    s_got_042d0780 = 0u;
+    s_got_042d1b78 = 0u;
+#endif
 
     uint32_t n = 0u;
     const GameHotHleEntry *tbl = game_hot_hle_t13_fld_entries(&n);

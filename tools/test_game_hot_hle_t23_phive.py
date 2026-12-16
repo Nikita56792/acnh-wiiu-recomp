@@ -10,6 +10,7 @@
     7. 0x02f831a0: Havok hkQuaternion::set(hkRotation) 3x3 mat -> quat
     8. 0x02f518b0: Phive skeleton bone quaternion apply loop (all 5 callees inlined, 0 calls)
 """
+import os
 import ctypes
 import ctypes.util
 import math
@@ -39,10 +40,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -61,6 +59,8 @@ for _fn in ("sqrtf", "sinf", "cosf"):
     _f = getattr(LIBM, _fn)
     _f.argtypes = [ctypes.c_float]
     _f.restype = ctypes.c_float
+LIBM.powf.argtypes = [ctypes.c_float, ctypes.c_float]
+LIBM.powf.restype = ctypes.c_float
 
 
 class V128(ctypes.Structure):
@@ -136,15 +136,16 @@ int test_invoke(uint32_t pc, Cpu *c) {
 """
 
 
-def compile_host_lib(tmpdir: Path) -> ctypes.CDLL:
+def compile_host_lib(tmpdir: Path, extra_defs: list[str] | None = None, name: str = "libgame_hot_hle_t23_phive_test.dylib") -> ctypes.CDLL:
     harness_c = tmpdir / "harness.c"
     harness_c.write_text(HARNESS_C)
-    lib_path = tmpdir / "libgame_hot_hle_t23_phive_test.dylib"
+    lib_path = tmpdir / name
     cmd = [
         "cc", "-O2", "-shared", "-fPIC",
         "-Wall", "-Wextra", "-Werror",
         "-Wno-unused-parameter",
         "-DGAME_HOT_HLE_STANDALONE",
+        *(extra_defs or []),
         f"-I{ROOT / 'runtime' / 'include'}",
         f"-I{ROOT / 'runtime' / 'hle'}",
         str(ROOT / "runtime" / "hle" / "game_hot_hle_t23_phive.c"),
@@ -1683,6 +1684,209 @@ def test_02f25930(h: Harness):
     print(f"  [PASS] 0x02f25930 ({len(cases)} cases covering all branches & Euler XYZ, 0-ULP bit-exact)")
 
 
+def test_02f5f500_stack_hkarray(main_nso: Path, td: Path):
+    """Wave E: Verify cnt==1 Player cloth uses stack-allocated hkArray (0 Havok heap alloc/free calls)."""
+    lib_s = compile_host_lib(td, extra_defs=["-DT23_PHIVE_STACK_HKARRAY_TEST"], name="libt23_stack_hkarray.dylib")
+    h_s = Harness(main_nso, lib_s)
+
+    self_va  = HEAP_BASE + 0x100
+    mgr_va   = HEAP_BASE + 0x300
+    mgr8_va  = HEAP_BASE + 0x320
+    ctx_va   = HEAP_BASE + 0x340
+    hcl_ctx  = HEAP_BASE + 0x400
+    world_va = HEAP_BASE + 0x480
+    inst_arr = HEAP_BASE + 0x500
+    ci_ptr   = HEAP_BASE + 0x700
+    hk_alloc = HEAP_BASE + 0x3800
+    arr_buf  = HEAP_BASE + 0x3900
+
+    # Track calls per run (run_both runs Unicorn first, then HLE second -> log entries accumulate in lists)
+    run_calls = [[], []]
+    run_idx = [-1]
+
+    def s_tls(ctx: StubCtx, _a):
+        run_idx[0] += 1
+        ctx.set_x(0, 0)
+
+    def s_core(ctx: StubCtx, _a):
+        ctx.set_x(0, 0)
+
+    def s_c9c0(ctx: StubCtx, _a):
+        run_calls[run_idx[0]].append(("c9c0",))
+        ctx.wr(ctx.get_x(1), struct.pack("<QII", arr_buf, 0, 1))
+
+    def s_71390(ctx: StubCtx, _a):
+        run_calls[run_idx[0]].append(("71390",))
+
+    def s_97330(ctx: StubCtx, _a):
+        arr_va = ctx.get_x(2)
+        m_data, m_size, m_cap = struct.unpack("<QII", ctx.rd(arr_va, 16))
+        elem0 = struct.unpack("<Q", ctx.rd(m_data, 8))[0]
+        run_calls[run_idx[0]].append(("97330", ctx.get_x(0), ctx.get_x(1), arr_va, m_data, m_size, m_cap, elem0, f32_bits(ctx.get_s(0))))
+
+    def s_60ba0(ctx: StubCtx, _a):
+        run_calls[run_idx[0]].append(("60ba0", ctx.get_x(0), ctx.get_x(1), ctx.get_x(2)))
+
+    sb = bytearray(0xD0)
+    struct.pack_into("<I", sb, 0x10, 1)         # cnt == 1 (Player cloth!)
+    struct.pack_into("<Q", sb, 0x18, inst_arr)
+    struct.pack_into("<I", sb, 0x20, 0x1000)
+    struct.pack_into("<Q", sb, 0x28, world_va)
+    struct.pack_into("<I", sb, 0x48, 0x00000000)
+
+    inst_b = bytearray(0x48)
+    struct.pack_into("<Q", inst_b, 0x00, ci_ptr)
+    struct.pack_into("<I", inst_b, 0x18, 0x40)  # triggers post-step 0x02f60ba0 check
+
+    cx_b = bytearray(0x60)
+    struct.pack_into("<3Q", cx_b, 0x38, hcl_ctx, hcl_ctx + 0x10, hcl_ctx + 0x20)
+
+    mem_init = {
+        0x04a9eb48: pack_u64s(mgr_va),
+        0x04a73910: pack_u32s(7),
+        0x04216520: pack_u64s(hk_alloc),
+        mgr_va: pack_u64s(0, mgr8_va),
+        mgr8_va: pack_u64s(0, ctx_va),
+        ctx_va: bytes(cx_b),
+        self_va: bytes(sb),
+        inst_arr: bytes(inst_b),
+    }
+
+    dt_val = f32(1.0 / 30.0)
+    h_s.run_both(
+        pc=0x02f5f500,
+        x_in={0: self_va, 1: 0, 2: 0},
+        s_in={0: dt_val},
+        mem_init=mem_init,
+        check_ranges=[(self_va, 0xD0), (inst_arr, 0x48)],
+        stubs={0x0320e5c0: s_tls, 0x0320e5e0: s_core, 0x02f6c9c0: s_c9c0, 0x02f71390: s_71390, 0x03097330: s_97330, 0x02f60ba0: s_60ba0},
+        label="02f5f500/wave_e_stack_hkarray",
+        check_call_log=False,
+    )
+    uc_c, hle_c = run_calls[0], run_calls[1]
+    assert any(x[0] == "c9c0" for x in uc_c) and any(x[0] == "71390" for x in uc_c)
+    assert not any(x[0] in ("c9c0", "71390") for x in hle_c), f"HLE still called Havok alloc/free: {hle_c}"
+    uc_step  = [x for x in uc_c  if x[0] == "97330"]
+    hle_step = [x for x in hle_c if x[0] == "97330"]
+    assert len(uc_step) == 1 and len(hle_step) == 1
+    _, w, hc, arr_va, m_data, m_size, m_cap, elem0, dt_b = hle_step[0]
+    assert (w, hc, m_size, elem0, dt_b) == (uc_step[0][1], uc_step[0][2], uc_step[0][5], uc_step[0][7], uc_step[0][8])
+    assert m_data == arr_va + 0x10 and m_cap == 0x80000001
+    assert [x for x in hle_c if x[0] == "60ba0"] == [("60ba0", self_va, 0, 0x40)]
+    print("  [PASS] 0x02f5f500 Wave E cnt==1 stack hkArray (Unicorn bit-exact, 0 Havok heap alloc/free, exact hclWorld::step inputs)")
+
+
+# ============================================================================
+# 9. Tests for 0x02f69bf0 (PhiveCloth wind update, Wave F Bomb #4)
+# ============================================================================
+
+def test_02f69bf0(h: Harness):
+    rng = random.Random(2309)
+    self_va   = HEAP_BASE + 0x100
+    went_va   = HEAP_BASE + 0x200
+    vela_va   = HEAP_BASE + 0x500
+    velb_va   = HEAP_BASE + 0x520
+    owner_va  = HEAP_BASE + 0x600
+    p50_va    = HEAP_BASE + 0x700
+    p28_va    = HEAP_BASE + 0x780
+    p38_va    = HEAP_BASE + 0x800
+    p38a_va   = HEAP_BASE + 0x820
+    vobj_va   = HEAP_BASE + 0x840
+    vtbl_va   = HEAP_BASE + 0x880
+    rng_va    = HEAP_BASE + 0x980
+    STUB_V70  = STUB_BASE + 0x420
+
+    def s_tls(ctx: StubCtx, _a):
+        ctx.set_x(0, rng_va)
+
+    def s_powf(ctx: StubCtx, _a):
+        ctx.set_s(0, LIBM.powf(ctypes.c_float(ctx.get_s(0)), ctypes.c_float(ctx.get_s(1))))
+
+    def make_v70(mat12):
+        def s_v70(ctx: StubCtx, _a):
+            ctx.wr(ctx.get_x(1), pack_f32s(*mat12))
+        return s_v70
+
+    cases = [
+        ("null_went",        False, (0, 0, 0),     (0, 0, 0),    (0, 0, 0),      0.0, 0.0, 0.0, 0.0, 1.0/30.0, 0, False),
+        ("zero_vel_zero_w",  True,  (0, 0, 0),     (0, 0, 0),    (0, 0, 0),      1.0, 2.0, 0.5, 0.5, 1.0/30.0, 0, False),
+        ("nonzero_owner_id", True,  (1.5,-0.5,2),  (0.5, 1.0,-1),(3.0,-1.0,2.0), 1.2, 0.8, 0.4, 0.6, 1.0/30.0, 1, False),
+        ("nonzero_owner_xf", True,  (2.0, 0.5,-1), (0.0,-0.5, 1),(0.0, 4.0,-2.0), 2.5, 1.5, 0.7, 0.3, 1.0/30.0, 0, True),
+        ("clamp_high_vel",   True,  (50, 20, -30), (10, -5, 5),  (5.0, 1.0, 1.0), 3.0, 2.0, 1.8, 1.5, 1.0/30.0, 1, True),
+        ("neg_clamp_w168",   True,  (0.1, 0.2, 0), (0, 0, 0),    (1.0, 2.0, 3.0), 0.5, 0.4,-0.3, 0.2, 1.0/60.0, 0, True),
+        ("fcvtzu_sat_one",   True,  (10, 0, 0),    (0, 0, 0),    (2.0, 0.0, 1.0), 1.0, 90.0, 0.5, 80.0, 1.0/30.0, 1, True),
+        ("fcvtzu_neg_zero",  True,  (0.5, 0, 0),   (0, 0, 0),    (0.0, 0.0, 1.0), 1.0,-5.0, 0.5,-3.0, 1.0/30.0, 0, False),
+        ("w5_mask_bits",     True,  (0.2, 0.1, 0), (0.3, 0, 0),  (-1.0, 0.5, 2.0), 0.7, 1.1, 0.2, 0.9, 1.0/30.0, 0xFE, True),
+    ]
+    for ri in range(16):
+        cases.append((
+            f"rand_{ri}", True,
+            (rng.uniform(-4, 4), rng.uniform(-4, 4), rng.uniform(-4, 4)),
+            (rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-2, 2)),
+            (rng.uniform(-5, 5), rng.uniform(-5, 5), rng.uniform(-5, 5)),
+            rng.uniform(0.1, 3.0), rng.uniform(-1.0, 20.0),
+            rng.uniform(-0.5, 1.5), rng.uniform(-1.0, 20.0),
+            rng.choice([1.0/60.0, 1.0/30.0, 0.05]),
+            rng.randint(0, 3), (ri % 2 == 0),
+        ))
+
+    for idx, (name, has_went, va, vb, wv, s9, s11, w168, s12e, dt, w5, has_owner_xf) in enumerate(cases):
+        sb = bytearray(0x70)
+        struct.pack_into("<I", sb, 0x44, rng.getrandbits(32))
+        struct.pack_into("<I", sb, 0x48, rng.getrandbits(32))
+
+        wb = bytearray(0x200)
+        struct.pack_into("<f", wb, 0xc0, f32(s9))
+        struct.pack_into("<f", wb, 0xe0, f32(s11))
+        struct.pack_into("<3f", wb, 0x140, f32(wv[0]), f32(wv[1]), f32(wv[2]))
+        struct.pack_into("<f", wb, 0x168, f32(w168))
+        struct.pack_into("<f", wb, 0x188, f32(s12e))
+
+        ob = bytearray(0x60)
+        p50b = bytearray(0x40)
+        p28b = bytearray(0x50)
+        if has_owner_xf:
+            struct.pack_into("<Q", ob, 0x50, p50_va)
+            struct.pack_into("<Q", p50b, 0x28, p28_va)
+            struct.pack_into("<Q", p28b, 0x38, p38_va)
+        elif idx % 3 == 1:
+            struct.pack_into("<Q", ob, 0x50, p50_va) # p50 non-null, p28 == 0
+
+        vtb = bytearray(0x80)
+        struct.pack_into("<Q", vtb, 0x70, STUB_V70)
+
+        rng_state = [rng.getrandbits(32) | 1 for _ in range(4)]
+        mat12 = [f32(rng.uniform(-1.5, 1.5)) for _ in range(12)]
+
+        mem = {
+            0x04a737f8: pack_u32s(11),              # *(u64*)0x042d2b68 -> TLS slot ptr
+            0x041a9980: pack_f32s(rng.uniform(0.5, 2.0)),  # 0x02a01070 global scale
+            self_va: bytes(sb),
+            went_va: bytes(wb),
+            vela_va: pack_f32s(*va),
+            velb_va: pack_f32s(*vb),
+            owner_va: bytes(ob),
+            p50_va: bytes(p50b),
+            p28_va: bytes(p28b),
+            p38_va: pack_u64s(p38a_va),
+            p38a_va: pack_u64s(vobj_va),
+            vobj_va: pack_u64s(vtbl_va),
+            vtbl_va: bytes(vtb),
+            rng_va: pack_u32s(*rng_state),
+        }
+
+        h.run_both(
+            pc=0x02f69bf0,
+            x_in={0: self_va, 1: went_va if has_went else 0, 2: vela_va, 3: velb_va, 4: owner_va, 5: w5},
+            s_in={0: f32(dt)},
+            mem_init=mem,
+            check_ranges=[(self_va, 0x70), (rng_va, 16)],
+            stubs={0x0320e5c0: s_tls, 0x0320ec70: s_powf, STUB_V70: make_v70(mat12)},
+            label=f"02f69bf0/{name}",
+        )
+    print(f"  [PASS] 0x02f69bf0 ({len(cases)} cases incl. null/zero/PRNG/fcvtzu/LUT/powf/owner-xf, 0-ULP bit-exact)")
+
+
 def main():
     main_nso = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     assert main_nso.exists(), f"main NSO not found at {main_nso}"
@@ -1692,6 +1896,7 @@ def main():
         n = lib.test_t23_count()
         pcs = [lib.test_t23_pc(i) for i in range(n)]
         print(f"Loaded game_hot_hle_t23_phive.c ({n} registered entries: {[hex(p) for p in pcs]})")
+        assert 0x02f69bf0 in pcs, f"0x02f69bf0 missing from t23 table: {[hex(p) for p in pcs]}"
 
         h = Harness(main_nso, lib)
         test_02f831a0(h)
@@ -1703,7 +1908,9 @@ def main():
         test_03097320(h)
         test_02f41180(h)
         test_02f25930(h)
-        print(f"\nALL {h.passed} UNICORN ARM64 DIFFERENTIAL TESTS PASSED (100% 0-ULP BIT-EXACT)!")
+        test_02f69bf0(h)
+        test_02f5f500_stack_hkarray(main_nso, Path(td))
+        print(f"\nALL {h.passed} UNICORN ARM64 DIFFERENTIAL TESTS + WAVE E STACK HKARRAY TEST PASSED!")
 
 
 if __name__ == "__main__":

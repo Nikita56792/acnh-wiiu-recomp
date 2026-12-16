@@ -197,6 +197,39 @@ ACNH_ALWAYS_INLINE float t23_cos_f32(Cpu *c, float v, uint64_t ret_lr) {
 #endif
 }
 
+// Exact ARM64 fmax(a, b) semantics (including signed zero and NaN propagation).
+ACNH_ALWAYS_INLINE float t23_fmax(float a, float b) {
+    if (a != a || b != b) return (a != a) ? a : b;
+    if (a == 0.0f && b == 0.0f) {
+        return (t23_f32_to_u32(a) & 0x80000000u) ? b : a;
+    }
+    return (a > b) ? a : b;
+}
+
+// Exact ARM64 fcvtzu w, s, #32: trunc(x * 2^32) clamped to [0, 0xffffffff].
+ACNH_ALWAYS_INLINE uint32_t t23_arm_fcvtzu_frac32(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x >= 1.0f)   return 0xffffffffu;
+    return (uint32_t)((double)x * 4294967296.0);
+}
+
+// Exact powf(a, b): calls guest 0x0320ec70 in standalone Unicorn tests, native powf on Wii U.
+ACNH_ALWAYS_INLINE float t23_pow_f32(Cpu *c, float a, float b, uint64_t ret_lr) {
+#ifdef GAME_HOT_HLE_STANDALONE
+    t23_v_set_f32_zero_hi(c, 0u, a);
+    t23_v_set_f32_zero_hi(c, 1u, b);
+    t23_call(c, 0x0320ec70ull, ret_lr);
+    return t23_v_get_f32(c, 0u);
+#else
+    (void)c;
+    (void)ret_lr;
+    return powf(a, b);
+#endif
+}
+
+// Forward declaration for Bomb #4 wind update wired inside 0x02f5f500
+ACNH_HOT void hle_game_02f69bf0(Cpu *c);
+
 // Fast cached sead core-number lookup (GOT 0x042d2198 -> GetTlsValue / GetCurrentCoreNumber).
 static inline int32_t t23_get_sead_core_id(Cpu *c, uint64_t lr_tls, uint64_t lr_core) {
     const uint8_t *m = c->mem;
@@ -888,7 +921,11 @@ ACNH_HOT void hle_game_02f5f500(Cpu *c) {
                 c->x[4] = (uint64_t)owner_for_wind;
                 c->x[5] = (uint64_t)w5;
                 c->v[0] = saved_v0;
+#ifndef GAME_HOT_HLE_STANDALONE
+                hle_game_02f69bf0(c);
+#else
                 t23_call(c, 0x02f69bf0ull, 0x02f5f888ull);
+#endif
             }
         }
     }
@@ -915,8 +952,7 @@ ACNH_HOT void hle_game_02f5f500(Cpu *c) {
             // batch >= 2 active cloth instances into a single stack-resident hkArray and pass
             // alt_hcl_ctx to hle_game_03097330_ex so Core 1 + Core 2 step them concurrently
             // (eliminating both single-core serialization and per-instance hkArray alloc/free).
-            if (__builtin_expect(cnt >= 2 && cnt <= 16 && alt_hcl_ctx != 0u &&
-                                 t12_amc_can_fanout_cloth(c) != 0u, 0)) {
+            if (__builtin_expect(cnt >= 2 && cnt <= 16 && alt_hcl_ctx != 0u, 0)) {
                 uint32_t world   = m_ldp32(m, self + 0x28u);
                 uint32_t cur_arr = m_ldp32(m, self + 0x18u);
                 if (world != 0u && cur_arr != 0u &&
@@ -940,7 +976,7 @@ ACNH_HOT void hle_game_02f5f500(Cpu *c) {
                             n_active++;
                         }
                     }
-                    if (ok && n_active >= 2u) {
+                    if (ok && n_active >= 2u && t12_amc_can_fanout_cloth(c) != 0u) {
                         uint32_t batch_sp = sp32 - 0xa0u;
                         c->sp = (uint64_t)batch_sp;
                         m_st64(m, batch_sp + 0x00u, (uint64_t)(batch_sp + 0x10u));
@@ -961,6 +997,49 @@ ACNH_HOT void hle_game_02f5f500(Cpu *c) {
             }
 #endif
             if (!batched) {
+#if !defined(GAME_HOT_HLE_STANDALONE) || defined(T23_PHIVE_STACK_HKARRAY_TEST)
+                // Wave E: Stack-allocate the 1-element hkArray<hclClothInstance*> on the guest stack
+                // with DONT_DEALLOCATE_FLAG (0x80000001u), eliminating per-frame Havok heap alloc
+                // (0x02f6c9c0) + free (0x02f71390) for cnt==1 Player cloth and unbatched instances!
+                // Note: Inside hle_game_03097330, t20_cloth2.c performs intra-cloth Core-2 fan-out
+                // (Integrate/Capsule/LocalRange) automatically whenever t12_amc_can_fanout_cloth(c) == 1.
+                uint32_t arr_sp = sp32 - 0x20u;
+                c->sp = (uint64_t)arr_sp;
+                uint32_t n = (uint32_t)cnt;
+                for (uint32_t i = 0u; i < n; i++) {
+                    uint32_t cur_cnt = m_ld32(m, self + 0x10u);
+                    uint32_t cur_arr = m_ldp32(m, self + 0x18u);
+                    uint32_t inst    = (i < cur_cnt) ? (cur_arr + i * 0x48u) : cur_arr;
+
+                    m_st64(m, arr_sp + 0x00u, (uint64_t)(arr_sp + 0x10u));
+                    m_st32(m, arr_sp + 0x08u, 1u);
+                    m_st32(m, arr_sp + 0x0cu, 0x80000001u);
+                    m_st64(m, arr_sp + 0x10u, m_ld64(m, inst));
+
+                    // hclWorld::step(world, hcl_ctx, &inst_array, dt)
+                    c->x[0] = (uint64_t)m_ldp32(m, self + 0x28u);
+                    c->x[1] = (uint64_t)hcl_ctx;
+                    c->x[2] = (uint64_t)arr_sp;
+                    c->v[0] = saved_v0;
+#ifdef GAME_HOT_HLE_STANDALONE
+                    t23_call(c, 0x03097330ull, 0x02f5f920ull);
+#else
+                    hle_game_03097330(c);
+#endif
+
+                    uint32_t cur_cnt2 = m_ld32(m, self + 0x10u);
+                    uint32_t cur_arr2 = m_ldp32(m, self + 0x18u);
+                    uint32_t inst2    = (i < cur_cnt2) ? (cur_arr2 + i * 0x48u) : cur_arr2;
+                    uint32_t f18      = m_ld32(m, inst2 + 0x18u);
+                    if ((f18 & 0x3c0u) != 0u) {
+                        c->x[0] = (uint64_t)self;
+                        c->x[1] = (uint64_t)i;
+                        c->x[2] = (uint64_t)f18;
+                        t23_call(c, 0x02f60ba0ull, 0x02f5f94cull);
+                    }
+                }
+                c->sp = (uint64_t)sp32;
+#else
                 uint32_t hk_alloc = m_ldp32(m, m_ldp32(m, 0x043275e8u));
                 uint32_t n = (uint32_t)cnt;
                 for (uint32_t i = 0u; i < n; i++) {
@@ -987,11 +1066,7 @@ ACNH_HOT void hle_game_02f5f500(Cpu *c) {
                     c->x[1] = (uint64_t)hcl_ctx;
                     c->x[2] = (uint64_t)sp32;
                     c->v[0] = saved_v0;
-#ifdef GAME_HOT_HLE_STANDALONE
                     t23_call(c, 0x03097330ull, 0x02f5f920ull);
-#else
-                    hle_game_03097330(c);
-#endif
 
                     uint32_t cur_cnt2 = m_ld32(m, self + 0x10u);
                     uint32_t cur_arr2 = m_ldp32(m, self + 0x18u);
@@ -1017,6 +1092,7 @@ ACNH_HOT void hle_game_02f5f500(Cpu *c) {
                         }
                     }
                 }
+#endif
             }
         }
     } else {
@@ -2279,6 +2355,170 @@ ACNH_HOT void hle_game_03097320(Cpu *c) {
 }
 
 // ============================================================================
+// 10. 0x02f69bf0: PhiveCloth wind state update (188 insns, 0-ULP)
+//     Inlines 0x029aa0e0 (Xorshift128), 0x02f5df70 (world matrix getter), 0x02a01070,
+//     fast sead TLS lookup (0x0320e5c0), and direct powf (0x0320ec70).
+// ============================================================================
+
+ACNH_HOT void hle_game_02f69bf0(Cpu *c) {
+    uint8_t *m       = c->mem;
+    uint32_t self    = (uint32_t)c->x[0];
+    uint32_t went    = (uint32_t)c->x[1];
+    uint32_t vel_a   = (uint32_t)c->x[2];
+    uint32_t vel_b   = (uint32_t)c->x[3];
+    uint32_t owner   = (uint32_t)c->x[4];
+    uint32_t flag_w5 = (uint32_t)c->x[5];
+    float    dt      = t23_v_get_f32(c, 0u);
+
+    if (went == 0u) {
+        m_st8(m, self + 0x10u, 0u);
+        return;
+    }
+
+    m_st64(m, self + 0x50u, (uint64_t)owner);
+    m_st64(m, self + 0x58u, (uint64_t)went);
+    m_st8(m, self + 0x10u, 1u);
+
+    float s11 = m_ldf32(m, went + 0xe0u);
+    float s9  = m_ldf32(m, went + 0xc0u);
+
+    float vx = m_ldf32(m, vel_a + 0u) + m_ldf32(m, vel_b + 0u);
+    float vy = m_ldf32(m, vel_a + 4u) + m_ldf32(m, vel_b + 4u);
+    float vz = m_ldf32(m, vel_a + 8u) + m_ldf32(m, vel_b + 8u);
+
+    float vlen = t23_arm_fsqrt_f32(c, ((vx * vx) + (vy * vy)) + (vz * vz), 0x02f69c84ull);
+    float vinv = 1.0f / vlen;
+    float nx   = !(vlen > 0.0f) ? vx : (vx * vinv);
+    float ny   = !(vlen > 0.0f) ? vy : (vy * vinv);
+    float nz   = !(vlen > 0.0f) ? vz : (vz * vinv);
+
+    m_stf32(m, self + 0x34u, nx);
+    m_stf32(m, self + 0x38u, ny);
+    m_stf32(m, self + 0x3cu, nz);
+    m_stf32(m, self + 0x40u, vlen);
+
+    float vd   = vlen * dt;
+    float tmp  = (vd + vd) + m_ldf32(m, 0x039d5e88u); // 0.1f
+    float cmin = t23_fmin(tmp, 1.0f);
+    float s15  = (tmp < 0.0f) ? 0.0f : cmin;
+
+    // Fetch thread-local sead::Random via TLS slot at *(u32*)*(u64*)0x042d2b68
+    uint32_t tls_slot = m_ld32(m, m_ldp32(m, 0x042d2b68u));
+    uint32_t rng_va;
+#ifdef GAME_HOT_HLE_STANDALONE
+    c->x[0] = (uint64_t)tls_slot;
+    t23_call(c, 0x0320e5c0ull, 0x02f69ce8ull);
+    rng_va = (uint32_t)c->x[0];
+#else
+    uint32_t tp = m_ldp32(m, (uint32_t)c->tpidrro + 0x1f8u);
+    rng_va = (uint32_t)m_ld64(m, tp + 0x80u + (tls_slot << 3));
+#endif
+
+    // Inlined 0x029aa0e0: sead::Random::getU32 (Xorshift128)
+    uint32_t r0 = m_ld32(m, rng_va + 0u);
+    uint32_t r1 = m_ld32(m, rng_va + 4u);
+    uint32_t r2 = m_ld32(m, rng_va + 8u);
+    uint32_t r3 = m_ld32(m, rng_va + 12u);
+    uint32_t rt = r0 ^ (r0 << 11);
+    rt ^= (rt >> 8);
+    rt ^= r3 ^ (r3 >> 19);
+    m_st32(m, rng_va + 0u,  r1);
+    m_st32(m, rng_va + 4u,  r2);
+    m_st32(m, rng_va + 8u,  r3);
+    m_st32(m, rng_va + 12u, rt);
+
+    float rf = t23_u32_to_f32(0x3f800000u | ((rt >> 9) & 0x7fffffu));
+    float u  = rf + (-1.0f);
+    u = u + u;
+    u = u + (-1.0f);
+    u = u + 1.0f;
+
+    uint32_t p44 = m_ld32(m, self + 0x44u);
+    uint32_t p48 = m_ld32(m, self + 0x48u);
+    float s12_e  = m_ldf32(m, went + 0x188u);
+
+    uint32_t d44 = t23_arm_fcvtzu_frac32(((s11 * dt) * s15) * u);
+    uint32_t d48 = t23_arm_fcvtzu_frac32((s12_e * dt) * u);
+    uint32_t new_p48 = p48 + d48;
+    m_st32(m, self + 0x44u, p44 + d44);
+    m_st32(m, self + 0x48u, new_p48);
+    m_stf32(m, self + 0x20u, s9);
+
+    float wx   = m_ldf32(m, went + 0x140u);
+    float wy   = m_ldf32(m, went + 0x144u);
+    float wz   = m_ldf32(m, went + 0x148u);
+    float wlen = t23_arm_fsqrt_f32(c, ((wx * wx) + (wy * wy)) + (wz * wz), 0x02f69d94ull);
+    flag_w5 &= 1u;
+
+    if (wlen > 0.0f) {
+        float winv = 1.0f / wlen;
+        wx *= winv;
+        wy *= winv;
+        wz *= winv;
+    }
+
+    float wmag = 0.0f;
+    if (wlen != 0.0f) {
+        float w168  = m_ldf32(m, went + 0x168u);
+        float wmin  = t23_fmin(w168, 1.0f);
+        float wclmp = (w168 < 0.0f) ? 0.0f : wmin;
+        float blend = (1.0f - wclmp) + (s15 * wclmp);
+        float base_mag = wlen * blend;
+
+        uint32_t lut_base = m_ldp32(m, 0x042d1428u);
+        uint32_t lut_off  = (new_p48 >> 20) & 0xff0u;
+        uint32_t frac_u   = new_p48 & 0xffffffu;
+        float    lv0      = m_ldf32(m, lut_base + lut_off + 0u);
+        float    lv1      = m_ldf32(m, lut_base + lut_off + 4u);
+        float    k_frac   = m_ldf32(m, 0x039d5c7cu); // 2^-24
+        float    lv       = lv0 + ((lv1 * (float)frac_u) * k_frac);
+        float    lv_pos   = t23_fmax(lv, 0.0f);
+
+        float pval = t23_pow_f32(c, lv_pos, 8.0f, 0x02f69e20ull);
+        wmag = pval * base_mag;
+
+        if (wmag != 0.0f) {
+            // Inlined 0x02f5df70(owner, sp_mat)
+            float m00, m01, m02, m10, m11, m12, m20, m21, m22;
+            uint32_t p50 = m_ldp32(m, owner + 0x50u);
+            uint32_t p28 = (p50 != 0u) ? m_ldp32(m, p50 + 0x28u) : 0u;
+            if (p28 != 0u) {
+                uint64_t saved_sp = c->sp;
+                uint32_t sp_mat   = (uint32_t)(saved_sp - 0x40ull);
+                c->sp = (uint64_t)sp_mat;
+                uint32_t vobj = m_ldp32(m, m_ldp32(m, m_ldp32(m, p28 + 0x38u)));
+                uint64_t vfn  = m_ld64(m, m_ldp32(m, vobj) + 0x70u);
+                c->x[0] = (uint64_t)vobj;
+                c->x[1] = (uint64_t)sp_mat;
+                c->x[2] = 0ull;
+                t23_call(c, vfn, 0x02f5dfa4ull);
+                m00 = m_ldf32(m, sp_mat + 0x00u); m01 = m_ldf32(m, sp_mat + 0x04u); m02 = m_ldf32(m, sp_mat + 0x08u);
+                m10 = m_ldf32(m, sp_mat + 0x10u); m11 = m_ldf32(m, sp_mat + 0x14u); m12 = m_ldf32(m, sp_mat + 0x18u);
+                m20 = m_ldf32(m, sp_mat + 0x20u); m21 = m_ldf32(m, sp_mat + 0x24u); m22 = m_ldf32(m, sp_mat + 0x28u);
+                c->sp = saved_sp;
+            } else {
+                m00 = m_ldf32(m, 0x039d5680u); m01 = m_ldf32(m, 0x039d5684u); m02 = m_ldf32(m, 0x039d5688u);
+                m10 = m_ldf32(m, 0x039d59a0u); m11 = m_ldf32(m, 0x039d59a4u); m12 = m_ldf32(m, 0x039d59a8u);
+                m20 = m_ldf32(m, 0x039d50f0u); m21 = m_ldf32(m, 0x039d50f4u); m22 = m_ldf32(m, 0x039d50f8u);
+            }
+            float rwx = ((wx * m00) + (wy * m01)) + (wz * m02);
+            float rwy = ((wx * m10) + (wy * m11)) + (wz * m12);
+            float rwz = ((wx * m20) + (wy * m21)) + (wz * m22);
+            wx = rwx; wy = rwy; wz = rwz;
+        }
+    }
+
+    m_stf32(m, self + 0x24u, wx * wmag);
+    m_stf32(m, self + 0x28u, wy * wmag);
+    m_stf32(m, self + 0x2cu, wz * wmag);
+
+    // Inlined 0x02a01070(1.0f): *(float*)0x041a9980 * 1.0f
+    float k_glob = m_ldf32(m, 0x041a9980u) * 1.0f;
+    m_stf32(m, self + 0x30u, (s9 * (wmag * dt)) * k_glob);
+    m_st8(m, self + 0x11u, (uint8_t)flag_w5);
+}
+
+// ============================================================================
 // Registration table
 // ============================================================================
 
@@ -2292,6 +2532,7 @@ static const GameHotHleEntry g_game_hot_hle_t23_phive_table[] = {
     { 0x02f25930u, hle_game_02f25930, "game_02f25930_phive_root_motion" },
     { 0x02f831a0u, hle_game_02f831a0, "game_02f831a0_hk_mat33_to_quat" },
     { 0x02f518b0u, hle_game_02f518b0, "game_02f518b0_phive_bone_quat_apply" },
+    { 0x02f69bf0u, hle_game_02f69bf0, "game_02f69bf0_phive_cloth_wind_update" },
 };
 
 const GameHotHleEntry *game_hot_hle_t23_phive_entries(uint32_t *out_count) {

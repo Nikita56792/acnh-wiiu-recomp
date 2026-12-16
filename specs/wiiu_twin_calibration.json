@@ -1,0 +1,807 @@
+{
+  "schema_version": 1,
+  "generated_by": "tools/wiiu_hardware_twin.py calibrate",
+  "calibration_anchors": [
+    "W.6",
+    "W.7",
+    "W.8.2"
+  ],
+  "hardware_spec": {
+    "cpu": "IBM Espresso 1.243 GHz 3-core PPC 750CL (32 KiB L1I/L1D, 2 MiB Core-1 L2, 512 KiB Core-0/2 L2)",
+    "gpu": "AMD Latte 550 MHz R600 (320 ALU, 16 TMU, 32 MiB MEM1 eDRAM)",
+    "memory": "1 GiB retail MEM2 (~853 MiB usable under Aroma), 12.8 GB/s DDR3"
+  },
+  "provenance": {
+    "w6_wiiu": "build/diagnostics/real_wiiu_wave_w6_test1/acnh_wiiu.log",
+    "w6_cemu_tour": "build/diagnostics/wave_w6_final_tour_cert/acnh_wiiu.log",
+    "w6_cemu_bench": "build/diagnostics/wave_w6_fixed_nophone_bench/acnh_wiiu.log",
+    "w7_wiiu": "build/diagnostics/real_wiiu_wave_w7_test1/acnh_wiiu.log",
+    "w7_cemu_tour": "build/diagnostics/wave_w7_island_tour_cert_clean/acnh_wiiu.log",
+    "w8_2_wiiu": "build/diagnostics/real_wiiu_wave_w8_2_test1/acnh_wiiu.log",
+    "w8_2_cemu_tour": "build/diagnostics/wave_w8_2_island_tour_cert/acnh_wiiu.log",
+    "hot_list": "build/hot_main_addrs.txt"
+  },
+  "observed": {
+    "w6_wiiu": {
+      "platform": "real_wiiu",
+      "hot_fn_count": 3712,
+      "mem2_banner_mb": 853,
+      "io_mb_per_s": 9.96,
+      "MainField": {
+        "count": 56,
+        "fps_median": 14.55,
+        "ft_ms_median": 68.729,
+        "c1_active_ms_median": 61.905,
+        "draws_median": 905.5,
+        "rep_ms_median": 12.78,
+        "gpu_ms_median": 24.93
+      },
+      "MainField_all3d": {
+        "count": 82,
+        "fps_median": 14.8,
+        "ft_ms_median": 67.568,
+        "c1_active_ms_median": 60.37,
+        "draws_median": 811.5,
+        "rep_ms_median": 12.2,
+        "gpu_ms_median": 24.59
+      },
+      "cTitle": {
+        "count": 4,
+        "fps_median": 18.65,
+        "ft_ms_median": 53.623,
+        "c1_active_ms_median": 45.89,
+        "draws_median": 742.0,
+        "rep_ms_median": 13.905,
+        "gpu_ms_median": 20.28
+      },
+      "Indoor": {
+        "count": 35,
+        "fps_median": 20.5,
+        "ft_ms_median": 48.78,
+        "c1_active_ms_median": 46.2,
+        "draws_median": 159.0,
+        "rep_ms_median": 16.26,
+        "gpu_ms_median": 23.4
+      },
+      "All_3D": {
+        "count": 127,
+        "fps_median": 15.4,
+        "ft_ms_median": 64.935,
+        "c1_active_ms_median": 55.94,
+        "draws_median": 646.0,
+        "rep_ms_median": 12.86,
+        "gpu_ms_median": 23.99
+      }
+    },
+    "w6_cemu_tour": {
+      "platform": "cemu",
+      "hot_fn_count": 3712,
+      "mem2_banner_mb": 1010,
+      "io_mb_per_s": 797.16,
+      "MainField": {
+        "count": 62,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 25.105,
+        "draws_median": 794.0,
+        "rep_ms_median": 2.905,
+        "gpu_ms_median": 4.405
+      },
+      "MainField_all3d": {
+        "count": 71,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 25.12,
+        "draws_median": 794.0,
+        "rep_ms_median": 2.89,
+        "gpu_ms_median": 4.52
+      },
+      "cTitle": {
+        "count": 6,
+        "fps_median": 27.05,
+        "ft_ms_median": 36.969,
+        "c1_active_ms_median": 19.005,
+        "draws_median": 594.5,
+        "rep_ms_median": 2.8,
+        "gpu_ms_median": 4.165
+      },
+      "Indoor": {
+        "count": 8,
+        "fps_median": 28.9,
+        "ft_ms_median": 34.617,
+        "c1_active_ms_median": 26.645,
+        "draws_median": 155.5,
+        "rep_ms_median": 2.065,
+        "gpu_ms_median": 4.045
+      },
+      "All_3D": {
+        "count": 88,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 25.105,
+        "draws_median": 793.0,
+        "rep_ms_median": 2.865,
+        "gpu_ms_median": 4.275
+      }
+    },
+    "w6_cemu_bench": {
+      "platform": "cemu",
+      "hot_fn_count": 3712,
+      "mem2_banner_mb": 1010,
+      "io_mb_per_s": 379.56,
+      "MainField": {
+        "count": 5,
+        "fps_median": 25.7,
+        "ft_ms_median": 38.911,
+        "c1_active_ms_median": 23.85,
+        "draws_median": 928.0,
+        "rep_ms_median": 2.63,
+        "gpu_ms_median": 7.63
+      },
+      "MainField_all3d": {
+        "count": 6,
+        "fps_median": 23.55,
+        "ft_ms_median": 42.82,
+        "c1_active_ms_median": 23.655,
+        "draws_median": 894.0,
+        "rep_ms_median": 2.53,
+        "gpu_ms_median": 6.9
+      },
+      "cTitle": {
+        "count": 7,
+        "fps_median": 29.1,
+        "ft_ms_median": 34.364,
+        "c1_active_ms_median": 19.06,
+        "draws_median": 595.0,
+        "rep_ms_median": 2.6,
+        "gpu_ms_median": 4.64
+      },
+      "All_3D": {
+        "count": 15,
+        "fps_median": 28.2,
+        "ft_ms_median": 35.461,
+        "c1_active_ms_median": 19.44,
+        "draws_median": 734.0,
+        "rep_ms_median": 2.43,
+        "gpu_ms_median": 4.64
+      }
+    },
+    "w7_wiiu": {
+      "platform": "real_wiiu",
+      "hot_fn_count": 550,
+      "mem2_banner_mb": 853,
+      "io_mb_per_s": 8.68,
+      "MainField": {
+        "count": 5,
+        "fps_median": 14.2,
+        "ft_ms_median": 70.423,
+        "c1_active_ms_median": 65.49,
+        "draws_median": 871.0,
+        "rep_ms_median": 11.26,
+        "gpu_ms_median": 22.03,
+        "phases_median": {
+          "amc": 27.5,
+          "mdl": 10.0,
+          "rdr": 10.0,
+          "shd": 0.0,
+          "ui": 0.2,
+          "sub": 0.0,
+          "oth": 18.2,
+          "oth_act": 18.2,
+          "game_phases": 47.3,
+          "amc_smp": 19.8,
+          "rnd_smp": 0.5
+        }
+      },
+      "MainField_all3d": {
+        "count": 9,
+        "fps_median": 13.4,
+        "ft_ms_median": 74.627,
+        "c1_active_ms_median": 68.22,
+        "draws_median": 824.0,
+        "rep_ms_median": 13.4,
+        "gpu_ms_median": 22.03,
+        "phases_median": {
+          "amc": 26.9,
+          "mdl": 11.3,
+          "rdr": 10.0,
+          "shd": 0.0,
+          "ui": 0.2,
+          "sub": 0.0,
+          "oth": 16.9,
+          "oth_act": 16.9,
+          "game_phases": 49.1,
+          "amc_smp": 19.8,
+          "rnd_smp": 0.6
+        }
+      },
+      "cTitle": {
+        "count": 21,
+        "fps_median": 15.9,
+        "ft_ms_median": 62.893,
+        "c1_active_ms_median": 53.28,
+        "draws_median": 725.0,
+        "rep_ms_median": 13.1,
+        "gpu_ms_median": 21.54,
+        "phases_median": {
+          "amc": 15.8,
+          "mdl": 11.9,
+          "rdr": 10.3,
+          "shd": 0.0,
+          "ui": 0.2,
+          "sub": 0.0,
+          "oth": 14.8,
+          "oth_act": 14.8,
+          "game_phases": 38.8,
+          "amc_smp": 10.7,
+          "rnd_smp": 0.9
+        }
+      },
+      "All_3D": {
+        "count": 32,
+        "fps_median": 15.8,
+        "ft_ms_median": 63.291,
+        "c1_active_ms_median": 53.965,
+        "draws_median": 725.0,
+        "rep_ms_median": 13.11,
+        "gpu_ms_median": 21.54,
+        "phases_median": {
+          "amc": 16.15,
+          "mdl": 11.8,
+          "rdr": 10.35,
+          "shd": 0.0,
+          "ui": 0.2,
+          "sub": 0.0,
+          "oth": 15.45,
+          "oth_act": 15.45,
+          "game_phases": 39.7,
+          "amc_smp": 11.05,
+          "rnd_smp": 0.8
+        }
+      }
+    },
+    "w7_cemu_tour": {
+      "platform": "cemu",
+      "hot_fn_count": 550,
+      "mem2_banner_mb": 1010,
+      "io_mb_per_s": 358.25,
+      "MainField": {
+        "count": 61,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 26.27,
+        "draws_median": 815.0,
+        "rep_ms_median": 1.98,
+        "gpu_ms_median": 3.67,
+        "phases_median": {
+          "amc": 11.0,
+          "mdl": 3.9,
+          "rdr": 4.3,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 7.0,
+          "oth_act": 7.0,
+          "game_phases": 19.1,
+          "amc_smp": 5.3,
+          "rnd_smp": 0.2
+        }
+      },
+      "MainField_all3d": {
+        "count": 69,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 26.25,
+        "draws_median": 814.0,
+        "rep_ms_median": 1.98,
+        "gpu_ms_median": 3.68,
+        "phases_median": {
+          "amc": 11.0,
+          "mdl": 3.9,
+          "rdr": 4.2,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 7.0,
+          "oth_act": 7.0,
+          "game_phases": 19.1,
+          "amc_smp": 5.3,
+          "rnd_smp": 0.2
+        }
+      },
+      "cTitle": {
+        "count": 7,
+        "fps_median": 30.0,
+        "ft_ms_median": 33.333,
+        "c1_active_ms_median": 21.71,
+        "draws_median": 590.0,
+        "rep_ms_median": 1.85,
+        "gpu_ms_median": 2.84,
+        "phases_median": {
+          "amc": 6.9,
+          "mdl": 3.8,
+          "rdr": 4.2,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 6.6,
+          "oth_act": 6.6,
+          "game_phases": 14.9,
+          "amc_smp": 3.4,
+          "rnd_smp": 0.3
+        }
+      },
+      "Indoor": {
+        "count": 9,
+        "fps_median": 30.0,
+        "ft_ms_median": 33.333,
+        "c1_active_ms_median": 28.27,
+        "draws_median": 155.0,
+        "rep_ms_median": 1.52,
+        "gpu_ms_median": 2.93,
+        "phases_median": {
+          "amc": 17.1,
+          "mdl": 3.9,
+          "rdr": 2.8,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 4.8,
+          "oth_act": 4.8,
+          "game_phases": 23.8,
+          "amc_smp": 11.8,
+          "rnd_smp": 0.1
+        }
+      },
+      "All_3D": {
+        "count": 87,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 26.19,
+        "draws_median": 808.0,
+        "rep_ms_median": 1.97,
+        "gpu_ms_median": 3.51,
+        "phases_median": {
+          "amc": 11.0,
+          "mdl": 3.9,
+          "rdr": 4.2,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 6.9,
+          "oth_act": 6.9,
+          "game_phases": 19.1,
+          "amc_smp": 5.3,
+          "rnd_smp": 0.2
+        }
+      }
+    },
+    "w8_2_wiiu": {
+      "platform": "real_wiiu",
+      "hot_fn_count": 3230,
+      "mem2_banner_mb": 853,
+      "io_mb_per_s": 7.88,
+      "MainField": {
+        "count": 39,
+        "fps_median": 18.8,
+        "ft_ms_median": 53.191,
+        "c1_active_ms_median": 47.39,
+        "draws_median": 814.0,
+        "rep_ms_median": 13.89,
+        "gpu_ms_median": 22.96,
+        "phases_median": {
+          "amc": 24.2,
+          "mdl": 7.0,
+          "rdr": 6.8,
+          "shd": 0.0,
+          "ui": 0.4,
+          "sub": 0.0,
+          "oth": 14.5,
+          "oth_act": 8.5,
+          "game_phases": 38.4,
+          "kwait": 6.0,
+          "amc_smp": 19.1,
+          "rnd_smp": 2.1
+        }
+      },
+      "MainField_all3d": {
+        "count": 51,
+        "fps_median": 18.8,
+        "ft_ms_median": 53.191,
+        "c1_active_ms_median": 47.21,
+        "draws_median": 759.0,
+        "rep_ms_median": 14.3,
+        "gpu_ms_median": 22.69,
+        "phases_median": {
+          "amc": 24.2,
+          "mdl": 7.1,
+          "rdr": 6.9,
+          "shd": 0.0,
+          "ui": 0.4,
+          "sub": 0.0,
+          "oth": 14.5,
+          "oth_act": 8.5,
+          "game_phases": 38.4,
+          "kwait": 6.1,
+          "amc_smp": 18.8,
+          "rnd_smp": 2.2
+        }
+      },
+      "cTitle": {
+        "count": 17,
+        "fps_median": 22.5,
+        "ft_ms_median": 44.444,
+        "c1_active_ms_median": 37.65,
+        "draws_median": 547.0,
+        "rep_ms_median": 10.61,
+        "gpu_ms_median": 22.68,
+        "phases_median": {
+          "amc": 18.3,
+          "mdl": 8.4,
+          "rdr": 5.6,
+          "shd": 0.0,
+          "ui": 0.3,
+          "sub": 0.0,
+          "oth": 11.9,
+          "oth_act": 4.8,
+          "game_phases": 32.8,
+          "kwait": 7.1,
+          "amc_smp": 15.1,
+          "rnd_smp": 2.8
+        }
+      },
+      "Indoor": {
+        "count": 52,
+        "fps_median": 22.2,
+        "ft_ms_median": 45.045,
+        "c1_active_ms_median": 42.65,
+        "draws_median": 150.0,
+        "rep_ms_median": 15.915,
+        "gpu_ms_median": 24.24,
+        "phases_median": {
+          "amc": 23.65,
+          "mdl": 4.9,
+          "rdr": 4.1,
+          "shd": 0.0,
+          "ui": 0.7,
+          "sub": 0.0,
+          "oth": 11.5,
+          "oth_act": 9.05,
+          "game_phases": 33.55,
+          "kwait": 2.3,
+          "amc_smp": 9.7,
+          "rnd_smp": 2.6
+        }
+      },
+      "All_3D": {
+        "count": 122,
+        "fps_median": 21.5,
+        "ft_ms_median": 46.513,
+        "c1_active_ms_median": 43.22,
+        "draws_median": 479.5,
+        "rep_ms_median": 15.57,
+        "gpu_ms_median": 23.52,
+        "phases_median": {
+          "amc": 23.55,
+          "mdl": 6.3,
+          "rdr": 5.5,
+          "shd": 0.0,
+          "ui": 0.5,
+          "sub": 0.0,
+          "oth": 12.65,
+          "oth_act": 8.6,
+          "game_phases": 34.3,
+          "kwait": 5.5,
+          "amc_smp": 14.95,
+          "rnd_smp": 2.6
+        }
+      }
+    },
+    "w8_2_cemu_tour": {
+      "platform": "cemu",
+      "hot_fn_count": 3230,
+      "mem2_banner_mb": 1010,
+      "io_mb_per_s": 353.47,
+      "MainField": {
+        "count": 57,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 21.54,
+        "draws_median": 830.0,
+        "rep_ms_median": 1.97,
+        "gpu_ms_median": 4.19,
+        "phases_median": {
+          "amc": 9.5,
+          "mdl": 2.5,
+          "rdr": 3.2,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 18.1,
+          "oth_act": 6.0,
+          "game_phases": 15.3,
+          "kwait": 12.0,
+          "amc_smp": 5.5,
+          "rnd_smp": 1.0
+        }
+      },
+      "MainField_all3d": {
+        "count": 70,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 21.44,
+        "draws_median": 828.5,
+        "rep_ms_median": 1.97,
+        "gpu_ms_median": 4.62,
+        "phases_median": {
+          "amc": 9.4,
+          "mdl": 2.5,
+          "rdr": 3.2,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 18.1,
+          "oth_act": 6.0,
+          "game_phases": 15.2,
+          "kwait": 12.15,
+          "amc_smp": 5.5,
+          "rnd_smp": 1.0
+        }
+      },
+      "cTitle": {
+        "count": 6,
+        "fps_median": 29.25,
+        "ft_ms_median": 34.211,
+        "c1_active_ms_median": 18.325,
+        "draws_median": 600.5,
+        "rep_ms_median": 1.895,
+        "gpu_ms_median": 4.4,
+        "phases_median": {
+          "amc": 6.2,
+          "mdl": 2.65,
+          "rdr": 3.3,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 21.95,
+          "oth_act": 5.4,
+          "game_phases": 12.3,
+          "kwait": 16.2,
+          "amc_smp": 3.9,
+          "rnd_smp": 1.2
+        }
+      },
+      "Indoor": {
+        "count": 8,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 22.74,
+        "draws_median": 140.0,
+        "rep_ms_median": 1.43,
+        "gpu_ms_median": 2.765,
+        "phases_median": {
+          "amc": 12.8,
+          "mdl": 2.45,
+          "rdr": 2.4,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 15.6,
+          "oth_act": 4.85,
+          "game_phases": 17.8,
+          "kwait": 10.95,
+          "amc_smp": 9.15,
+          "rnd_smp": 1.0
+        }
+      },
+      "All_3D": {
+        "count": 87,
+        "fps_median": 30.1,
+        "ft_ms_median": 33.223,
+        "c1_active_ms_median": 21.41,
+        "draws_median": 820.0,
+        "rep_ms_median": 1.95,
+        "gpu_ms_median": 4.22,
+        "phases_median": {
+          "amc": 9.4,
+          "mdl": 2.5,
+          "rdr": 3.2,
+          "shd": 0.0,
+          "ui": 0.1,
+          "sub": 0.0,
+          "oth": 18.1,
+          "oth_act": 5.9,
+          "game_phases": 15.2,
+          "kwait": 12.2,
+          "amc_smp": 5.5,
+          "rnd_smp": 1.0
+        }
+      }
+    }
+  },
+  "w6_to_w7_observed_hardware_delta": {
+    "w6_hot_fns": 3712,
+    "w7_hot_fns": 550,
+    "mainfield_all3d_c1_delta_ms": 6.31,
+    "ctitle_c1_delta_ms": 7.39,
+    "w7_mainfield_rnd_smp_ms": 0.5
+  },
+  "w7_to_w8_2_observed_hardware_delta": {
+    "w7_hot_fns": 550,
+    "w8_2_hot_fns": 3230,
+    "mainfield_c1_delta_ms": -18.1,
+    "mainfield_fps_delta": 4.6,
+    "ctitle_c1_delta_ms": -15.63,
+    "ctitle_fps_delta": 6.6,
+    "w8_2_mainfield_rnd_smp_ms": 2.1
+  },
+  "observed_phase_ratios": {
+    "w7_MainField": {
+      "game_phases": 2.46,
+      "oth_act_raw": 2.583,
+      "oth_act_minus_penalties": 1.492,
+      "amc": 2.488,
+      "mdl": 2.552,
+      "rdr": 2.315
+    },
+    "w7_cTitle": {
+      "game_phases": 2.563,
+      "oth_act_raw": 2.207,
+      "oth_act_minus_penalties": 1.066,
+      "amc": 2.305,
+      "mdl": 3.152,
+      "rdr": 2.469
+    },
+    "w8_2_MainField": {
+      "game_phases": 2.508,
+      "oth_act_raw": 1.416,
+      "oth_act_minus_penalties": 1.306,
+      "amc": 2.545,
+      "mdl": 2.798,
+      "rdr": 2.123
+    },
+    "w8_2_cTitle": {
+      "game_phases": 2.579,
+      "oth_act_raw": 0.86,
+      "oth_act_minus_penalties": 0.74,
+      "amc": 2.861,
+      "mdl": 3.072,
+      "rdr": 1.645
+    }
+  },
+  "model_params": {
+    "k_c1_base": 2.4472,
+    "k_game_base": 2.5143,
+    "k_oth_base": 1.1881,
+    "phase_relative_weights": {
+      "amc": 1.0,
+      "mdl": 1.0,
+      "rdr": 1.0,
+      "shd": 1.0,
+      "ui": 1.0,
+      "sub": 1.0,
+      "oth": 0.473
+    },
+    "ft_overhead_ms": 5.991,
+    "ref_hot_coverage": 0.85,
+    "w7_hot_coverage": 0.15,
+    "hot_list_reference_total": 4140,
+    "cold_rpl_full_drop_ms": 6.69,
+    "cold_rpl_ctitle_factor": 1.0,
+    "cpuprof_ref_cold_share": 0.15,
+    "ref_weighted_barriers": 4026.5,
+    "barrier_weights": {
+      "lwsync": 1.0,
+      "hwsync": 2.5,
+      "isync": 0.5
+    },
+    "barrier_ms_per_1000_weighted": 1.0,
+    "barrier_delta_clamp_ms": [
+      -3.0,
+      6.0
+    ],
+    "cmdbuf_free_trims_per_300f": 2.0,
+    "cmdbuf_ms_per_excess_trim": 0.025,
+    "cmdbuf_trim_ms_espresso_scale": 3.5,
+    "cmdbuf_penalty_cap_ms": 12.0,
+    "dcflush_free_kb_per_frame": 16.0,
+    "dcflush_ms_per_kb_frame": 0.004,
+    "dcstore_free_kb_per_frame": 128.0,
+    "dcstore_ms_per_kb_frame": 0.0005,
+    "dcflush_penalty_cap_ms": 10.0,
+    "fifo_avg_fraction_of_max": 0.35,
+    "fifo_penalty_cap_ms": 10.0,
+    "smp_rdr_trigger_ms": 4.0,
+    "smp_rnd_min_ms": 1.2,
+    "smp_starvation_max_penalty_ms": 1.0,
+    "uncertainty_rel_c1": 0.08,
+    "min_uncertainty_fps": 0.8
+  },
+  "residuals": {
+    "pairs": [
+      {
+        "pair": "W6_Cemu_Tour -> W6_Real_WiiU (MainField)",
+        "cemu_c1_ms": 25.11,
+        "observed_wiiu_c1_ms": 61.91,
+        "predicted_wiiu_c1_ms": 61.44,
+        "observed_wiiu_fps": 14.55,
+        "predicted_wiiu_fps": 14.83,
+        "err_c1_ms": -0.47,
+        "err_fps": 0.28
+      },
+      {
+        "pair": "W6_Cemu_Bench -> W6_Real_WiiU (MainField)",
+        "cemu_c1_ms": 23.85,
+        "observed_wiiu_c1_ms": 61.91,
+        "predicted_wiiu_c1_ms": 58.37,
+        "observed_wiiu_fps": 14.55,
+        "predicted_wiiu_fps": 15.54,
+        "err_c1_ms": -3.54,
+        "err_fps": 0.99
+      },
+      {
+        "pair": "W6_Cemu_Tour -> W6_Real_WiiU (cTitle)",
+        "cemu_c1_ms": 19.0,
+        "observed_wiiu_c1_ms": 45.89,
+        "predicted_wiiu_c1_ms": 46.51,
+        "observed_wiiu_fps": 18.65,
+        "predicted_wiiu_fps": 19.05,
+        "err_c1_ms": 0.62,
+        "err_fps": 0.4
+      },
+      {
+        "pair": "W7_Cemu_Tour -> W7_Real_WiiU (MainField draws>=650)",
+        "cemu_c1_ms": 26.27,
+        "observed_wiiu_c1_ms": 65.49,
+        "predicted_wiiu_c1_ms": 64.39,
+        "observed_wiiu_fps": 14.2,
+        "predicted_wiiu_fps": 14.21,
+        "err_c1_ms": -1.1,
+        "err_fps": 0.01
+      },
+      {
+        "pair": "W7_Cemu_Tour -> W7_Real_WiiU (MainField all3d)",
+        "cemu_c1_ms": 26.25,
+        "observed_wiiu_c1_ms": 68.22,
+        "predicted_wiiu_c1_ms": 64.39,
+        "observed_wiiu_fps": 13.4,
+        "predicted_wiiu_fps": 14.21,
+        "err_c1_ms": -3.83,
+        "err_fps": 0.81
+      },
+      {
+        "pair": "W7_Cemu_Tour -> W7_Real_WiiU (cTitle)",
+        "cemu_c1_ms": 21.71,
+        "observed_wiiu_c1_ms": 53.28,
+        "predicted_wiiu_c1_ms": 53.35,
+        "observed_wiiu_fps": 15.9,
+        "predicted_wiiu_fps": 16.85,
+        "err_c1_ms": 0.07,
+        "err_fps": 0.95
+      },
+      {
+        "pair": "W8.2_Cemu_Tour -> W8.2_Real_WiiU (MainField)",
+        "cemu_c1_ms": 21.54,
+        "observed_wiiu_c1_ms": 47.39,
+        "predicted_wiiu_c1_ms": 46.78,
+        "observed_wiiu_fps": 18.8,
+        "predicted_wiiu_fps": 18.95,
+        "err_c1_ms": -0.61,
+        "err_fps": 0.15
+      },
+      {
+        "pair": "W8.2_Cemu_Tour -> W8.2_Real_WiiU (cTitle)",
+        "cemu_c1_ms": 18.32,
+        "observed_wiiu_c1_ms": 37.65,
+        "predicted_wiiu_c1_ms": 39.33,
+        "observed_wiiu_fps": 22.5,
+        "predicted_wiiu_fps": 22.07,
+        "err_c1_ms": 1.68,
+        "err_fps": -0.43
+      }
+    ],
+    "rmse_fps": 0.611,
+    "max_abs_err_fps": 0.99,
+    "calibration_uncertainty_fps": 0.8
+  }
+}

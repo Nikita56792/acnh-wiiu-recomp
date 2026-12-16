@@ -1,5 +1,6 @@
 // 100% Big-Endian safe HIPC/CMIF IPC message router, domain object manager,
 // and explicit service registry (zero linker-section/constructor ordering issues on PPC32).
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,15 @@
 #include "guest_mem.h"
 #include "ipc.h"
 #include "rt.h"
+
+extern uint32_t kernel_dup_handle(uint32_t h);
+
+typedef struct DomainEx {
+    Domain base;
+    int    refs;
+} DomainEx;
+
+_Static_assert(offsetof(DomainEx, base) == 0, "DomainEx.base must be at offset 0");
 
 // ============================================================================
 // Explicit Service Registry
@@ -51,13 +61,14 @@ static void stub_handler(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 Service *service_new(const char *name, ServiceHandler h, void *state) {
-    Service *s = (Service *)wiiu_mem2_alloc(sizeof(Service), 16);
+    if (!name) name = "";
+    size_t nlen = strlen(name) + 1;
+    Service *s = (Service *)wiiu_mem2_alloc(sizeof(Service) + nlen, 16);
     if (!s) FATAL("service_new: OOM");
     memset(s, 0, sizeof(*s));
-    size_t nlen = strlen(name) + 1;
-    char *copy = (char *)wiiu_mem2_alloc(nlen, 4);
-    if (copy) memcpy(copy, name, nlen);
-    s->name    = copy ? copy : name;
+    char *copy = (char *)(s + 1);
+    memcpy(copy, name, nlen);
+    s->name    = copy;
     s->handler = h;
     s->state   = state;
     return s;
@@ -88,28 +99,85 @@ void ipc_return_object(IpcResp *resp, Service *s) {
     }
 }
 
-static uint32_t session_new(Service *s) {
+static uint32_t session_new_ex(Service *s, Domain *dom) {
     ensure_ipc_lock();
     KSession *k = (KSession *)wiiu_mem2_alloc(sizeof(KSession), 16);
     if (!k) FATAL("session_new: OOM");
     memset(k, 0, sizeof(*k));
     k->obj.type = KOBJ_SESSION;
     k->svc      = s;
+    k->domain   = dom;
     wiiu_mutex_lock(g_ipc_mtx);
-    s->refs++;
+    if (s) s->refs++;
+    if (dom) ((DomainEx *)dom)->refs++;
     wiiu_mutex_unlock(g_ipc_mtx);
     return kernel_new_handle(&k->obj);
+}
+
+static uint32_t session_new(Service *s) {
+    return session_new_ex(s, NULL);
 }
 
 void service_release(Service *s) {
     if (!s) return;
     ensure_ipc_lock();
     wiiu_mutex_lock(g_ipc_mtx);
+    if (s->refs <= 0) {
+        wiiu_mutex_unlock(g_ipc_mtx);
+        return;
+    }
     int r = --s->refs;
     wiiu_mutex_unlock(g_ipc_mtx);
-    if (r == 0 && s->on_close) {
-        s->on_close(s);
+    if (r == 0) {
+        if (s->on_close) {
+            s->on_close(s);
+        }
+        wiiu_mem2_free(s);
     }
+}
+
+static void domain_release(Domain *dom) {
+    if (!dom) return;
+    DomainEx *dex = (DomainEx *)dom;
+    Service *to_release[256];
+    int nrel = 0;
+    ensure_ipc_lock();
+    wiiu_mutex_lock(g_ipc_mtx);
+    if (dex->refs <= 0) {
+        wiiu_mutex_unlock(g_ipc_mtx);
+        return;
+    }
+    int r = --dex->refs;
+    if (r == 0) {
+        for (int i = 1; i < 256; i++) {
+            if (dex->base.objs[i]) {
+                to_release[nrel++] = dex->base.objs[i];
+                dex->base.objs[i] = NULL;
+            }
+        }
+    }
+    wiiu_mutex_unlock(g_ipc_mtx);
+    if (r == 0) {
+        for (int i = 0; i < nrel; i++) {
+            service_release(to_release[i]);
+        }
+        wiiu_mem2_free(dex);
+    }
+}
+
+void ipc_session_destroy(void *sess_obj) {
+    KSession *sess = (KSession *)sess_obj;
+    if (!sess) return;
+    ensure_ipc_lock();
+    wiiu_mutex_lock(g_ipc_mtx);
+    Service *s   = sess->svc;
+    Domain  *dom = sess->domain;
+    sess->svc    = NULL;
+    sess->domain = NULL;
+    wiiu_mutex_unlock(g_ipc_mtx);
+    if (dom) domain_release(dom);
+    if (s)   service_release(s);
+    wiiu_mem2_free(sess);
 }
 
 uint32_t ipc_connect_named_port(const char *name) {
@@ -158,14 +226,22 @@ static inline uint64_t decode_ab_addr(uint32_t w1, uint32_t w2) {
 }
 
 int ipc_handle_request(Cpu *c, uint32_t handle) {
+    if (!g_klock) return 0xE401;
+    wiiu_mutex_lock(g_klock);
     KObject *o = handle_get(handle);
     if (!o || o->type != KOBJ_SESSION) {
+        wiiu_mutex_unlock(g_klock);
         LOG("[ipc] SendSyncRequest on bad handle 0x%x\n", handle);
         return 0xE401;
     }
-    KSession *sess = (KSession *)o;
-    uint64_t msg_ga = c->tpidrro;
-    uint8_t *msg = (uint8_t *)g_ptr(msg_ga);
+    o->refs++;
+    wiiu_mutex_unlock(g_klock);
+    KSession *sess     = (KSession *)o;
+    Service  *sess_svc = NULL;
+    Domain   *sess_dom = NULL;
+    int       ret      = 0;
+    uint64_t  msg_ga   = c->tpidrro;
+    uint8_t  *msg      = (uint8_t *)g_ptr(msg_ga);
 
     IpcReq req;
     IpcResp resp;
@@ -274,17 +350,37 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
     }
 
     if (req.type == 2u) {  // Close session
-        LOG("[ipc] close session %s (h=0x%x)\n", sess->svc->name, handle);
-        if (!sess->domain) service_release(sess->svc);
-        return 0;
+        ensure_ipc_lock();
+        wiiu_mutex_lock(g_ipc_mtx);
+        Service *s   = sess->svc;
+        Domain  *dom = sess->domain;
+        sess->svc    = NULL;
+        sess->domain = NULL;
+        wiiu_mutex_unlock(g_ipc_mtx);
+        LOG("[ipc] close session %s (h=0x%x)\n", (s && s->name) ? s->name : "<closed>", handle);
+        if (dom) domain_release(dom);
+        if (s)   service_release(s);
+        ret = 0;
+        goto out;
+    }
+
+    ensure_ipc_lock();
+    wiiu_mutex_lock(g_ipc_mtx);
+    sess_svc = sess->svc;
+    sess_dom = sess->domain;
+    if (sess_svc) sess_svc->refs++;
+    if (sess_dom) ((DomainEx *)sess_dom)->refs++;
+    wiiu_mutex_unlock(g_ipc_mtx);
+    if (!sess_svc) {
+        ret = 0xE401;
+        goto out;
     }
 
     uint32_t pay_off = aligned_off;
     bool dom = false;
 
     if (req.type == 4u || req.type == 6u) {
-        ensure_ipc_lock();
-        if (sess->domain) {
+        if (sess_dom) {
             dom = true;
             uint8_t  dcmd  = msg[pay_off + 0u];
             uint8_t  nin   = msg[pay_off + 1u];
@@ -294,8 +390,8 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
                 Service *obj = NULL;
                 if (req.domain_obj < 256u) {
                     wiiu_mutex_lock(g_ipc_mtx);
-                    obj = sess->domain->objs[req.domain_obj];
-                    sess->domain->objs[req.domain_obj] = NULL;
+                    obj = sess_dom->objs[req.domain_obj];
+                    sess_dom->objs[req.domain_obj] = NULL;
                     wiiu_mutex_unlock(g_ipc_mtx);
                 }
                 if (obj) service_release(obj);
@@ -310,54 +406,89 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
 
         if (memcmp(msg + pay_off, "SFCI", 4) != 0) {
             LOG("[ipc] bad SFCI magic on %s (domain=%d, pay_off=0x%x)\n",
-                sess->svc->name, sess->domain != NULL, pay_off);
+                sess_svc->name, sess_dom != NULL, pay_off);
         }
         req.cmd       = le_ld32(msg + pay_off + 8u);
         req.data      = msg + pay_off + 16u;
         req.data_size = (raw_words * 4u > 32u) ? (raw_words * 4u - 32u) : 0u;
 
-        Service *target = sess->svc;
-        if (sess->domain) {
+        Service *target = sess_svc;
+        if (sess_dom) {
             wiiu_mutex_lock(g_ipc_mtx);
-            target = (req.domain_obj < 256u) ? sess->domain->objs[req.domain_obj] : NULL;
+            target = (req.domain_obj < 256u) ? sess_dom->objs[req.domain_obj] : NULL;
             if (target) {
                 target->refs++;
                 for (int i = 0; i < req.ndomain_in && i < 8; i++) {
                     uint32_t oid = req.domain_in_objs[i];
-                    req.in_objects[req.nin_objects++] =
-                        (oid < 256u) ? sess->domain->objs[oid] : NULL;
+                    Service *in_s = (oid < 256u) ? sess_dom->objs[oid] : NULL;
+                    if (in_s) in_s->refs++;
+                    req.in_objects[req.nin_objects++] = in_s;
                 }
             }
             wiiu_mutex_unlock(g_ipc_mtx);
             if (!target) {
-                LOG("[ipc] domain object %u missing on %s\n", req.domain_obj, sess->svc->name);
-                return 0xE401;
+                LOG("[ipc] domain object %u missing on %s\n", req.domain_obj, sess_svc->name);
+                ret = 0xE401;
+                goto out;
             }
             target->handler(target, &req, &resp);
+            for (int i = 0; i < req.nin_objects; i++) {
+                if (req.in_objects[i]) service_release(req.in_objects[i]);
+            }
             service_release(target);
         } else {
             for (int i = 0; i < req.ncopy && i < 8; i++) {
-                KSession *ks = (KSession *)handle_get(req.copy_handles[i]);
-                req.in_objects[req.nin_objects++] =
-                    (ks && ks->obj.type == KOBJ_SESSION) ? ks->svc : NULL;
+                Service *in_s = NULL;
+                wiiu_mutex_lock(g_klock);
+                KObject *co = handle_get(req.copy_handles[i]);
+                if (co && co->type == KOBJ_SESSION) {
+                    co->refs++;
+                } else {
+                    co = NULL;
+                }
+                wiiu_mutex_unlock(g_klock);
+                if (co) {
+                    KSession *ks = (KSession *)co;
+                    wiiu_mutex_lock(g_ipc_mtx);
+                    in_s = ks->svc;
+                    if (in_s) in_s->refs++;
+                    wiiu_mutex_unlock(g_ipc_mtx);
+                    wiiu_mutex_lock(g_klock);
+                    int crefs = --co->refs;
+                    wiiu_mutex_unlock(g_klock);
+                    if (crefs <= 0) ipc_session_destroy(ks);
+                }
+                req.in_objects[req.nin_objects++] = in_s;
             }
             target->handler(target, &req, &resp);
+            for (int i = 0; i < req.nin_objects; i++) {
+                if (req.in_objects[i]) service_release(req.in_objects[i]);
+            }
         }
     } else if (req.type == 5u || req.type == 7u) {  // Control message
         req.cmd = le_ld32(msg + pay_off + 8u);
         switch (req.cmd) {
         case 0:  // ConvertCurrentObjectToDomain
-            sess->domain = (Domain *)wiiu_mem2_alloc(sizeof(Domain), 16);
-            if (!sess->domain) FATAL("ipc: OOM allocating Domain");
-            memset(sess->domain, 0, sizeof(Domain));
-            sess->domain->objs[1] = sess->svc;
+            if (!sess_dom) {
+                DomainEx *dex = (DomainEx *)wiiu_mem2_alloc(sizeof(DomainEx), 16);
+                if (!dex) FATAL("ipc: OOM allocating Domain");
+                memset(dex, 0, sizeof(*dex));
+                dex->refs = 1;
+                wiiu_mutex_lock(g_ipc_mtx);
+                if (!sess->domain && sess->svc) {
+                    dex->base.objs[1] = sess->svc;
+                    sess->svc->refs++;
+                    sess->domain = &dex->base;
+                    dex = NULL;
+                }
+                wiiu_mutex_unlock(g_ipc_mtx);
+                if (dex) wiiu_mem2_free(dex);
+            }
             ipc_out32(&resp, 0, 1u);
             break;
         case 2:
         case 4: {  // CloneCurrentObject / CloneCurrentObjectEx
-            uint32_t h = session_new(sess->svc);
-            KSession *clone = (KSession *)handle_get(h);
-            if (clone) clone->domain = sess->domain;
+            uint32_t h = session_new_ex(sess_svc, sess_dom);
             if (resp.nmove < 8) resp.move_handles[resp.nmove++] = h;
             break;
         }
@@ -365,11 +496,11 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
             ipc_out32(&resp, 0, 0x8000u);
             break;
         default:
-            LOG("[ipc] unhandled control cmd %u on %s\n", req.cmd, sess->svc->name);
+            LOG("[ipc] unhandled control cmd %u on %s\n", req.cmd, sess_svc->name);
             break;
         }
     } else {
-        LOG("[ipc] unhandled message type %u on %s\n", req.type, sess->svc->name);
+        LOG("[ipc] unhandled message type %u on %s\n", req.type, sess_svc->name);
     }
 
 write_response:;
@@ -377,18 +508,26 @@ write_response:;
     int ndomain_out = 0;
     for (int i = 0; i < resp.nobjects && i < 8; i++) {
         if (dom) {
-            ensure_ipc_lock();
             wiiu_mutex_lock(g_ipc_mtx);
             int id = 1;
-            while (id < 256 && sess->domain->objs[id]) id++;
+            while (id < 256 && sess_dom->objs[id]) id++;
             if (id < 256) {
-                sess->domain->objs[id] = resp.objects[i];
+                sess_dom->objs[id] = resp.objects[i];
                 resp.objects[i]->refs++;
                 domain_out[ndomain_out++] = (uint32_t)id;
             }
             wiiu_mutex_unlock(g_ipc_mtx);
+            if (id >= 256) {
+                resp.objects[i]->refs = 1;
+                service_release(resp.objects[i]);
+            }
         } else {
-            if (resp.nmove < 8) resp.move_handles[resp.nmove++] = session_new(resp.objects[i]);
+            if (resp.nmove < 8) {
+                resp.move_handles[resp.nmove++] = session_new(resp.objects[i]);
+            } else {
+                resp.objects[i]->refs = 1;
+                service_release(resp.objects[i]);
+            }
         }
     }
 
@@ -407,7 +546,9 @@ write_response:;
         le_st32(msg + q_off, hd);
         q_off += 4u;
         for (int i = 0; i < resp.ncopy; i++) {
-            le_st32(msg + q_off, resp.copy_handles[i]);
+            uint32_t ch = resp.copy_handles[i];
+            if (ch != 0u) ch = kernel_dup_handle(ch);
+            le_st32(msg + q_off, ch);
             q_off += 4u;
         }
         for (int i = 0; i < resp.nmove; i++) {
@@ -449,5 +590,15 @@ write_response:;
     if (msg_end > end_off) {
         memset(msg + end_off, 0, msg_end - end_off);
     }
-    return 0;
+
+out:
+    if (sess_dom) domain_release(sess_dom);
+    if (sess_svc) service_release(sess_svc);
+    wiiu_mutex_lock(g_klock);
+    int krefs = --o->refs;
+    wiiu_mutex_unlock(g_klock);
+    if (krefs <= 0) {
+        ipc_session_destroy(sess);
+    }
+    return ret;
 }

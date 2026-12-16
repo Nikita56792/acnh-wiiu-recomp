@@ -142,13 +142,17 @@ static inline int32_t arm_asr32(int32_t v, uint32_t shift) {
 #define ADDR_FONT_CALC_STRING_RECT_IMPL        0x0290afe0ull
 
 // Known ACNH TagProcessor virtual methods (verified from main v1.0.0 NSO)
+#define ADDR_TP_DIALOG_ACQUIRE_NEXT_LINE       0x01b1c560ull
 #define ADDR_TP_DIALOG_BEGIN_CALC_RECT         0x01b1c8c0ull
+#define ADDR_TP_BASE_CALC_RECT                 0x02905870ull
 #define ADDR_TP_DEFAULT_ACQUIRE_NEXT_LINE      0x02905a30ull
 #define ADDR_TP_NOOP_BEGIN_WHOLE               0x02905aa0ull
 #define ADDR_TP_NOOP_END_WHOLE                 0x02905ab0ull
+#define ADDR_TP_LAYOUT_CALC_RECT               0x02b5a710ull
 #define ADDR_TP_LAYOUT_BEGIN_WHOLE             0x02b5a7d0ull
 #define ADDR_TP_LAYOUT_END_WHOLE               0x02b5a810ull
 #define ADDR_TP_LAYOUT_ACQUIRE_NEXT_LINE       0x02b5a820ull
+#define ADDR_TP_LAYOUT_CALC_RECT_IMPL          0x02b5b290ull
 
 #ifndef FONTLL_HLE_STANDALONE
 static GuestFn s_orig_ctor              = NULL;
@@ -178,10 +182,16 @@ static inline void call_orig_fn(Cpu *c, GuestFn *slot, uint64_t addr) {
         fn = dispatch_lookup(addr);
         *slot = fn;
     }
-    if (fn) {
+    if (__builtin_expect(fn != NULL, 1)) {
         fn(c);
-    } else {
+    } else if (addr == ADDR_FONTLL_MAP_CHAR || addr == ADDR_FONT_TC_GET_CHAR_WIDTH_UNCACHED) {
+        // Non-overridden callees may still resolve via guest_call / rt_dispatch.
         guest_call(c, addr);
+    } else {
+        // Self-overridden fontll target missing from recompiled tables: do NOT recurse via guest_call!
+        LOG("[fontll-guard] missing original fn 0x%llx (lr=0x%llx)\n",
+            (unsigned long long)addr, (unsigned long long)c->x[30]);
+        c->x[0] = 0ull;
     }
 }
 #else
@@ -223,15 +233,19 @@ static inline void fontll_unlock(void) {}
 #define FONTLL_TC_KERN_SIZE     (1u << FONTLL_TC_KERN_BITS)     // 4096
 #define FONTLL_TC_KERN_MASK     (FONTLL_TC_KERN_SIZE - 1u)
 
-#define FONTLL_CALC_RECT_SETS       32u
+#define FONTLL_CALC_RECT_SETS       128u
 #define FONTLL_CALC_RECT_WAYS       2u
-#define FONTLL_CALC_RECT_SIZE       (FONTLL_CALC_RECT_SETS * FONTLL_CALC_RECT_WAYS) // 64
+#define FONTLL_CALC_RECT_SIZE       (FONTLL_CALC_RECT_SETS * FONTLL_CALC_RECT_WAYS) // 256
 #define FONTLL_CALC_RECT_SET_MASK   (FONTLL_CALC_RECT_SETS - 1u)
-#define FONTLL_CALC_RECT_MAX_CHARS  128u
+#define FONTLL_CALC_RECT_MAX_CHARS  256u
 
 // Global font epoch: EVEN = stable, ODD = invalidation/reset in progress.
 // Starts at 2 so 0 always means "empty/invalid".
 static uint32_t s_global_font_epoch = 2u;
+
+uint32_t fontll_hle_get_epoch(void) {
+    return __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
+}
 
 typedef struct FontllEngineSlot {
     uint32_t seq;            // seqlock: even = stable, odd = updating
@@ -315,8 +329,9 @@ typedef struct FontllTcKernEntry {
     uint16_t _pad;
 } FontllTcKernEntry;
 
-// Caches TextWriterBase<uint16_t>::CalcStringRectImpl (0x0290afe0) results when pure
-// (ScalableFont, no side-effecting TagProcessor callbacks invoked, len <= 128).
+// Caches TextWriterBase<uint16_t>::CalcStringRect (0x0290ad70, entry_flags bit0=1) and
+// CalcStringRectImpl (0x0290afe0, entry_flags bit0=0) results when pure (ScalableFont,
+// no side-effecting TagProcessor callbacks invoked, len <= 256; '\n' 0x0a allowed!).
 typedef struct FontCalcRectEntry {
     uint32_t seq;
     uint32_t epoch;
@@ -335,16 +350,20 @@ typedef struct FontCalcRectEntry {
     uint32_t char_space_bits;
     uint32_t line_space_bits;
     uint32_t margin_bits;
-    uint32_t tp_orig_sy_bits; // [tp + 0x30] when flag62 != 0 && LayoutTP::AcquireNextLine, else 0
+    uint32_t tp_orig_sy_bits; // [tp + 0x30] when LayoutTP/DialogTP AcquireNextLine, else 0
+    uint32_t dialog_lh_bits;  // [*(0x042f4d60)+0x1c] when tp_line_kind == 2, else 0
+    uint32_t dialog_sub_lf;   // packed subfont linefeeds/flags when tp_line_kind == 2, else 0
     uint32_t len;
     uint32_t flags_pack;      // is_width_fixed | (flag61<<8) | (flag62<<16) | (flag63<<24)
     uint32_t font_pack;       // kern_en | (repl_flag<<8) | (fface<<16)
     uint32_t out_rect[4];
+    uint32_t out_cx_bits;     // final self->mCursorX when entry_flags bit1 is set
+    uint32_t out_cy_bits;     // final self->mCursorY when entry_flags bit1 is set
     uint32_t consumed_bytes;
     uint8_t  ret_val;
     uint8_t  alt_mode;        // [font + 0x2f]
-    uint8_t  tp_line_kind;    // 0 = unused/default(0x02905a30), 1 = LayoutTP(0x02b5a820)
-    uint8_t  _pad;
+    uint8_t  tp_line_kind;    // 0 = unused/default(0x02905a30), 1 = LayoutTP(0x02b5a820), 2 = DialogTP(0x01b1c560)
+    uint8_t  entry_flags;     // bit0 = is_whole (0x0290ad70), bit1 = wrote_cursor (0x0290afe0)
     uint16_t chars[FONTLL_CALC_RECT_MAX_CHARS];
 } FontCalcRectEntry;
 
@@ -418,6 +437,36 @@ static FontllEngineSlot *get_or_alloc_engine_locked(uint32_t eng) {
     return slot;
 }
 
+static void bump_global_font_epoch_locked(void) {
+    uint32_t ep = s_global_font_epoch;
+    __atomic_store_n(&s_global_font_epoch, ep + 1u, __ATOMIC_RELEASE);
+    uint32_t next_ep = ep + 2u;
+    if (next_ep < 2u) {
+        // Wrapped around 2^32: clear epoch tags while global epoch is odd
+        for (uint32_t i = 0u; i < FONTLL_BMP_MAX_FONTS; i++) s_bmp_tables[i].epoch = 0u;
+        memset(s_bmp_hash, 0, sizeof(s_bmp_hash));
+        for (uint32_t i = 0u; i < FONTLL_GLYPH_CACHE_SIZE; i++) s_glyph_cache[i].epoch = 0u;
+        for (uint32_t i = 0u; i < FONTLL_KERN_CACHE_SIZE; i++) s_kern_cache[i].epoch = 0u;
+        for (uint32_t i = 0u; i < FONTLL_TC_FMAP_SIZE; i++) s_tc_fmap[i].epoch = 0u;
+        for (uint32_t i = 0u; i < FONTLL_TC_KERN_SIZE; i++) s_tc_kern_cache[i].epoch = 0u;
+        for (uint32_t i = 0u; i < FONTLL_CALC_RECT_SIZE; i++) {
+            s_calc_rect_cache[i].epoch = 0u;
+            s_calc_rect_tags[i] = 0u;
+        }
+        next_ep = 2u;
+    }
+    __atomic_store_n(&s_global_font_epoch, next_ep, __ATOMIC_RELEASE);
+}
+
+// Atomically advances s_global_font_epoch (EVEN -> ODD -> EVEN under fontll_lock(),
+// ZERO lwarx/stwcx.) so UpdateTextureCache / CompleteTextureCache invalidate
+// fontll_hle & TextBox print memoization caches cleanly across all cores.
+void fontll_hle_bump_epoch(void) {
+    fontll_lock();
+    bump_global_font_epoch_locked();
+    fontll_unlock();
+}
+
 static void invalidate_engine_and_epoch(uint32_t eng, bool bump_epoch) {
     fontll_lock();
     FontllEngineSlot *slot = find_engine_locked(eng);
@@ -430,24 +479,7 @@ static void invalidate_engine_and_epoch(uint32_t eng, bool bump_epoch) {
         seq_end_write(&slot->seq, s);
     }
     if (bump_epoch) {
-        uint32_t ep = s_global_font_epoch;
-        __atomic_store_n(&s_global_font_epoch, ep + 1u, __ATOMIC_RELEASE);
-        uint32_t next_ep = ep + 2u;
-        if (next_ep < 2u) {
-            // Wrapped around 2^32: clear epoch tags while global epoch is odd
-            for (uint32_t i = 0u; i < FONTLL_BMP_MAX_FONTS; i++) s_bmp_tables[i].epoch = 0u;
-            memset(s_bmp_hash, 0, sizeof(s_bmp_hash));
-            for (uint32_t i = 0u; i < FONTLL_GLYPH_CACHE_SIZE; i++) s_glyph_cache[i].epoch = 0u;
-            for (uint32_t i = 0u; i < FONTLL_KERN_CACHE_SIZE; i++) s_kern_cache[i].epoch = 0u;
-            for (uint32_t i = 0u; i < FONTLL_TC_FMAP_SIZE; i++) s_tc_fmap[i].epoch = 0u;
-            for (uint32_t i = 0u; i < FONTLL_TC_KERN_SIZE; i++) s_tc_kern_cache[i].epoch = 0u;
-            for (uint32_t i = 0u; i < FONTLL_CALC_RECT_SIZE; i++) {
-                s_calc_rect_cache[i].epoch = 0u;
-                s_calc_rect_tags[i] = 0u;
-            }
-            next_ep = 2u;
-        }
-        __atomic_store_n(&s_global_font_epoch, next_ep, __ATOMIC_RELEASE);
+        bump_global_font_epoch_locked();
     }
     fontll_unlock();
 }
@@ -2362,12 +2394,13 @@ static inline bool font_is_noop_tp_fn(uint64_t va) {
 }
 
 // Computes 64-bit FNV-1a over UTF-16 code units + key state.
-// Returns 0ull immediately if ANY code unit in str[0..len-1] is <= 0x1fu
-// (control/tag chars that invoke TagProcessor::CalculateRect in 0x0290afe0).
+// Allows '\n' (0x0a: pure deterministic line break when TagProcessor is verified pure),
+// while returning 0ull immediately on any OTHER control/tag char <= 0x1fu (0x0e/0x0f MSBT tags, etc.).
 static inline uint64_t font_fnv1a_utf16_no_ctrl(const uint8_t *m, uint32_t str_ga, uint32_t len,
                                                 uint32_t font_va, uint32_t scale_x_bits,
                                                 uint32_t scale_y_bits, uint32_t cursor_y_bits,
-                                                uint32_t flags_pack, uint32_t tp_orig_sy_bits) {
+                                                uint32_t flags_pack, uint32_t tp_orig_sy_bits,
+                                                uint32_t extra_pack, bool *out_has_newline) {
     uint64_t h = 0xcbf29ce484222325ull;
     h ^= (uint64_t)font_va;         h *= 0x100000001b3ull;
     h ^= (uint64_t)scale_x_bits;    h *= 0x100000001b3ull;
@@ -2375,18 +2408,24 @@ static inline uint64_t font_fnv1a_utf16_no_ctrl(const uint8_t *m, uint32_t str_g
     h ^= (uint64_t)cursor_y_bits;   h *= 0x100000001b3ull;
     h ^= (uint64_t)flags_pack;      h *= 0x100000001b3ull;
     h ^= (uint64_t)tp_orig_sy_bits; h *= 0x100000001b3ull;
+    h ^= (uint64_t)extra_pack;      h *= 0x100000001b3ull;
     h ^= (uint64_t)len;             h *= 0x100000001b3ull;
+    bool has_nl = false;
     const uint8_t *p = m + str_ga;
     for (uint32_t i = 0u; i < len; i++) {
         uint32_t b0 = (uint32_t)p[i * 2u];
         uint32_t b1 = (uint32_t)p[i * 2u + 1u];
         uint32_t ch = b0 | (b1 << 8);
         if (__builtin_expect(ch <= 0x1fu, 0)) {
-            return 0ull;
+            if (ch != 0x0au) {
+                return 0ull;
+            }
+            has_nl = true;
         }
         h ^= (uint64_t)ch;
         h *= 0x100000001b3ull;
     }
+    *out_has_newline = has_nl;
     return (h == 0ull) ? 1ull : h;
 }
 
@@ -2403,6 +2442,8 @@ static inline uint32_t calc_rect_set_idx(uint32_t tag32) {
 typedef struct FontCalcRectKey {
     bool     can_memo;
     bool     tp_begin_is_dialog;
+    bool     is_whole;
+    bool     has_newline;
     uint32_t snap_epoch;
     uint64_t memo_hash;
     uint32_t memo_tag32;
@@ -2423,6 +2464,8 @@ typedef struct FontCalcRectKey {
     uint32_t line_space_bits;
     uint32_t margin_bits;
     uint32_t tp_orig_sy_bits;
+    uint32_t dialog_lh_bits;
+    uint32_t dialog_sub_lf;
     uint32_t len;
     uint32_t flags_pack;
     uint32_t font_pack;
@@ -2432,10 +2475,12 @@ typedef struct FontCalcRectKey {
 
 static inline void calc_rect_prepare_key(const uint8_t *m, uint32_t self,
                                          bool override_cursor_y, uint32_t forced_cursor_y_bits,
-                                         uint64_t str_start, int32_t len,
+                                         uint64_t str_start, int32_t len, bool is_whole,
                                          FontCalcRectKey *k) {
     k->can_memo           = false;
     k->tp_begin_is_dialog = false;
+    k->is_whole           = is_whole;
+    k->has_newline        = false;
     if (len < 0 || (uint32_t)len > FONTLL_CALC_RECT_MAX_CHARS) {
         return;
     }
@@ -2476,22 +2521,67 @@ static inline void calc_rect_prepare_key(const uint8_t *m, uint32_t self,
     uint8_t flag62         = m_ld8(m, self + 0x62u);
     uint8_t flag63         = m_ld8(m, self + 0x63u);
 
+    uint32_t f32 = (uint32_t)font_va;
+    uint64_t fn_tp_cr = m_ld64(m, (uint32_t)tp_vt + 0x20u);
+    bool nl_cr_pure = (fn_tp_cr == ADDR_TP_BASE_CALC_RECT) ||
+                      (fn_tp_cr == ADDR_TP_LAYOUT_CALC_RECT &&
+                       m_ld64(m, (uint32_t)tp_vt + 0xc8u) == ADDR_TP_LAYOUT_CALC_RECT_IMPL);
+
     uint8_t  tp_line_kind    = 0u;
     uint32_t tp_orig_sy_bits = 0u;
-    if (flag62 != 0u) {
-        uint64_t fn_font_lf = m_ld64(m, (uint32_t)font_vt + 0x58u);
-        uint64_t fn_tp_line = m_ld64(m, (uint32_t)tp_vt + 0x28u);
-        if (fn_font_lf != ADDR_FONT_GET_LINE_FEED) {
-            return;
-        }
+    uint32_t dialog_lh_bits  = 0u;
+    uint32_t dialog_sub_lf   = 0u;
+    bool     tp_line_ok      = false;
+
+    uint64_t fn_font_lf = m_ld64(m, (uint32_t)font_vt + 0x58u);
+    uint64_t fn_tp_line = m_ld64(m, (uint32_t)tp_vt + 0x28u);
+    if (fn_font_lf == ADDR_FONT_GET_LINE_FEED) {
         if (fn_tp_line == ADDR_TP_DEFAULT_ACQUIRE_NEXT_LINE) {
             tp_line_kind = 0u;
+            tp_line_ok   = true;
         } else if (fn_tp_line == ADDR_TP_LAYOUT_ACQUIRE_NEXT_LINE) {
             tp_line_kind    = 1u;
             tp_orig_sy_bits = m_ld32(m, (uint32_t)tp_va + 0x30u);
-        } else {
-            return;
+            tp_line_ok      = true;
         }
+#ifndef FONTLL_HLE_STANDALONE
+        else if (fn_tp_line == ADDR_TP_DIALOG_ACQUIRE_NEXT_LINE) {
+            uint32_t p_mgr_slot = m_ld32(m, 0x042d0f28u);
+            uint32_t p_guard    = m_ld32(m, 0x042f48b8u);
+            uint32_t p_cfg      = m_ld32(m, 0x042f4d60u);
+            if (p_mgr_slot >= 0x03200000u && p_guard >= 0x03200000u &&
+                p_cfg >= 0x03200000u && (m_ld8(m, p_guard) & 1u) != 0u) {
+                uint32_t mgr = m_ld32(m, p_mgr_slot);
+                if (mgr >= 0x03200000u) {
+                    uint32_t x21 = mgr + 0x7658u;
+                    uint32_t f0  = m_ld32(m, x21 + 0x00u);
+                    uint32_t f8  = m_ld32(m, x21 + 0x08u);
+                    uint32_t f18 = m_ld32(m, x21 + 0x18u);
+                    uint32_t f20 = m_ld32(m, x21 + 0x20u);
+                    if (f0 >= 0x03200000u && f8 >= 0x03200000u &&
+                        f18 >= 0x03200000u && f20 >= 0x03200000u &&
+                        m_ld64(m, m_ld32(m, f0) + 0x58u) == ADDR_FONT_GET_LINE_FEED &&
+                        m_ld64(m, m_ld32(m, f20) + 0x58u) == ADDR_FONT_GET_LINE_FEED) {
+                        uint32_t lf0     = m_ld32(m, f0 + 0x28u);
+                        uint32_t lf20    = m_ld32(m, f20 + 0x28u);
+                        uint32_t is_dbl  = (f32 == f8 || f32 == f18) ? 1u : 0u;
+                        uint32_t f_match = ((f32 == f0 || f32 == f8) ? 1u : 0u) |
+                                           ((f32 == f20 || f32 == f18) ? 2u : 0u);
+                        tp_line_kind    = 2u;
+                        tp_orig_sy_bits = m_ld32(m, (uint32_t)tp_va + 0x30u);
+                        dialog_lh_bits  = m_ld32(m, p_cfg + 0x1cu);
+                        dialog_sub_lf   = (lf0 & 0x3fffu) | ((lf20 & 0x3fffu) << 14) |
+                                          (is_dbl << 28) | (f_match << 29);
+                        tp_line_ok      = true;
+                    }
+                }
+            }
+        }
+#endif
+    }
+
+    if (flag62 != 0u && !tp_line_ok) {
+        return;
     }
 
     uint32_t snap_epoch = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
@@ -2499,24 +2589,36 @@ static inline void calc_rect_prepare_key(const uint8_t *m, uint32_t self,
         return;
     }
 
-    uint32_t f32           = (uint32_t)font_va;
-    uint32_t scale_x_bits  = m_ld32(m, self + 0x0cu);
-    uint32_t scale_y_bits  = m_ld32(m, self + 0x10u);
-    uint32_t cursor_y_bits = override_cursor_y ? forced_cursor_y_bits : m_ld32(m, self + 0x18u);
-    uint32_t flags_pack    = (uint32_t)is_width_fixed | ((uint32_t)flag61 << 8) |
-                             ((uint32_t)flag62 << 16) | ((uint32_t)flag63 << 24);
+    uint32_t scale_x_bits     = m_ld32(m, self + 0x0cu);
+    uint32_t scale_y_bits     = m_ld32(m, self + 0x10u);
+    uint32_t cursor_y_bits    = override_cursor_y ? forced_cursor_y_bits : m_ld32(m, self + 0x18u);
+    uint32_t width_limit_bits = m_ld32(m, self + 0x3cu);
+    uint32_t flags_pack       = (uint32_t)is_width_fixed | ((uint32_t)flag61 << 8) |
+                                ((uint32_t)flag62 << 16) | ((uint32_t)flag63 << 24);
+    uint32_t extra_pack       = (is_whole ? 1u : 0u) ^ ((uint32_t)tp_line_kind << 1) ^
+                                dialog_lh_bits ^ dialog_sub_lf;
 
-    // Single pass over str[0..len-1]: computes FNV-1a AND rejects any control char (<= 0x1f)!
+    // Single pass over str[0..len-1]: computes FNV-1a, allows '\n' (0x0a), rejects other <= 0x1f!
+    bool has_nl = false;
     uint64_t memo_hash = font_fnv1a_utf16_no_ctrl(m, (uint32_t)str_start, (uint32_t)len,
                                                   f32, scale_x_bits, scale_y_bits,
-                                                  cursor_y_bits, flags_pack, tp_orig_sy_bits);
+                                                  cursor_y_bits, flags_pack, tp_orig_sy_bits,
+                                                  extra_pack, &has_nl);
     if (memo_hash == 0ull) {
+        return;
+    }
+
+    // If '\n' is present or width-limit wrapping can synthesize '\n', require pure 0x0a path.
+    if ((has_nl || u32_to_f32(width_limit_bits) < u32_to_f32(0x7f7fffffu)) &&
+        (!nl_cr_pure || !tp_line_ok)) {
         return;
     }
 
     uint32_t tag32 = calc_rect_fold_tag32(memo_hash);
     k->can_memo           = true;
     k->tp_begin_is_dialog = tp_begin_dialog;
+    k->is_whole           = is_whole;
+    k->has_newline        = has_nl;
     k->snap_epoch         = snap_epoch;
     k->memo_hash          = memo_hash;
     k->memo_tag32         = tag32;
@@ -2533,11 +2635,13 @@ static inline void calc_rect_prepare_key(const uint8_t *m, uint32_t self,
     k->scale_y_bits       = scale_y_bits;
     k->cursor_y_bits      = cursor_y_bits;
     k->fixed_w_bits       = m_ld32(m, self + 0x20u);
-    k->width_limit_bits   = m_ld32(m, self + 0x3cu);
+    k->width_limit_bits   = width_limit_bits;
     k->char_space_bits    = m_ld32(m, self + 0x40u);
     k->line_space_bits    = m_ld32(m, self + 0x44u);
     k->margin_bits        = m_ld32(m, self + 0x48u);
     k->tp_orig_sy_bits    = tp_orig_sy_bits;
+    k->dialog_lh_bits     = dialog_lh_bits;
+    k->dialog_sub_lf      = dialog_sub_lf;
     k->len                = (uint32_t)len;
     k->flags_pack         = flags_pack;
     k->font_pack          = (uint32_t)m_ld8(m, f32 + 0x08u) |
@@ -2546,15 +2650,19 @@ static inline void calc_rect_prepare_key(const uint8_t *m, uint32_t self,
     k->tp_line_kind       = tp_line_kind;
 }
 
-// 32-set x 2-way lock-free seqlocked memo lookup (pure 32-bit atomics, PPC32-safe!)
+// 128-set x 2-way lock-free seqlocked memo lookup (pure 32-bit atomics, PPC32-safe!)
 static inline bool calc_rect_memo_lookup(const uint8_t *m, const FontCalcRectKey *k,
                                          uint64_t str_start,
                                          uint32_t out_rect_bits[4],
                                          uint32_t *out_consumed,
-                                         uint8_t *out_ret) {
+                                         uint8_t *out_ret,
+                                         uint32_t *out_cx_bits,
+                                         uint32_t *out_cy_bits,
+                                         uint8_t *out_entry_flags) {
     uint32_t base      = k->set_idx << 1;
     uint32_t tag32     = k->memo_tag32;
     uint32_t str_bytes = k->len << 1;
+    uint8_t  want_whole = k->is_whole ? 1u : 0u;
     for (uint32_t way = 0u; way < FONTLL_CALC_RECT_WAYS; way++) {
         uint32_t slot = base + way;
         if (__atomic_load_n(&s_calc_rect_tags[slot], __ATOMIC_RELAXED) != tag32) {
@@ -2564,6 +2672,7 @@ static inline bool calc_rect_memo_lookup(const uint8_t *m, const FontCalcRectKey
         uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         if ((s1 & 1u) != 0u) continue;
         if (e->epoch == k->snap_epoch &&
+            (e->entry_flags & 1u) == want_whole &&
             e->fnv1a == k->memo_hash &&
             e->font_va == k->font_va &&
             e->tc_va == k->f_tc &&
@@ -2581,6 +2690,8 @@ static inline bool calc_rect_memo_lookup(const uint8_t *m, const FontCalcRectKey
             e->line_space_bits == k->line_space_bits &&
             e->margin_bits == k->margin_bits &&
             e->tp_orig_sy_bits == k->tp_orig_sy_bits &&
+            e->dialog_lh_bits == k->dialog_lh_bits &&
+            e->dialog_sub_lf == k->dialog_sub_lf &&
             e->tp_line_kind == k->tp_line_kind &&
             e->len == k->len &&
             e->flags_pack == k->flags_pack &&
@@ -2588,8 +2699,10 @@ static inline bool calc_rect_memo_lookup(const uint8_t *m, const FontCalcRectKey
             (str_bytes == 0u || memcmp(e->chars, m + (uint32_t)str_start, str_bytes) == 0)) {
             uint32_t r0 = e->out_rect[0], r1 = e->out_rect[1];
             uint32_t r2 = e->out_rect[2], r3 = e->out_rect[3];
+            uint32_t cx = e->out_cx_bits, cy = e->out_cy_bits;
             uint32_t consumed = e->consumed_bytes;
             uint8_t  rv       = e->ret_val;
+            uint8_t  ef       = e->entry_flags;
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             uint32_t s2  = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
             uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
@@ -2600,6 +2713,9 @@ static inline bool calc_rect_memo_lookup(const uint8_t *m, const FontCalcRectKey
                 out_rect_bits[3] = r3;
                 *out_consumed    = consumed;
                 *out_ret         = rv;
+                if (out_cx_bits) *out_cx_bits = cx;
+                if (out_cy_bits) *out_cy_bits = cy;
+                if (out_entry_flags) *out_entry_flags = ef;
                 return true;
             }
         }
@@ -2610,7 +2726,8 @@ static inline bool calc_rect_memo_lookup(const uint8_t *m, const FontCalcRectKey
 static void calc_rect_memo_store(const uint8_t *m, const FontCalcRectKey *k,
                                  uint64_t str_start, uint32_t consumed,
                                  uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
-                                 uint8_t ret) {
+                                 uint8_t ret, uint32_t cx_bits, uint32_t cy_bits,
+                                 uint8_t entry_flags) {
     uint32_t str_bytes = k->len << 1;
     uint32_t set       = k->set_idx;
     uint32_t base      = set << 1;
@@ -2654,6 +2771,8 @@ static void calc_rect_memo_store(const uint8_t *m, const FontCalcRectKey *k,
         e->line_space_bits  = k->line_space_bits;
         e->margin_bits      = k->margin_bits;
         e->tp_orig_sy_bits  = k->tp_orig_sy_bits;
+        e->dialog_lh_bits   = k->dialog_lh_bits;
+        e->dialog_sub_lf    = k->dialog_sub_lf;
         e->len              = k->len;
         e->flags_pack       = k->flags_pack;
         e->font_pack        = k->font_pack;
@@ -2661,10 +2780,13 @@ static void calc_rect_memo_store(const uint8_t *m, const FontCalcRectKey *k,
         e->out_rect[1]      = r1;
         e->out_rect[2]      = r2;
         e->out_rect[3]      = r3;
+        e->out_cx_bits      = cx_bits;
+        e->out_cy_bits      = cy_bits;
         e->consumed_bytes   = consumed;
         e->ret_val          = ret;
         e->alt_mode         = k->f_alt_mode;
         e->tp_line_kind     = k->tp_line_kind;
+        e->entry_flags      = entry_flags;
         if (str_bytes != 0u) {
             memcpy(e->chars, m + (uint32_t)str_start, str_bytes);
         }
@@ -2704,6 +2826,7 @@ static inline int32_t calc_rect_get_kern(Cpu *c, uint64_t font_va, uint32_t c1, 
 }
 
 static inline float calc_rect_acquire_next_line(Cpu *c, uint32_t self, uint64_t tp_va,
+                                                bool dialog_tp_pure,
                                                 bool *custom_tp_called) {
     const uint8_t *m = c->mem;
     uint64_t tp_vtbl = m_ld64(m, (uint32_t)tp_va);
@@ -2742,7 +2865,9 @@ static inline float calc_rect_acquire_next_line(Cpu *c, uint32_t self, uint64_t 
         float lh = lf_f * sy;
         return m_ldf32(m, self + 0x44u) + lh;
     }
-    *custom_tp_called = true;
+    if (!(fn == ADDR_TP_DIALOG_ACQUIRE_NEXT_LINE && dialog_tp_pure)) {
+        *custom_tp_called = true;
+    }
     c->x[0] = tp_va;
     c->x[1] = (uint64_t)self;
     font_call_guest(c, fn, 0x0290b5c4ull);
@@ -2774,36 +2899,48 @@ static inline uint32_t calc_rect_read_next_char(Cpu *c, uint32_t reader_va,
 }
 
 // Internal direct C entry for TextWriterBase<uint16_t>::CalcStringRectImpl (0x0290afe0).
-// If pre_key != NULL, the caller (hle_0290ad70) already computed the memo key and verified a miss.
+// If caller_owns_whole_cache is true, hle_0290ad70 caches the whole multi-line rect itself so
+// we avoid inserting duplicate per-line entries while still reporting line purity via *out_pure.
 static uint32_t calc_string_rect_impl_core(Cpu *c, uint32_t self, uint32_t out_rect,
                                            uint32_t pstr_va, int32_t len,
-                                           const FontCalcRectKey *pre_key) {
-    uint8_t *m        = c->mem;
+                                           bool caller_owns_whole_cache,
+                                           bool caller_dialog_tp_pure,
+                                           bool *out_pure) {
+    uint8_t *m         = c->mem;
     uint64_t str_start = m_ld64(m, pstr_va);
     uint64_t str_end   = str_start + ((uint64_t)(int64_t)len << 1);
 
     FontCalcRectKey local_key;
-    const FontCalcRectKey *key = pre_key;
-    if (!key) {
-        calc_rect_prepare_key(m, self, false, 0u, str_start, len, &local_key);
-        key = &local_key;
-        if (__builtin_expect(key->can_memo, 1)) {
+    local_key.can_memo     = false;
+    local_key.tp_line_kind = 0u;
+    if (!caller_owns_whole_cache) {
+        calc_rect_prepare_key(m, self, false, 0u, str_start, len, false, &local_key);
+        if (__builtin_expect(local_key.can_memo, 1)) {
             uint32_t hr[4];
-            uint32_t hcons = 0u;
-            uint8_t  hret  = 0u;
-            if (calc_rect_memo_lookup(m, key, str_start, hr, &hcons, &hret)) {
-                if (key->tp_begin_is_dialog) {
-                    m_st32(m, key->tp_va + 0x74u, 100u);
+            uint32_t hcons = 0u, hcx = 0u, hcy = 0u;
+            uint8_t  hret  = 0u, hfl = 0u;
+            if (calc_rect_memo_lookup(m, &local_key, str_start, hr, &hcons, &hret,
+                                      &hcx, &hcy, &hfl)) {
+                if (local_key.tp_begin_is_dialog) {
+                    m_st32(m, local_key.tp_va + 0x74u, 100u);
                 }
                 m_st32(m, out_rect + 0x00u, hr[0]);
                 m_st32(m, out_rect + 0x04u, hr[1]);
                 m_st32(m, out_rect + 0x08u, hr[2]);
                 m_st32(m, out_rect + 0x0cu, hr[3]);
+                if ((hfl & 2u) != 0u) {
+                    m_st32(m, self + 0x14u, hcx);
+                    m_st32(m, self + 0x18u, hcy);
+                }
                 m_st64(m, pstr_va, str_start + (uint64_t)hcons);
+                if (out_pure) *out_pure = true;
                 return (uint32_t)(hret & 1u);
             }
         }
     }
+    const bool dialog_tp_pure = caller_owns_whole_cache
+                                    ? caller_dialog_tp_pure
+                                    : (local_key.can_memo && local_key.tp_line_kind == 2u);
 
     uint8_t  is_width_fixed   = m_ld8(m, self + 0x38u);
     uint8_t  flag63           = m_ld8(m, self + 0x63u);
@@ -2892,6 +3029,7 @@ static uint32_t calc_string_rect_impl_core(Cpu *c, uint32_t self, uint32_t out_r
     // Call TagProcessor::BeginCalculateRect (inline GameDialogTP 0x01b1c8c0 & skip known no-op ret)
     bool tp_side_effect = false;
     bool all_stable     = true;
+    bool wrote_cursor   = false;
     if (fn_tp_begin == ADDR_TP_DIALOG_BEGIN_CALC_RECT) {
         m_st32(m, (uint32_t)tp_va + 0x74u, 100u);
     } else if (!font_is_noop_tp_fn(fn_tp_begin)) {
@@ -2981,23 +3119,74 @@ static uint32_t calc_string_rect_impl_core(Cpu *c, uint32_t self, uint32_t out_r
                     }
                 }
 
-                // L_290b478: invoke TagProcessor::CalcRect
-                tp_side_effect = true;
+                // L_290b478: invoke TagProcessor::CalcRect (inline pure '\n' 0x0a fast-path!)
                 cur_x = s12;
                 uint64_t tp_cur = m_ld64(m, self + 0x58u);
-                uint64_t fn_cr  = m_ld64(m, (uint32_t)m_ld64(m, (uint32_t)tp_cur) + 0x20u);
-                c->x[0] = tp_cur;
-                c->x[1] = (uint64_t)tag_r_va;
-                c->x[2] = (uint64_t)ctx_va;
-                c->x[3] = (uint64_t)code;
-                font_call_guest(c, fn_cr, 0x0290b498ull);
-                uint32_t op = (uint32_t)c->x[0];
+                uint64_t tp_cvt = m_ld64(m, (uint32_t)tp_cur);
+                uint64_t fn_cr  = m_ld64(m, (uint32_t)tp_cvt + 0x20u);
+                uint32_t op;
+                if (code == 0x0au &&
+                    (fn_cr == ADDR_TP_BASE_CALC_RECT ||
+                     (fn_cr == ADDR_TP_LAYOUT_CALC_RECT &&
+                      m_ld64(m, (uint32_t)tp_cvt + 0xc8u) == ADDR_TP_LAYOUT_CALC_RECT_IMPL))) {
+                    // Exact inlined 0x02905870 (w3 == 0x0a): zero guest dispatch on '\n' & keeps tp_side_effect=false!
+                    uint32_t tr_r_bits  = m_ld32(m, self + 0x14u);
+                    uint32_t tr_t_bits  = m_ld32(m, self + 0x18u);
+                    uint32_t xorig_bits = m_ld32(m, ctx_va + 0x18u);
+                    float lh = calc_rect_acquire_next_line(c, self, tp_cur, dialog_tp_pure,
+                                                           &tp_side_effect);
+                    float new_cy = u32_to_f32(tr_t_bits) + lh;
+                    m_st32(m, self + 0x14u, xorig_bits);
+                    m_stf32(m, self + 0x18u, new_cy);
+                    wrote_cursor = true;
+
+                    float tr_l = u32_to_f32(xorig_bits);
+                    float tr_t = u32_to_f32(tr_t_bits);
+                    float tr_r = u32_to_f32(tr_r_bits);
+                    float tr_b = new_cy;
+                    if (m_ld8(m, self + 0x62u) == 0u) {
+                        uint64_t fva2 = m_ld64(m, self + 0x28u);
+                        uint64_t fvt2 = m_ld64(m, (uint32_t)fva2);
+                        uint64_t fnh2 = m_ld64(m, (uint32_t)fvt2 + 0x28u);
+                        int32_t h2;
+                        if (__builtin_expect(fnh2 == 0x029047b0ull, 1)) {
+                            h2 = (int32_t)m_ld32(m, (uint32_t)fva2 + 0x1cu);
+                        } else {
+                            tp_side_effect = true;
+                            c->x[0] = fva2;
+                            font_call_guest(c, fnh2, 0x029022d0ull);
+                            h2 = (int32_t)(uint32_t)c->x[0];
+                        }
+                        float fh2 = m_ldf32(m, self + 0x10u) * (float)h2;
+                        tr_b = fh2 + tr_b; // exact 0x02905944: fadd s0, s0, s1
+                    }
+                    float dx_n = tr_r - tr_l;
+                    float nl_l = (dx_n >= 0.0f) ? tr_l : tr_r;
+                    float nl_r = (dx_n >= 0.0f) ? tr_r : tr_l;
+                    float dy_n = tr_b - tr_t;
+                    float nl_t = (dy_n >= 0.0f) ? tr_t : tr_b;
+                    float nl_b = (dy_n >= 0.0f) ? tr_b : tr_t;
+                    m_stf32(m, tag_r_va + 0x00u, nl_l);
+                    m_stf32(m, tag_r_va + 0x04u, nl_t);
+                    m_stf32(m, tag_r_va + 0x08u, nl_r);
+                    m_stf32(m, tag_r_va + 0x0cu, nl_b);
+                    op = 3u;
+                } else {
+                    tp_side_effect = true;
+                    c->x[0] = tp_cur;
+                    c->x[1] = (uint64_t)tag_r_va;
+                    c->x[2] = (uint64_t)ctx_va;
+                    c->x[3] = (uint64_t)code;
+                    font_call_guest(c, fn_cr, 0x0290b498ull);
+                    op = (uint32_t)c->x[0];
+                }
 
                 if (code == 0x0au && m_ld8(m, self + 0x62u) != 0u) {
                     float cy = m_ldf32(m, self + 0x18u);
                     float rb = m_ldf32(m, out_rect + 0x0cu);
                     if (cy < rb) {
                         m_stf32(m, self + 0x18u, rb);
+                        wrote_cursor = true;
                     }
                 }
 
@@ -3038,6 +3227,7 @@ static uint32_t calc_string_rect_impl_core(Cpu *c, uint32_t self, uint32_t out_r
                     // Operation_EndDraw: advance *pStr_inout by len*2 and return 0 without EndCalculateRect
                     uint64_t orig_p = m_ld64(m, pstr_va);
                     m_st64(m, pstr_va, orig_p + ((uint64_t)(int64_t)len << 1));
+                    if (out_pure) *out_pure = false;
                     c->sp = saved_sp;
                     return 0u;
                 } else {
@@ -3106,7 +3296,8 @@ static uint32_t calc_string_rect_impl_core(Cpu *c, uint32_t self, uint32_t out_r
                             m_stf32(m, out_rect + 0x04u, rect_t);
                         }
                         uint64_t tp_cur = m_ld64(m, self + 0x58u);
-                        float lh  = calc_rect_acquire_next_line(c, self, tp_cur, &tp_side_effect);
+                        float lh  = calc_rect_acquire_next_line(c, self, tp_cur, dialog_tp_pure,
+                                                                &tp_side_effect);
                         float bot = cy + lh;
                         if (rect_b < bot) {
                             rect_b = bot;
@@ -3162,13 +3353,18 @@ L_finish:;
     }
 
     uint32_t ret = was_wrapped & 1u;
+    bool line_pure = (!tp_side_effect && all_stable && reader_ptr >= str_start);
+    if (out_pure) *out_pure = line_pure;
 
     // Populate 64-entry (32x2-way) memoization cache ONLY when 100% pure (no tag side effects)
-    if (key->can_memo && !tp_side_effect && all_stable && reader_ptr >= str_start) {
+    if (!caller_owns_whole_cache && local_key.can_memo && line_pure) {
         uint32_t consumed = (uint32_t)(reader_ptr - str_start);
         uint32_t r0 = f32_to_u32(rect_l), r1 = f32_to_u32(rect_t);
         uint32_t r2 = f32_to_u32(rect_r), r3 = f32_to_u32(rect_b);
-        calc_rect_memo_store(m, key, str_start, consumed, r0, r1, r2, r3, (uint8_t)ret);
+        uint32_t cx_bits = wrote_cursor ? m_ld32(m, self + 0x14u) : 0u;
+        uint32_t cy_bits = wrote_cursor ? m_ld32(m, self + 0x18u) : 0u;
+        calc_rect_memo_store(m, &local_key, str_start, consumed, r0, r1, r2, r3,
+                             (uint8_t)ret, cx_bits, cy_bits, wrote_cursor ? 2u : 0u);
     }
 
     (void)cur_x;
@@ -3179,7 +3375,7 @@ L_finish:;
 void hle_font_calc_string_rect_impl(Cpu *c) {
     uint32_t ret = calc_string_rect_impl_core(
         c, (uint32_t)c->x[0], (uint32_t)c->x[1], (uint32_t)c->x[2],
-        (int32_t)(uint32_t)c->x[3], NULL);
+        (int32_t)(uint32_t)c->x[3], false, false, NULL);
     c->x[0] = (uint64_t)ret;
 }
 
@@ -3244,41 +3440,29 @@ void hle_0290ad70(Cpu *c) {
         did_begin_whole = true;
     }
 
-    // Zero-copy fast path: probe 64-entry memo cache directly with cursor_y = 0.0f
-    // (avoids guest stack frame allocation, 0x68-byte tmp_writer copy, and rt_call!).
+    // Zero-copy fast path: probe 256-entry whole-string memo cache directly with cursor_y = 0.0f
+    // (handles both single-line AND multi-line '\n' dialogue strings in 1 zero-copy lookup!).
     if (__builtin_expect(did_begin_whole, 1)) {
-        calc_rect_prepare_key(m, self, true, 0u, str, len, &fast_key);
+        calc_rect_prepare_key(m, self, true, 0u, str, len, true, &fast_key);
         if (__builtin_expect(fast_key.can_memo, 1)) {
             uint32_t hr[4];
             uint32_t hcons = 0u;
             uint8_t  hret  = 0u;
-            if (calc_rect_memo_lookup(m, &fast_key, str, hr, &hcons, &hret)) {
-                int32_t rem = (int32_t)(uint32_t)((uint64_t)(str_end - (str + (uint64_t)hcons)) >> 1);
-                if (__builtin_expect(rem <= 0, 1)) {
-                    if (fast_key.tp_begin_is_dialog) {
-                        m_st32(m, fast_key.tp_va + 0x74u, 100u);
-                    }
-                    // Exact ARM64 fcmp + fcsel mi merge against initial (0, 0, 0, 0)
-                    float hl = u32_to_f32(hr[0]);
-                    float ht = u32_to_f32(hr[1]);
-                    float hr_f = u32_to_f32(hr[2]);
-                    float hb = u32_to_f32(hr[3]);
-                    float ol = (hl < 0.0f) ? hl : 0.0f;
-                    float ot = (ht < 0.0f) ? ht : 0.0f;
-                    float or_ = (0.0f < hr_f) ? hr_f : 0.0f;
-                    float ob = (0.0f < hb) ? hb : 0.0f;
-                    m_stf32(m, out_rect + 0x00u, ol);
-                    m_stf32(m, out_rect + 0x04u, ot);
-                    m_stf32(m, out_rect + 0x08u, or_);
-                    m_stf32(m, out_rect + 0x0cu, ob);
-                    calc_rect_end_whole(c, self, str, str_end);
-                    return;
+            if (calc_rect_memo_lookup(m, &fast_key, str, hr, &hcons, &hret, NULL, NULL, NULL)) {
+                if (fast_key.tp_begin_is_dialog) {
+                    m_st32(m, fast_key.tp_va + 0x74u, 100u);
                 }
+                m_st32(m, out_rect + 0x00u, hr[0]);
+                m_st32(m, out_rect + 0x04u, hr[1]);
+                m_st32(m, out_rect + 0x08u, hr[2]);
+                m_st32(m, out_rect + 0x0cu, hr[3]);
+                calc_rect_end_whole(c, self, str, str_end);
+                return;
             }
         }
     }
 
-    // Slow / miss / multi-line / tagged path: exact AArch64 0x0290ad70 frame semantics.
+    // Slow / miss / tagged path: exact AArch64 0x0290ad70 frame semantics.
     // Layout relative to sp_va (0x90 bytes, 16-byte aligned):
     //   +0x00: tmp_writer (0x68)
     //   +0x70: line_rect  (0x10)
@@ -3307,14 +3491,18 @@ void hle_0290ad70(Cpu *c) {
     // Zero tmp_writer.mCursorX (+0x14) and tmp_writer.mCursorY (+0x18) (0x0290adf8: stur xzr, [sp, #0x1c])
     m_st64(m, tmp_writer_va + 0x14u, 0ull);
 
-    int32_t  rem_len = len;
-    uint32_t iter    = 0u;
+    int32_t  rem_len          = len;
+    bool     whole_cache_able = (did_begin_whole && fast_key.can_memo);
+    bool     whole_pure       = whole_cache_able;
+    bool     dlg_tp_pure      = (whole_cache_able && fast_key.tp_line_kind == 2u);
     for (;;) {
         m_st64(m, line_rect_va + 0x00u, 0ull);
         m_st64(m, line_rect_va + 0x08u, 0ull);
 
-        const FontCalcRectKey *pre = (iter == 0u && did_begin_whole) ? &fast_key : NULL;
-        (void)calc_string_rect_impl_core(c, tmp_writer_va, line_rect_va, cur_str_va, rem_len, pre);
+        bool line_pure = false;
+        (void)calc_string_rect_impl_core(c, tmp_writer_va, line_rect_va, cur_str_va, rem_len,
+                                         whole_cache_able, dlg_tp_pure, &line_pure);
+        whole_pure = whole_pure && line_pure;
 
         // Exact ARM64 fcmp + fcsel mi merge into out_rect (0x0290ae14..0x0290ae68)
         float ll = m_ldf32(m, line_rect_va + 0x00u);
@@ -3335,10 +3523,16 @@ void hle_0290ad70(Cpu *c) {
 
         uint64_t cur_str = m_ld64(m, cur_str_va);
         rem_len = (int32_t)(uint32_t)((uint64_t)(str_end - cur_str) >> 1);
-        iter++;
         if (rem_len <= 0) {
             break;
         }
+    }
+
+    if (whole_pure) {
+        calc_rect_memo_store(m, &fast_key, str, (uint32_t)len << 1,
+                             m_ld32(m, out_rect + 0x00u), m_ld32(m, out_rect + 0x04u),
+                             m_ld32(m, out_rect + 0x08u), m_ld32(m, out_rect + 0x0cu),
+                             0u, 0u, 0u, 1u);
     }
 
     calc_rect_end_whole(c, self, str, str_end);

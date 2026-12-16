@@ -20,10 +20,7 @@ import struct
 import sys
 import zstandard
 
-DEFAULT_ROMFS = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/1"
-)
+DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
 
 BNTX_FMT_TYPE_NAMES = {
     0x02: ("R8", 1, 1, 1),

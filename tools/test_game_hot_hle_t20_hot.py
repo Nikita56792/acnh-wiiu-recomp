@@ -12,6 +12,7 @@ Unicorn runs the REAL unstubbed ARM64 machine code from ACNH v1.0.0 `main` NSO
 0x03200730, 0x02967c40). Asserts 0 RAM diffs, 0 ULP float diffs, exact
 callee-saved register preservation, and exact external call logs.
 """
+import os
 import ctypes
 import random
 import struct
@@ -38,10 +39,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -130,6 +128,14 @@ void test_set_guest_callback(GuestCallCb cb) {
     g_cb = cb;
 }
 
+static uint32_t g_font_epoch = 2u;
+static int      g_cur_core   = 1;
+
+void test_set_font_epoch(uint32_t e) { g_font_epoch = e; }
+void test_set_core(int core)         { g_cur_core = core; }
+uint32_t fontll_hle_get_epoch(void)  { return g_font_epoch; }
+int      wiiu_current_core(void)     { return g_cur_core; }
+
 void guest_call(Cpu *c, uint64_t addr) {
     if (g_cb) {
         g_cb(c, addr);
@@ -145,15 +151,19 @@ HLE_FN_NAMES = [
 ]
 
 
-def build_c_lib():
+def build_c_lib(memo_test=False):
     tmp = tempfile.TemporaryDirectory(prefix="t20_hot_test_")
     harness_c = Path(tmp.name) / "harness.c"
     harness_c.write_text(HARNESS_C)
-    so_path = Path(tmp.name) / "libt20hot.so"
+    so_path = Path(tmp.name) / ("libt20hot_memo.so" if memo_test else "libt20hot.so")
     cmd = [
         "cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
         "-Wno-unused-parameter", "-Wno-unused-function",
         "-DGAME_HOT_HLE_STANDALONE=1",
+    ]
+    if memo_test:
+        cmd.append("-DGAME_HOT_HLE_T20_MEMO_TEST=1")
+    cmd += [
         f"-I{ROOT / 'runtime' / 'include'}",
         str(harness_c),
         str(ROOT / "runtime" / "hle" / "game_hot_hle_t20_hot.c"),
@@ -163,6 +173,11 @@ def build_c_lib():
     subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(so_path))
     lib.test_set_guest_callback.argtypes = [GUEST_CALL_CB]
+    lib.test_set_font_epoch.argtypes = [ctypes.c_uint32]
+    lib.test_set_core.argtypes = [ctypes.c_int]
+    if memo_test:
+        lib.game_hot_hle_t20_reset_tb_memo.argtypes = []
+        lib.game_hot_hle_t20_reset_tb_memo.restype = None
     for fn_name in HLE_FN_NAMES:
         fn = getattr(lib, fn_name)
         fn.argtypes = [ctypes.POINTER(Cpu)]
@@ -836,6 +851,241 @@ def test_03201820(r: DualRunner):
     return count
 
 
+def test_wave_k_02b59150_memo_and_tags():
+    """Wave K: Verify 0x02b59150 TextBox memo 0x000e/0x000f pure-tag whitelist, payload invalidation,
+    unsafe/dynamic tag bypass, 64-entry 2-way set associativity, and TextScaleOn fast-reject."""
+    tmp, lib = build_c_lib(memo_test=True)
+    try:
+        mem = (ctypes.c_uint8 * ARENA_SIZE)()
+        mem_ptr = ctypes.addressof(mem)
+
+        def wr8(va, v):  mem[va] = v & 0xFF
+        def wr16(va, v): struct.pack_into("<H", mem, va, v & 0xFFFF)
+        def wr32(va, v): struct.pack_into("<I", mem, va, v & 0xFFFFFFFF)
+        def wr64(va, v): struct.pack_into("<Q", mem, va, v & 0xFFFFFFFFFFFFFFFF)
+        def wrf32(va, v): struct.pack_into("<f", mem, va, v)
+        def rdf32(va): return struct.unpack_from("<f", mem, va)[0]
+
+        def wr_u16s(va, units):
+            for idx, u in enumerate(units):
+                wr16(va + idx * 2, u)
+
+        def wr_cstr(va, b):
+            for idx, ch in enumerate(b):
+                mem[va + idx] = ch
+            mem[va + len(b)] = 0
+
+        # Global ScalableFont singleton hook checked by memo
+        wr64(0x04318b00, 0x029052c0)
+
+        tb_vt   = HEAP_BASE + 0x0000
+        font_va = HEAP_BASE + 0x0400
+        font_vt = HEAP_BASE + 0x0800
+        ctrl_va = HEAP_BASE + 0x0c00
+        ctrl_vt = HEAP_BASE + 0x1000
+        ext_va  = HEAP_BASE + 0x1400
+        str_va  = HEAP_BASE + 0x1800
+        tb_va   = HEAP_BASE + 0x2000
+
+        # Configure TextBox vtable (uses inlined 0x02b59240, memoized 0x02b59f70, 0x0293cdf0)
+        wr64(tb_vt + 0x128, 0x0293cdf0)
+        wr64(tb_vt + 0x148, 0x02b59f70)
+        wr64(tb_vt + 0x170, 0x02b59240)
+
+        # Configure ScalableFont vtable
+        wr64(font_va, font_vt)
+        wr64(font_vt + 0x28, 0x029047b0)
+        wr64(font_vt + 0x58, 0x02904810)
+        wr64(font_vt + 0x80, 0x029048e0)
+        wr64(font_vt + 0xb0, 0x02904d00)
+        wr64(font_vt + 0xb8, 0x02904d60)
+
+        # Configure LayoutTagProcessor vtable (all verified pure handlers)
+        def set_layout_tp_vtbl(is_dialog=False):
+            wr64(ctrl_va, ctrl_vt)
+            wr64(ctrl_vt + 0x20, 0x02b5a710)
+            wr64(ctrl_vt + 0x28, 0x01b1c560 if is_dialog else 0x02b5a820)
+            wr64(ctrl_vt + 0x40, 0x01b1c8c0 if is_dialog else 0x02905a40)
+            wr64(ctrl_vt + 0x48, 0x02905a50)
+            wr64(ctrl_vt + 0x60, 0x02b5a7d0)
+            wr64(ctrl_vt + 0x68, 0x02b5a810)
+            wr64(ctrl_vt + 0x80, 0x02b5ae10)
+            wr64(ctrl_vt + 0xc8, 0x02b5b290)
+            wr64(ctrl_vt + 0xd0, 0x02b5b450)
+            wr64(ctrl_vt + 0xe0, 0x02b5b470)
+            wr64(ctrl_vt + 0xf8, 0x01b1c770 if is_dialog else 0x02b5baa0)
+            wr64(ctrl_vt + 0x100, 0x02b5bae0)
+            wr64(ctrl_vt + 0x108, 0x02b5bb50)
+            wr64(ctrl_vt + 0x110, 0x02b5bb60)
+            wr64(ctrl_vt + 0x120, 0x02b5bd60)
+            wr64(ctrl_vt + 0x128, 0x02b5bdf0)
+            wr64(ctrl_vt + 0x130, 0x02b5bf10)
+            wr32(ctrl_va + 0x34, 0)
+
+        # Build ext-data list with non-matching entries ("OtherProp", "Tex", "TextColor") + "TextScaleOn"
+        def write_ext_data(va, include_scale_on=True, min_scale=0.5):
+            entries = [(b"AlphaMode", 0.0), (b"Tex", 0.0), (b"TextColor", 0.0)]
+            if include_scale_on:
+                entries.append((b"TextScaleOn", min_scale))
+            wr16(va + 8, len(entries))
+            cur = va + 0x0c
+            str_cur = va + 0x80
+            val_cur = va + 0x100
+            for name_b, val_f in entries:
+                wr32(cur + 0, str_cur - cur)
+                wr32(cur + 4, val_cur - cur)
+                wr_cstr(str_cur, name_b)
+                wrf32(val_cur, val_f)
+                cur += 0x0c
+                str_cur += len(name_b) + 1
+                val_cur += 4
+
+        def setup_tb(va, s_va, units, ext_ptr=ext_va):
+            wr64(va + 0x00, tb_vt)
+            wrf32(va + 0x50, 100.0)  # box_w
+            wrf32(va + 0x54, 40.0)   # box_h
+            wr32(va + 0x60, 0)       # f60=0
+            wr64(va + 0xa8, ext_ptr)
+            wr64(va + 0xd8, s_va)
+            wr64(va + 0xf0, font_va)
+            wrf32(va + 0xf8, 24.0)   # font_size_x
+            wrf32(va + 0xfc, 24.0)   # font_size_y
+            wr64(va + 0x108, ctrl_va)
+            wr16(va + 0x112, len(units))
+            wr16(va + 0x114, 0x0004) # steady-state mFlags bit 2 set by SetFontSize
+            wrf32(va + 0x158, 0.0)
+            wr_u16s(s_va, units)
+
+        calc_calls = [0]
+        next_dist  = [160.0]
+
+        def cb(cpu_ptr, addr):
+            c = cpu_ptr.contents
+            if addr == 0x02b59f70:
+                calc_calls[0] += 1
+                # Write deterministic side effects of LayoutTP::BeginCalculateRectWhole
+                wr32(ctrl_va + 0x2c, 0x41c00000)
+                wr32(ctrl_va + 0x30, 0x41c00000)
+                struct.pack_into("<f", c.v[0].b, 0, next_dist[0])
+            else:
+                raise AssertionError(f"Unexpected guest_call 0x{addr:08x}")
+
+        c_cb = GUEST_CALL_CB(cb)
+        lib.test_set_guest_callback(c_cb)
+        lib.test_set_font_epoch(2)
+        lib.test_set_core(1)
+
+        def invoke_tb(va):
+            c = Cpu()
+            c.mem = mem_ptr
+            c.sp  = STACK_BASE + STACK_SIZE - 0x200
+            c.x[0] = va
+            c.x[1] = 1  # x20=1 (keep font_size_x for repeat calls)
+            lib.hle_game_02b59150(ctypes.byref(c))
+
+        checks = 0
+
+        # 1) Fast-reject when "TextScaleOn" is absent (entries "AlphaMode", "Tex", "TextColor") -> 0 calc calls!
+        set_layout_tp_vtbl(is_dialog=False)
+        write_ext_data(ext_va, include_scale_on=False)
+        setup_tb(tb_va, str_va, [ord('H'), ord('i')])
+        lib.game_hot_hle_t20_reset_tb_memo()
+        calc_calls[0] = 0
+        invoke_tb(tb_va)
+        assert calc_calls[0] == 0, "TextScaleOn absent must early-return with 0 calc calls!"
+        checks += 1
+
+        # 2) Pure 0x000e + 0x000f tags (Color, Size on LayoutTP, Ruby, Alpha, PageBreak, Skip, Squeeze, End, Grp1):
+        #    First call misses (1 calc), second identical call HITS memo (0 additional calc!),
+        #    mutating ANY tag payload byte INVALIDATES hash (1 more calc!).
+        write_ext_data(ext_va, include_scale_on=True, min_scale=0.5)
+        pure_cases = [
+            ("color",   [0x000e, 0, 3, 2, 0x0005, ord('A'), ord('B'), 0x000f, 0, 3], 4, 0x0006),
+            ("size",    [0x000e, 0, 2, 2, 120, ord('A'), ord('B')],                  4, 150),
+            ("ruby",    [0x000e, 0, 0, 8, 1, 4, 0x3042, 0x3044, 0x6f22],             6, 0x3046),
+            ("alpha",   [0x000e, 0, 0x80, 2, 0x0080, ord('X'), 0x000f, 0, 0x80],     4, 0x00ff),
+            ("page",    [ord('P'), 0x000e, 0, 4, 0, ord('Q')],                       0, ord('R')),
+            ("skip",    [0x000e, 0, 0x82, 2, 1, ord('A'), ord('B')],                 4, 2),
+            ("squeeze", [0x000e, 0, 0x83, 4, 2, 80, ord('A'), ord('B')],             5, 90),
+            ("end",     [ord('A'), 0x000e, 0, 0x84, 0, 0x000f, 0, 0x84],             0, ord('Z')),
+            ("grp1",    [0x000e, 1, 7, 2, 0x1234, ord('K'), 0x000f, 1, 7],           4, 0x5678),
+        ]
+        for label, units, mut_idx, mut_val in pure_cases:
+            lib.game_hot_hle_t20_reset_tb_memo()
+            calc_calls[0] = 0
+            next_dist[0] = 160.0
+            setup_tb(tb_va, str_va, units)
+            invoke_tb(tb_va)
+            assert calc_calls[0] == 1, f"Pure tag '{label}' miss #1 failed"
+            # Restore font_size_x back to 24.0 before repeat lookup
+            wrf32(tb_va + 0xf8, 24.0)
+            invoke_tb(tb_va)
+            assert calc_calls[0] == 1, f"Pure tag '{label}' MUST HIT memo on identical repeat!"
+            assert abs(rdf32(tb_va + 0xf8) - 15.0) < 1e-4  # (100/160)*24 = 15.0
+            # Mutate tag payload u16 -> hash MUST invalidate!
+            mutated = list(units)
+            mutated[mut_idx] = mut_val
+            wrf32(tb_va + 0xf8, 24.0)
+            wr_u16s(str_va, mutated)
+            next_dist[0] = 200.0
+            invoke_tb(tb_va)
+            assert calc_calls[0] == 2, f"Pure tag '{label}' payload mutation MUST invalidate memo!"
+            assert abs(rdf32(tb_va + 0xf8) - 12.0) < 1e-4  # max(100/200, 0.5)*24 = 12.0
+            checks += 1
+
+        # 3) Unsafe / dynamic / malformed tags MUST ALWAYS bypass memo (2 calls -> 2 calcs, never cached!):
+        unsafe_cases = [
+            ("msbt_grp2_player_name", [ord('H'), 0x000e, 2, 0, 0, ord('!')],             False),
+            ("msbt_grp5_item_name",   [0x000e, 5, 3, 2, 0x0001, ord('!')],               False),
+            ("font_switch_id1",       [0x000e, 0, 1, 2, 1, ord('A')],                    False),
+            ("icon_subfont_id81",     [0x000e, 0, 0x81, 2, 3, ord('A')],                 False),
+            ("dialog_tp_size_id2",    [0x000e, 0, 2, 2, 120, ord('A')],                  True),
+            ("close_size_000f_id2",   [0x000f, 0, 2, ord('A')],                          False),
+            ("odd_param_bytes",       [0x000e, 0, 3, 3, 0, 0],                           False),
+            ("oob_param_bytes",       [0x000e, 0, 3, 10, 0],                             False),
+            ("trunc_000e",            [0x000e, 0, 3],                                    False),
+            ("trunc_000f",            [0x000f, 0],                                       False),
+            ("skip_oob_count",        [0x000e, 0, 0x82, 2, 5, ord('A')],                 False),
+            ("ctrl_char_0x01",        [ord('A'), 0x0001, ord('B')],                      False),
+        ]
+        for label, units, use_dialog in unsafe_cases:
+            set_layout_tp_vtbl(is_dialog=use_dialog)
+            lib.game_hot_hle_t20_reset_tb_memo()
+            calc_calls[0] = 0
+            next_dist[0] = 160.0
+            setup_tb(tb_va, str_va, units)
+            invoke_tb(tb_va)
+            wrf32(tb_va + 0xf8, 24.0)
+            invoke_tb(tb_va)
+            assert calc_calls[0] == 2, f"Unsafe tag '{label}' MUST NEVER be memoized! got calc_calls={calc_calls[0]}"
+            checks += 1
+
+        # 4) 64-entry 2-way set associativity: two colliding TextBoxes mapping to the EXACT SAME set
+        #    MUST both stay resident (0 thrashing across alternating calls)!
+        set_layout_tp_vtbl(is_dialog=False)
+        lib.game_hot_hle_t20_reset_tb_memo()
+        calc_calls[0] = 0
+        next_dist[0] = 160.0
+        # tb_a and tb_b differ by 0x200 (>>4 differs by 32 == T20_TB_MEMO_SETS -> IDENTICAL set_idx!)
+        tb_a = HEAP_BASE + 0x2000
+        tb_b = HEAP_BASE + 0x2200
+        units_col = [0x000e, 0, 3, 2, 0x0001, ord('O'), ord('K'), 0x000f, 0, 3]
+        setup_tb(tb_a, str_va, units_col)
+        setup_tb(tb_b, str_va, units_col)
+        invoke_tb(tb_a); wrf32(tb_a + 0xf8, 24.0)  # miss -> way 0
+        invoke_tb(tb_b); wrf32(tb_b + 0xf8, 24.0)  # miss -> way 1
+        assert calc_calls[0] == 2
+        for _ in range(4):
+            invoke_tb(tb_a); wrf32(tb_a + 0xf8, 24.0)
+            invoke_tb(tb_b); wrf32(tb_b + 0xf8, 24.0)
+        assert calc_calls[0] == 2, f"2-way set-associative memo thrashed on colliding set! calls={calc_calls[0]}"
+        checks += 1
+
+        return checks
+    finally:
+        tmp.cleanup()
+
+
 def main():
     print("Building standalone libt20hot.so...")
     tmp, lib = build_c_lib()
@@ -856,7 +1106,10 @@ def main():
         total += n
         print(f"  [PASS] {name:46s} {n:3d}/{n:<3d} (0 ULP, 0 RAM diffs)")
 
-    print(f"\nALL {len(suites)} Tier-20 HLEs PASSED: {total}/{total} Unicorn differential tests (0 ULP, 0 RAM diffs)!")
+    wk_n = test_wave_k_02b59150_memo_and_tags()
+    print(f"  [PASS] {'0x02b59150 Wave K memo + 0x000e tag safety':46s} {wk_n:3d}/{wk_n:<3d} PASSED")
+
+    print(f"\nALL {len(suites)} Tier-20 HLEs + Wave K Memo PASSED: {total}/{total} Unicorn + {wk_n}/{wk_n} memo tests!")
     tmp.cleanup()
 
 

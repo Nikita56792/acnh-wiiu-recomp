@@ -47,13 +47,9 @@ import zstandard
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TEXDECODE_BIN = SCRIPT_DIR / "texdecode_cli"
-DEFAULT_ROMFS = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/1"
-)
-DEFAULT_OUT_DIR = Path(
-    "build/romfs_wiiu"
-)
+REPO_ROOT = SCRIPT_DIR.parents[1]
+DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
+DEFAULT_OUT_DIR = REPO_ROOT / "build/romfs_wiiu"
 
 WLZ4_MAGIC = b"WLZ4"
 WIIU_BRTI_FLAG = 0x80  # Bit 7 in BRTI flags marks pre-converted Wii U linear surface
@@ -241,9 +237,66 @@ def is_eye_alb_name(name: str) -> bool:
     return "eye_alb" in name.lower()
 
 
-def encode_bc_surface(rgba_img: Image.Image, target_hi: int) -> bytes:
+def highres_tex_max_dim(rel_path: str, tex_name: str) -> int | None:
+    """Return an explicit max-dim override (and exempt from mip-0 drop) for hero
+    text-bearing signs, posters, and Airport counter/interior albedo textures.
+    Returns None when the standard global max_dim / mip-0 drop rules should apply."""
+    rel_norm = rel_path.replace("\\", "/")
+    if "/" in rel_norm and not rel_norm.lower().startswith("model/"):
+        return None
+    fname = os.path.basename(rel_norm).lower()
+    tlow = tex_name.lower()
+
+    # Never exempt UI thumbnails/icons (Layout_FtrIcon_*, Layout_NpcPoster_*, Layout_DIYRecipeIcon_*)
+    if fname.startswith("layout_"):
+        return None
+
+    # Opening / Airport Tour Counter SignBoard (all 13 localized archives + base)
+    if fname.startswith("idrobjtourcounterdemosignboard"):
+        if "signboard_alb" in tlow:
+            return 2048
+        if "signboard_emi" in tlow:
+            return 1024
+        return None
+
+    # Opening / Airport Tour Counter poster + counter/walls/roof/floor albedos
+    if fname.startswith("idrtourcounterdemo_tex_"):
+        if "mtoolset_alb" in fname or tlow == "mtoolset_alb":
+            return 1024
+        if (
+            any(k in fname for k in ("mcounter_alb", "mwall_alb", "mroof_alb", "mfloor_alb"))
+            and tlow.endswith("_alb")
+        ):
+            return 512
+        return None
+
+    # Island Airport interior hero albedos (keep <= 1024 so wall + objset stay < 1.5 MiB total)
+    if fname.startswith("idrairport00_tex_"):
+        if ("mwall_alb" in fname or "mobjset_alb" in fname) and tlow.endswith("_alb"):
+            return 1024
+        return None
+
+    # Other hero SignBoard / CountdownBoard / Poster albedos (plus museum signboard emissives)
+    if "signboard" in fname:
+        if tlow.endswith("_alb") or tlow.endswith("_emi"):
+            return 512
+        return None
+
+    if fname.startswith("evtobjcountdownboard") and "board01_alb" in tlow:
+        return 1024
+
+    if "poster" in fname and tlow.endswith("_alb"):
+        return 512
+
+    return None
+
+
+def encode_bc_surface(rgba_img: Image.Image, target_hi: int, target_lo: int = 0x01) -> bytes:
     """Encode an RGBA8 PIL image to BC1/BC3/BC4/BC5 via etcpak (or raw RGBA8/R8/RG8),
-    padding tiny mips (<4) cleanly only for 4x4 block-compressed formats."""
+    padding tiny mips (<4) cleanly only for 4x4 block-compressed formats.
+    Preserves BC4_SNORM (0x1D02) and BC5_SNORM (0x1E02) by converting unsigned [0..255]
+    endpoints back to int8 [-128..127] via XOR 0x80 (exact inverse of texdecode_cli's +128).
+    """
     w, h = rgba_img.size
     is_bc = target_hi in (0x1A, 0x1C, 0x1D, 0x1E)
     if is_bc and (w < 4 or h < 4 or (w % 4 != 0) or (h % 4 != 0)):
@@ -257,9 +310,19 @@ def encode_bc_surface(rgba_img: Image.Image, target_hi: int) -> bytes:
     elif target_hi == 0x1C:
         return etcpak.compress_bc3(raw, w, h)
     elif target_hi == 0x1D:
-        return etcpak.compress_bc4(raw, w, h)
+        enc = etcpak.compress_bc4(raw, w, h)
+        if target_lo == 0x02:  # BC4_SNORM
+            blocks = np.frombuffer(enc, dtype=np.uint8).reshape(-1, 8).copy()
+            blocks[:, [0, 1]] ^= 0x80
+            return blocks.tobytes()
+        return enc
     elif target_hi == 0x1E:
-        return etcpak.compress_bc5(raw, w, h)
+        enc = etcpak.compress_bc5(raw, w, h)
+        if target_lo == 0x02:  # BC5_SNORM (RC-6: never silently mutate to BC5_UNORM)
+            blocks = np.frombuffer(enc, dtype=np.uint8).reshape(-1, 16).copy()
+            blocks[:, [0, 1, 8, 9]] ^= 0x80
+            return blocks.tobytes()
+        return enc
     elif target_hi == 0x0B:
         return raw
     elif target_hi == 0x02:
@@ -276,6 +339,7 @@ def build_linear_mipchain(
     target_hi: int,
     orig_mip_cnt: int,
     max_dim: int,
+    target_lo: int = 0x01,
 ) -> tuple[list[bytes], int, int]:
     """Resize if > max_dim (multiple of 4 for BC formats) and generate straight-alpha linear mip chain."""
     w, h = base_img.size
@@ -305,7 +369,7 @@ def build_linear_mipchain(
     cw, ch = w, h
     cur = base_img
     for lvl in range(target_mips):
-        mips.append(encode_bc_surface(cur, target_hi))
+        mips.append(encode_bc_surface(cur, target_hi, target_lo=target_lo))
         if lvl + 1 < target_mips:
             cw = max(1, cw // 2)
             ch = max(1, ch // 2)
@@ -319,6 +383,7 @@ def process_bntx(
     max_dim: int,
     deswizzle_all: bool,
     stats: dict,
+    rel_path: str = "",
 ) -> tuple[bytes, bool]:
     """Transcode ASTC/BC6H/BC7 + oversized textures inside a BNTX container, keeping _RLT valid."""
     if len(bntx) < 0x50 or bntx[:8] != b"BNTX\x00\x00\x00\x00" or bntx[0x20:0x24] != b"NX  ":
@@ -358,7 +423,9 @@ def process_bntx(
         is_eye_alb = is_eye_alb_name(tname)
         needs_eye_rgba8 = is_eye_alb and finfo is not None and (hi != 0x0B or max(w, h) > 128)
         needs_tc = finfo is not None and not finfo[3]
-        is_oversized = max_dim > 0 and max(w, h) > max_dim and finfo is not None
+        hr_max_dim = highres_tex_max_dim(rel_path, tname)
+        eff_max_dim = hr_max_dim if hr_max_dim is not None else max_dim
+        is_oversized = eff_max_dim > 0 and max(w, h) > eff_max_dim and finfo is not None
         needs_deswz = deswizzle_all and tile_mode == 0 and finfo is not None and d == 1 and samples <= 1
         if (needs_tc or is_oversized or needs_eye_rgba8 or needs_deswz) and d == 1 and samples <= 1 and arr_len >= 1:
             any_work = True
@@ -389,6 +456,7 @@ def process_bntx(
                 "needs_tc": needs_tc,
                 "is_oversized": is_oversized,
                 "needs_deswz": needs_deswz,
+                "eff_max_dim": eff_max_dim,
             }
         )
 
@@ -486,8 +554,8 @@ def process_bntx(
             else:
                 # Oversized native Wii U texture: preserve format family (BC1/BC3/BC4/BC5/RGBA8/R8/RG8)
                 target_hi = hi if hi in (0x1A, 0x1C, 0x1D, 0x1E, 0x0B, 0x02, 0x09) else 0x1C
-                # BC5 SNORM decoded to [0..255] unsigned -> store BC5 UNORM (0x1E01)
-                target_lo = 0x01 if (target_hi == 0x1E and lo == 0x02) else lo
+                # RC-6: Preserve exact subformat (including BC5_SNORM 0x1E02 & BC4_SNORM 0x1D02)
+                target_lo = lo
                 stats["textures_downscaled"] += 1
 
             new_fmt = (target_hi << 8) | target_lo
@@ -496,9 +564,9 @@ def process_bntx(
             if target_hi == 0x0B and is_eye_alb_name(t["name"]):
                 tex_max_dim = min(max_dim, 128) if max_dim > 0 else 128
             else:
-                tex_max_dim = max_dim
+                tex_max_dim = t["eff_max_dim"]
             for im in layer_images:
-                mips_bytes, nw, nh = build_linear_mipchain(im, target_hi, mip_cnt, tex_max_dim)
+                mips_bytes, nw, nh = build_linear_mipchain(im, target_hi, mip_cnt, tex_max_dim, target_lo=target_lo)
                 all_layers_mips.append(mips_bytes)
 
             new_mip_cnt = len(all_layers_mips[0])
@@ -627,6 +695,7 @@ def process_fres(
     max_dim: int,
     deswizzle_all: bool,
     stats: dict,
+    rel_path: str = "",
 ) -> tuple[bytes, bool]:
     """Rewrite embedded BNTX inside a Switch BFRES v9 file while keeping FRES _RLT 100% valid."""
     if len(fres) < 0x100 or fres[:8] != b"FRES    ":
@@ -656,7 +725,7 @@ def process_fres(
         return fres, False
 
     orig_bntx = fres[bntx_off : bntx_off + bntx_sz]
-    new_bntx, changed = process_bntx(orig_bntx, decoder, max_dim, deswizzle_all, stats)
+    new_bntx, changed = process_bntx(orig_bntx, decoder, max_dim, deswizzle_all, stats, rel_path=rel_path)
     if not changed:
         return fres, False
 
@@ -698,7 +767,7 @@ def process_fres(
 
     # Fallback: retry with stricter cap so it fits in-place
     if max_dim > 128:
-        new_bntx2, ch2 = process_bntx(orig_bntx, decoder, max_dim // 2, deswizzle_all, stats)
+        new_bntx2, ch2 = process_bntx(orig_bntx, decoder, max_dim // 2, deswizzle_all, stats, rel_path=rel_path)
         if ch2 and len(new_bntx2) <= bntx_sz:
             out = bytearray(fres)
             out[bntx_off : bntx_off + len(new_bntx2)] = new_bntx2
@@ -715,6 +784,7 @@ def process_sarc(
     max_dim: int,
     deswizzle_all: bool,
     stats: dict,
+    rel_path: str = "",
 ) -> tuple[bytes, bool]:
     """Recursively process all children inside a Nintendo SARC archive and repack cleanly."""
     if len(sarc) < 0x20 or sarc[:4] != b"SARC":
@@ -738,7 +808,7 @@ def process_sarc(
             name_end = sarc.index(0, sfnt_off + 8 + noff)
             name = sarc[sfnt_off + 8 + noff : name_end].decode("utf-8", errors="replace")
         child = sarc[data_off + start : data_off + end]
-        new_child, ch = process_payload(child, decoder, max_dim, deswizzle_all, stats)
+        new_child, ch = process_payload(child, decoder, max_dim, deswizzle_all, stats, rel_path=rel_path)
         if ch:
             any_changed = True
         entries.append((nhash, attr, name, new_child, start))
@@ -776,6 +846,7 @@ def process_embedded_bntx_inplace(
     max_dim: int,
     deswizzle_all: bool,
     stats: dict,
+    rel_path: str = "",
 ) -> tuple[bytes, bool]:
     """Rewrite embedded BNTX block(s) inside VFXB/FFNT/other Switch containers in-place."""
     if len(blob) < 0x50 or b"BNTX\x00\x00\x00\x00" not in blob:
@@ -793,10 +864,10 @@ def process_embedded_bntx_inplace(
             continue
         orig_bntx = bytes(out[bi : bi + orig_sz])
         cap = max_dim
-        new_bntx, changed = process_bntx(orig_bntx, decoder, cap, deswizzle_all, stats)
+        new_bntx, changed = process_bntx(orig_bntx, decoder, cap, deswizzle_all, stats, rel_path=rel_path)
         while changed and len(new_bntx) > orig_sz and cap > 64:
             cap //= 2
-            new_bntx, changed = process_bntx(orig_bntx, decoder, cap, deswizzle_all, stats)
+            new_bntx, changed = process_bntx(orig_bntx, decoder, cap, deswizzle_all, stats, rel_path=rel_path)
         if changed and len(new_bntx) <= orig_sz:
             out[bi : bi + len(new_bntx)] = new_bntx
             if len(new_bntx) < orig_sz:
@@ -812,18 +883,19 @@ def process_payload(
     max_dim: int,
     deswizzle_all: bool,
     stats: dict,
+    rel_path: str = "",
 ) -> tuple[bytes, bool]:
     if len(buf) < 16:
         return buf, False
     magic4 = buf[:4]
     if magic4 == b"SARC":
-        return process_sarc(buf, decoder, max_dim, deswizzle_all, stats)
+        return process_sarc(buf, decoder, max_dim, deswizzle_all, stats, rel_path=rel_path)
     if buf[:8] == b"FRES    ":
-        return process_fres(buf, decoder, max_dim, deswizzle_all, stats)
+        return process_fres(buf, decoder, max_dim, deswizzle_all, stats, rel_path=rel_path)
     if buf[:8] == b"BNTX\x00\x00\x00\x00":
-        return process_bntx(buf, decoder, max_dim, deswizzle_all, stats)
+        return process_bntx(buf, decoder, max_dim, deswizzle_all, stats, rel_path=rel_path)
     if magic4 in (b"VFXB", b"FFNT") or b"BNTX\x00\x00\x00\x00" in buf:
-        return process_embedded_bntx_inplace(buf, decoder, max_dim, deswizzle_all, stats)
+        return process_embedded_bntx_inplace(buf, decoder, max_dim, deswizzle_all, stats, rel_path=rel_path)
     return buf, False
 
 
@@ -866,7 +938,7 @@ def _worker_convert_chunk(
                 if src.suffix == ".zs":
                     dec = dctx.decompress(raw)
                     stats["uncomp_in_bytes"] += len(dec)
-                    new_dec, _ = process_payload(dec, decoder, max_dim, deswizzle_all, stats)
+                    new_dec, _ = process_payload(dec, decoder, max_dim, deswizzle_all, stats, rel_path=rel_posix)
                     stats["uncomp_out_bytes"] += len(new_dec)
                     out_bytes = pack_wlz4(new_dec, high_compression=lz4_hc)
                     dst.write_bytes(out_bytes)
@@ -878,7 +950,7 @@ def _worker_convert_chunk(
                 elif src.suffix == ".szs" and raw[:4] == b"Yaz0":
                     dec = yaz0_decompress(raw)
                     stats["uncomp_in_bytes"] += len(dec)
-                    new_dec, _ = process_payload(dec, decoder, max_dim, deswizzle_all, stats)
+                    new_dec, _ = process_payload(dec, decoder, max_dim, deswizzle_all, stats, rel_path=rel_posix)
                     stats["uncomp_out_bytes"] += len(new_dec)
                     out_bytes = pack_wlz4(new_dec, high_compression=lz4_hc)
                     dst.write_bytes(out_bytes)
@@ -889,7 +961,7 @@ def _worker_convert_chunk(
 
                 elif src.suffix in (".bntx", ".bfres"):
                     stats["uncomp_in_bytes"] += len(raw)
-                    new_dec, _ = process_payload(raw, decoder, max_dim, deswizzle_all, stats)
+                    new_dec, _ = process_payload(raw, decoder, max_dim, deswizzle_all, stats, rel_path=rel_posix)
                     stats["uncomp_out_bytes"] += len(new_dec)
                     dst.write_bytes(new_dec)
                     stats["out_bytes"] += len(new_dec)

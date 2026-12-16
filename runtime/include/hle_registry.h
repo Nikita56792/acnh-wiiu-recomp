@@ -133,6 +133,7 @@ void hle_nvn_boot_register(void);
 void svc_fs_register(void);
 void svc_audio_register(void);
 void svc_time_acc_am_register(void);
+void svc_nfc_register(void);
 void svc_net_stubs_register(void);
 
 // ---- Kernel & NVN bridge hooks (wired in runtime/core/kernel.c and runtime/nvn/)
@@ -165,9 +166,40 @@ void            vi_notify_vsync(void);
 uint32_t        vi_vsync_handle(void);
 
 void            fs_wiiu_flush_saves(void);
+void            fs_wiiu_flush_saves_bounded(uint64_t timeout_ns);
 void            fs_wiiu_reclaim_cache(void);
 void            fs_wiiu_shutdown(void);
+void            fs_wiiu_shutdown_bounded(uint64_t timeout_ns);
+
+// ---- Deferred AES-128-CTR streaming save crypto (libc_hle.c -> fs_wiiu.c)
+typedef struct SaveCryptParams {
+    uint32_t rkw[44];
+    uint8_t  iv[16];
+    uint64_t base_byte_off;
+} SaveCryptParams;
+
+int  save_stream_crypt_read(uint8_t *dst, uint64_t src_ga, size_t len);
+int  save_stream_crypt_query(uint64_t src_ga, size_t len, SaveCryptParams *out);
+void save_stream_crypt_apply(const SaveCryptParams *p, uint64_t rel_off,
+                             uint8_t *dst, const uint8_t *src, size_t len);
+void            audio_wiiu_signal_stop(void);
 void            audio_wiiu_shutdown(void);
+void            audio_wiiu_shutdown_bounded(uint64_t timeout_ns);
+void            nfc_wiiu_release_foreground(void);
+void            nfc_wiiu_shutdown(void);
+void            wiiu_input_release_foreground(void);
+void            wiiu_rumble_release_foreground(void);
+void            wiiu_rumble_shutdown(void);
+void            movie_wiiu_shutdown(void);
+void            vi_wiiu_signal_stop(void);
+void            vi_wiiu_shutdown(void);
+void            vi_wiiu_shutdown_bounded(uint64_t timeout_ns);
+void            game_hot_hle_t12_sys_signal_stop(void);
+void            game_hot_hle_t12_sys_shutdown_bounded(uint64_t timeout_ns);
+void            game_hot_hle_t51_audbg_signal_stop(void);
+void            game_hot_hle_t51_audbg_shutdown_bounded(uint64_t timeout_ns);
+void            game_hot_hle_t22_render_smp_signal_stop(void);
+void            game_hot_hle_t22_render_smp_shutdown_bounded(uint64_t timeout_ns);
 
 const char     *svc_get_desired_language_code(void);
 

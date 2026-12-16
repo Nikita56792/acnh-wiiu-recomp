@@ -66,6 +66,18 @@ static __attribute__((noinline)) void t15_call(Cpu *c, uint64_t target, uint64_t
     c->x[30] = saved_lr;
 }
 
+// Wave L: Fast-path verified 2-insn `mov w0, #0; ret` callback check (0x02ae3c20, 2.2% PC!)
+ACNH_ALWAYS_INLINE void t15_call_cb_active(Cpu *c, uint32_t obj, uint64_t fn, uint64_t ret_lr) {
+#ifndef GAME_HOT_HLE_STANDALONE
+    if (__builtin_expect(fn == 0x02ae3c20ull, 1)) {
+        c->x[0] = 0ull;
+        return;
+    }
+#endif
+    c->x[0] = (uint64_t)obj;
+    t15_call(c, fn, ret_lr);
+}
+
 // ============================================================================
 // Direct NVN C bridge dispatch (cached expected HLE_BASE VAs & HostFns)
 // ============================================================================
@@ -81,6 +93,32 @@ static uint32_t s_va_nvnSetPointSize = 0u;
 static HostFn   s_fn_nvnSetPointSize = NULL;
 static uint32_t s_va_nvnBufferGetAddress = 0u;
 static HostFn   s_fn_nvnBufferGetAddress = NULL;
+static uint32_t s_t15_lw_ps_direct = 0u;
+
+static __attribute__((noinline)) int t15_lw_ps_check_direct_slow(const uint8_t *m) {
+    if (s_va_nvnSetLineWidth == 0u || s_va_nvnSetPointSize == 0u) return 0;
+    uint32_t lw_slot = m_ldp32(m, 0x04318850u);
+    uint32_t ps_slot = m_ldp32(m, 0x04318848u);
+    if (m_ld64(m, lw_slot) == (uint64_t)s_va_nvnSetLineWidth &&
+        m_ld64(m, ps_slot) == (uint64_t)s_va_nvnSetPointSize) {
+#ifdef __WIIU__
+        s_t15_lw_ps_direct = 1u;
+#else
+        __atomic_store_n(&s_t15_lw_ps_direct, 1u, __ATOMIC_RELAXED);
+#endif
+        return 1;
+    }
+    return 0;
+}
+
+ACNH_ALWAYS_INLINE int t15_lw_ps_is_direct(const uint8_t *m) {
+#ifdef __WIIU__
+    if (__builtin_expect(s_t15_lw_ps_direct != 0u, 1)) return 1;
+#else
+    if (__builtin_expect(__atomic_load_n(&s_t15_lw_ps_direct, __ATOMIC_RELAXED) != 0u, 1)) return 1;
+#endif
+    return t15_lw_ps_check_direct_slow(m);
+}
 
 static __attribute__((noinline)) void t15_call_nvn_direct(Cpu *c, uint32_t got_va,
                                                           uint32_t expected_va,
@@ -110,6 +148,22 @@ static __attribute__((noinline)) void t15_call_nvn_direct(Cpu *c, uint32_t got_v
 ACNH_ALWAYS_INLINE void t15_call_gfx_apply(Cpu *c, uint64_t ret_lr) {
     (void)ret_lr;
     hle_game_029a6380(c);
+}
+
+// Weak fallbacks for cross-TU direct calls (0 undefined weak relocs in RPX & standalone tests).
+// Strongly overridden by game_hot_hle_t22_render_smp.c and game_hot_hle_t27_cold_leaves.c.
+__attribute__((weak)) int t22_try_parallel_model_draw(Cpu *c, uint32_t scene,
+                                                      uint32_t draw_ctx, uint32_t arg_va) {
+    (void)c;
+    (void)scene;
+    (void)draw_ctx;
+    (void)arg_va;
+    return 0;
+}
+
+__attribute__((weak)) void hle_game_02ae7b10(Cpu *c) {
+    c->pc = 0x02ae7b10ull;
+    rt_dispatch(c);
 }
 
 #else
@@ -187,7 +241,7 @@ ACNH_HOT void hle_game_02adbfb0(Cpu *c) {
 // 2. 0x02adc100: gsys::ModelDrawContext::applyRenderMode (72 insns, COLD -Os)
 // ============================================================================
 
-static void t15_02adc100_impl(Cpu *c, uint32_t ctx) {
+static void t15_02adc100_impl(Cpu *c, uint32_t ctx, uint32_t skip_apply) {
     uint8_t *m = c->mem;
     uint64_t saved_sp = c->sp;
     c->sp = saved_sp - 0x20ull;
@@ -226,7 +280,7 @@ static void t15_02adc100_impl(Cpu *c, uint32_t ctx) {
     m_st8(m, ctx + 0x24bu, poly_val);
     m_st8(m, ctx + 0x24cu, poly_val);
 
-    if ((m_ld8(m, ctx + 0x02u) & 1u) == 0u) {
+    if (skip_apply == 0u && (m_ld8(m, ctx + 0x02u) & 1u) == 0u) {
         c->x[0] = (uint64_t)ctx + 0x1e0ull;
         c->x[1] = m_ld64(m, ctx + 0x18u);
         t15_call_gfx_apply(c, 0x02adc1d8ull);
@@ -245,7 +299,7 @@ static void t15_02adc100_impl(Cpu *c, uint32_t ctx) {
 }
 
 ACNH_HOT void hle_game_02adc100(Cpu *c) {
-    t15_02adc100_impl(c, (uint32_t)c->x[0]);
+    t15_02adc100_impl(c, (uint32_t)c->x[0], 0u);
 }
 
 // ============================================================================
@@ -327,8 +381,7 @@ static void t15_02adc220_impl(Cpu *c, uint32_t ctx, uint32_t flags_ptr) {
     uint32_t scene = m_ldp32(m, ctx + 0x10u);
     uint32_t cb    = scene + 0x360u;
     uint32_t vt    = m_ldp32(m, cb);
-    c->x[0] = (uint64_t)cb;
-    t15_call(c, m_ld64(m, vt + 0x10u), 0x02adc3e8ull);
+    t15_call_cb_active(c, cb, m_ld64(m, vt + 0x10u), 0x02adc3e8ull);
     if ((c->x[0] & 1ull) != 0ull) {
         // Inlined 0x02adcfb0(sp+8, 1) + field stores
         m_st32(m, sp_va + 0x08u, 1u);
@@ -438,12 +491,19 @@ static void t15_draw_loop(Cpu *c, uint32_t k_idx, uint32_t items_ptr, int32_t co
 
             uint32_t render_mode = ((uint32_t)m_ld8(m, item + 0x15u) >> 2) & 3u;
             int32_t  cached_mode = (int32_t)(int8_t)m_ld8(m, ctx + 0x33u);
+            uint8_t  item_f14    = m_ld8(m, item + 0x14u);
             if ((int32_t)render_mode != cached_mode) {
                 m_st8(m, ctx + 0x33u, (uint8_t)render_mode);
-                t15_02adc100_impl(c, ctx);
+#ifndef GAME_HOT_HLE_STANDALONE
+                // Elide redundant first GraphicsContext::apply when applyMaterialState will
+                // immediately overwrite ctx+0x1e0 and call 0x029a6380 again before any draw.
+                uint32_t skip_first_apply = (item_f14 != 0xffu) ? 1u : 0u;
+#else
+                uint32_t skip_first_apply = 0u;
+#endif
+                t15_02adc100_impl(c, ctx, skip_first_apply);
             }
 
-            uint8_t item_f14 = m_ld8(m, item + 0x14u);
             if (item_f14 != m_ld8(m, ctx + 0x32u)) {
                 t15_02adc220_impl(c, ctx, item + 0x14u);
             }
@@ -492,8 +552,16 @@ static void t15_draw_loop(Cpu *c, uint32_t k_idx, uint32_t items_ptr, int32_t co
             c->x[2] = (uint64_t)shape_idx;
             c->x[3] = (uint64_t)draw_flag;
 #ifndef GAME_HOT_HLE_STANDALONE
-            if (draw_fn == 0x02adba50ull) {
+            if (__builtin_expect(draw_fn == 0x02ae7b10ull, 1)) {
+                uint64_t saved_lr = c->x[30];
+                c->x[30] = 0x02ae3b48ull;
+                hle_game_02ae7b10(c);
+                c->x[30] = saved_lr;
+            } else if (draw_fn == 0x02adba50ull) {
+                uint64_t saved_lr = c->x[30];
+                c->x[30] = 0x02ae3b48ull;
                 hle_game_02adba50(c);
+                c->x[30] = saved_lr;
             } else {
                 t15_call(c, draw_fn, 0x02ae3b48ull);
             }
@@ -692,6 +760,16 @@ ACNH_HOT void hle_game_02adea80(Cpu *c) {
         return;
     }
 
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Wave I (R2): Hook t22_try_parallel_model_draw() right inside hle_game_02adea80 so ALL
+    // callers (0x02b08c70 in t40, t23 passes, Shadow/Xlu/ReducedBufferXlu/Outline, rt_dispatch)
+    // automatically unlock parallel model draw (t22_try_parallel_model_draw itself rejects
+    // non-coarse/re-entrant callers via active_coarse[cid].owner_cpu in ~4 insns!).
+    if (__builtin_expect(t22_try_parallel_model_draw(c, scene, draw_ctx, arg) != 0, 0)) {
+        return;
+    }
+#endif
+
     // Exact guest stack frame matching 0x02adea80 (0x50 + 0x2a0 = 0x2f0 bytes)
     uint64_t saved_sp = c->sp;
     uint32_t sp_va    = (uint32_t)(saved_sp - 0x2f0ull);
@@ -768,8 +846,7 @@ ACNH_HOT void hle_game_02adea80(Cpu *c) {
     // 6. Pre-draw scene callback (scene + 0x360)
     uint32_t sc_cb = scene + 0x360u;
     uint32_t sc_vt = m_ldp32(m, sc_cb);
-    c->x[0] = (uint64_t)sc_cb;
-    t15_call(c, m_ld64(m, sc_vt + 0x10u), 0x02adec04ull);
+    t15_call_cb_active(c, sc_cb, m_ld64(m, sc_vt + 0x10u), 0x02adec04ull);
     if ((c->x[0] & 1ull) != 0ull) {
         m_st32(m, sp_va + 0x18u, 0u);
         m_st32(m, sp_va + 0x1cu, m_ld32(m, arg + 0x40u));
@@ -782,6 +859,24 @@ ACNH_HOT void hle_game_02adea80(Cpu *c) {
     }
 
     // 7. Inlined 0x029ca990 (nvnCommandBufferSetLineWidth) & 0x029ca970 (SetPointSize)
+#ifndef GAME_HOT_HLE_STANDALONE
+    {
+        uint64_t cb_va = m_ld64(m, draw_ctx + 0xc0u);
+        NvnCmdBufEx *cbx = nvn_resolve_cbx(m, (uint32_t)cb_va);
+        if (__builtin_expect(cbx != NULL && t15_lw_ps_is_direct(m), 1)) {
+            nvn_cbx_set_line_width(cbx, m_ldf32(m, scene + 0x354u));
+            nvn_cbx_set_point_size(cbx, m_ldf32(m, scene + 0x358u));
+        } else {
+            c->x[0] = cb_va;
+            v_set32(&c->v[0], m_ld32(m, scene + 0x354u));
+            T15_CALL_NVN_LINE_W(c, 0x02adec44ull);
+
+            c->x[0] = cb_va;
+            v_set32(&c->v[0], m_ld32(m, scene + 0x358u));
+            T15_CALL_NVN_POINT_SZ(c, 0x02adec54ull);
+        }
+    }
+#else
     c->x[0] = m_ld64(m, draw_ctx + 0xc0u);
     v_set32(&c->v[0], m_ld32(m, scene + 0x354u));
     T15_CALL_NVN_LINE_W(c, 0x02adec44ull);
@@ -789,6 +884,7 @@ ACNH_HOT void hle_game_02adea80(Cpu *c) {
     c->x[0] = m_ld64(m, draw_ctx + 0xc0u);
     v_set32(&c->v[0], m_ld32(m, scene + 0x358u));
     T15_CALL_NVN_POINT_SZ(c, 0x02adec54ull);
+#endif
 
     // 8. Compute 5-bit template kernel index k_idx (0..31)
     uint32_t f28_1 = m_ld32(m, arg + 0x28u);
@@ -808,8 +904,7 @@ ACNH_HOT void hle_game_02adea80(Cpu *c) {
     uint32_t b1_cond = (eq_view & ((f28_2 >> 24) & 1u)) | ((f28_1 >> 23) & 1u);
     uint32_t b2_cond = (submesh != 0xffffu) ? 1u : 0u;
 
-    c->x[0] = (uint64_t)draw_cb;
-    t15_call(c, m_ld64(m, cb_vt + 0x10u), 0x02adecb0ull);
+    t15_call_cb_active(c, draw_cb, m_ld64(m, cb_vt + 0x10u), 0x02adecb0ull);
     uint32_t b0_cond = (uint32_t)c->x[0] & 1u;
 
     uint32_t k_idx = b0_cond
@@ -829,8 +924,7 @@ ACNH_HOT void hle_game_02adea80(Cpu *c) {
 
     // 10. Post-draw scene callback (scene + 0x360)
     uint32_t sc_vt3 = m_ldp32(m, sc_cb);
-    c->x[0] = (uint64_t)sc_cb;
-    t15_call(c, m_ld64(m, sc_vt3 + 0x10u), 0x02aded20ull);
+    t15_call_cb_active(c, sc_cb, m_ld64(m, sc_vt3 + 0x10u), 0x02aded20ull);
     if ((c->x[0] & 1ull) != 0ull) {
         m_st32(m, sp_va + 0x18u, 2u);
         m_st32(m, sp_va + 0x1cu, m_ld32(m, arg + 0x40u));
@@ -903,6 +997,7 @@ void game_hot_hle_t15_draw_register(void) {
         s_va_nvnBufferGetAddress = (uint32_t)hle_register(
             "nvnBufferGetAddress", s_fn_nvnBufferGetAddress);
     }
+    s_t15_lw_ps_direct = 0u;
 
     for (uint32_t i = 0u; i < g_game_hot_hle_t15_draw_count; i++) {
         hle_override((uint64_t)g_game_hot_hle_t15_draw_table[i].guest_pc,

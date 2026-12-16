@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unicorn ARM64 vs host-compiled C 0-ULP bit-exact differential test suite for:
-  runtime/hle/game_hot_hle_t26_island_hot.c (20 primary functions + 6 thunks = 26 PCs):
+  runtime/hle/game_hot_hle_t26_island_hot.c (20 primary + 6 thunks + 7 subclass wrappers = 33 PCs):
 
   Cluster A — Micro-Leaves & Camera/World Hot Helpers:
     1.  0x02c3b850: Global singleton getter A (4i, pure leaf)
@@ -16,6 +16,8 @@
     9.  0x01885950: FieldActor/Critter::calcPhase1State (54i)
         + 6 standalone thunks: 0x01895560, 0x01897150, 0x0189b800,
                                0x018a3350, 0x018be3b0, 0x018c5f30
+        + 7 subclass wrappers: 0x01891210, 0x018988d0, 0x018a7d40, 0x018b33c0,
+                               0x018b8600, 0x018c0410, 0x018c3200
    10.  0x01793d00: WorldMgr::dispatchListeners (57i)
    11.  0x0176c880: EventMgr::notifyList (58i)
    12.  0x017c24a0: Actor::checkPlayerFieldDist (61i)
@@ -30,6 +32,7 @@
    19.  0x02abd170: gsys::ModelAnimation::calcSkeletalBlend (292i)
    20.  0x0115eb20: FieldCol::solveWallSlide (474i)
 """
+import os
 import ctypes
 import math
 import random
@@ -58,10 +61,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -819,6 +819,201 @@ def test_01885950_and_thunks(h: Harness):
                 0x01954e20: _s4e20, 0x01954e40: _s4e40, fn218: _s218, 0x018d9070: _stail,
             },
             label=f"thunk_{t_pc:08x}",
+        )
+
+
+def test_01885950_subclass_wrappers(h: Harness):
+    """9b-f. All 7 cold main_p2 FieldActor/Critter P1 subclass wrappers around 0x01885950."""
+    act   = HEAP_BASE + 0x1000
+    owner = HEAP_BASE + 0x2000
+    pos_o = HEAP_BASE + 0x2400
+    g_obj = HEAP_BASE + 0x3000
+    fx_o  = HEAP_BASE + 0x3800
+    child = HEAP_BASE + 0x3c00
+
+    # --- 9b. 0x01891210, 0x018988d0, 0x018c0410 ---
+    for w_pc in (0x01891210, 0x018988d0, 0x018c0410):
+        for ci, (p3d8, r_chk) in enumerate([
+            (0, 0),
+            (0, 1),
+            (child, 0),
+            (child, 2),  # bit 0 clear -> skip tail-call!
+            (child, 1),  # bit 0 set -> tail-call 0x01199370(child)
+            (child, 3),  # bit 0 set -> tail-call 0x01199370(child)
+        ]):
+            def _s_base(ctx, pc):
+                ctx.log.append(("01885950", ctx.get_x(0)))
+
+            def _s_chk(ctx, pc, _r=r_chk):
+                ctx.log.append(("019e0520", ctx.get_x(0)))
+                ctx.set_x(0, _r)
+
+            def _s_tail(ctx, pc):
+                ctx.log.append(("01199370", ctx.get_x(0)))
+
+            h.run_both(
+                w_pc,
+                x_in={0: act},
+                mem_init={act + 0x3d8: u64(p3d8)},
+                stubs={
+                    0x01885950: _s_base,
+                    0x019e0520: _s_chk,
+                    0x01199370: _s_tail,
+                },
+                label=f"{w_pc:08x}_{ci}",
+            )
+
+    # --- 9c. 0x018b33c0 ---
+    g_slot = HEAP_BASE + 0x4000
+    for ci, (st4e8, g620, own_id) in enumerate([
+        (0, 0, 0x11223344),
+        (2, 0, 0x11223344),
+        (3, 0, 0x11223344),
+        (1, 0xAABBCCDD, 0x11223344),  # occupied -> state=3, g+0x620 unchanged
+        (1, 0, 0x55667788),           # free -> claims g+0x620=own_id, state=2
+        (1, 0, 0),                    # free, own_id=0 -> state=2
+    ]):
+        def _s_base(ctx, pc):
+            ctx.log.append(("01885950", ctx.get_x(0)))
+
+        h.run_both(
+            0x018b33c0,
+            x_in={0: act},
+            mem_init={
+                0x042d3eb8: u64(g_slot),
+                g_slot: u64(g_obj),
+                g_obj + 0x620: u32(g620),
+                act + 0x48: u64(owner),
+                act + 0x4e8: u32(st4e8),
+                owner + 0x230: u32(own_id),
+            },
+            check_ranges=[(act + 0x4e8, 4), (g_obj + 0x620, 4)],
+            stubs={0x01885950: _s_base},
+            label=f"018b33c0_{ci}",
+        )
+
+    # --- 9d. 0x018b8600 ---
+    fx_slot = HEAP_BASE + 0x4020
+    for ci, (st280, f534_bits) in enumerate([
+        (0, 0x3f800000),
+        (3, 0x3f800000),
+        (5, 0x3f800000),
+        (6, 0x3f800000),
+        (4, 0x3fc00000),  # 1.5f
+        (7, 0x80000000),  # -0.0f
+        (4, 0x7fc12345),  # qNaN payload preserved bit-exact!
+        (7, 0x7f801234),  # sNaN payload preserved bit-exact!
+    ]):
+        def _s_base(ctx, pc):
+            ctx.log.append(("01885950", ctx.get_x(0)))
+
+        def _s_f588a0(ctx, pc):
+            ctx.log.append(("01f588a0", ctx.get_x(0), ctx.get_x(1)))
+            ctx.wr(ctx.get_x(0), u64(0xDEAD0000 | ctx.get_x(1)))
+
+        def _s_4be580(ctx, pc):
+            tag = struct.unpack("<Q", ctx.rd(ctx.get_x(2), 8))[0]
+            ctx.log.append((
+                "014be580",
+                ctx.get_x(0), ctx.get_x(1), ctx.get_x(2), ctx.get_x(3),
+                ctx.get_s_bits(0), tag,
+            ))
+
+        h.run_both(
+            0x018b8600,
+            x_in={0: act},
+            mem_init={
+                0x042d3e60: u64(fx_slot),
+                fx_slot: u64(fx_o),
+                act + 0x280: u32(st280),
+                act + 0x300: u64(pos_o),
+                act + 0x534: u32(f534_bits),
+            },
+            stubs={
+                0x01885950: _s_base,
+                0x01f588a0: _s_f588a0,
+                0x014be580: _s_4be580,
+            },
+            label=f"018b8600_{ci}",
+        )
+
+    # --- 9e. 0x018c3200 ---
+    for ci, (b4c8, r3240) in enumerate([
+        (0, 0),
+        (0, 1),
+        (0, 2),     # bit 0 clear -> stores 0!
+        (0, 3),     # bit 0 set -> stores 1!
+        (1, 0),     # already nonzero -> skips 0x018c3240, stores 1
+        (0x5a, 0),  # nonzero != 1 -> skips 0x018c3240, normalizes to 1
+    ]):
+        def _s_3240(ctx, pc, _r=r3240):
+            ctx.log.append(("018c3240", ctx.get_x(0)))
+            ctx.set_x(0, _r)
+
+        def _s_base(ctx, pc):
+            ctx.log.append(("tail_01885950", ctx.get_x(0)))
+
+        h.run_both(
+            0x018c3200,
+            x_in={0: act},
+            mem_init={act + 0x4c8: bytes([b4c8])},
+            check_ranges=[(act + 0x4c8, 1)],
+            stubs={
+                0x018c3240: _s_3240,
+                0x01885950: _s_base,
+            },
+            label=f"018c3200_{ci}",
+        )
+
+    # --- 9f. 0x018a7d40 ---
+    # Uses real sead::Mathf::cSinCosTbl already in main NSO (pointed to by GOT 0x042d1428)!
+    for ci, (st280, ang520, px, py, pz) in enumerate([
+        (0, 0x00000000, 1.0, 2.0, 3.0),
+        (3, 0x40000000, 1.0, 2.0, 3.0),
+        (5, 0x80000000, 1.0, 2.0, 3.0),
+        (4, 0x00000000, 10.5, -2.25, 33.75),
+        (4, 0x00123456, -1.0, 0.0, 4.5),
+        (4, 0x40000000, 0.0, 0.0, 0.0),
+        (4, 0x7fffffff, 123.456, -78.9, 0.125),
+        (7, 0x80000000, -0.0, 1.0, -0.0),
+        (7, 0xc0abcdef, 5.5, 6.5, 7.5),
+        (7, 0xffffffff, 99.0, -100.0, 0.0001),
+        (4, 0x23456789, 1e-6, -1e6, 3.1415927),
+        (7, 0xdeadbeef, -42.0, 0.5, 17.25),
+    ]):
+        def _s_base(ctx, pc):
+            ctx.log.append(("01885950", ctx.get_x(0)))
+
+        def _s_f588a0(ctx, pc):
+            ctx.log.append(("01f588a0", ctx.get_x(0), ctx.get_x(1)))
+            ctx.wr(ctx.get_x(0), u64(0xCAFE0000 | ctx.get_x(1)))
+
+        def _s_4be590(ctx, pc):
+            tag = struct.unpack("<Q", ctx.rd(ctx.get_x(2), 8))[0]
+            mtx = struct.unpack("<12I", ctx.rd(ctx.get_x(3), 48))
+            ctx.log.append((
+                "014be590",
+                ctx.get_x(0), ctx.get_x(1), ctx.get_x(2), ctx.get_x(3),
+                ctx.get_s_bits(0), tag, mtx,
+            ))
+
+        h.run_both(
+            0x018a7d40,
+            x_in={0: act},
+            mem_init={
+                0x042d3e60: u64(fx_slot),
+                fx_slot: u64(fx_o),
+                act + 0x280: u32(st280),
+                act + 0x300: u64(pos_o),
+                act + 0x520: u32(ang520),
+                pos_o + 0x278: f32p(px) + f32p(py) + f32p(pz),
+            },
+            stubs={
+                0x01885950: _s_base,
+                0x01f588a0: _s_f588a0,
+                0x014be590: _s_4be590,
+            },
+            label=f"018a7d40_{ci}",
         )
 
 
@@ -1665,6 +1860,93 @@ def test_0115eb20(h: Harness):
         )
 
 
+def test_wave_j_skel_blend_callees(h: Harness):
+    """21-25. Wave J direct-call skeletal blend callees (0x0295cd80/d380/d3e0/a070/a100)."""
+    def _memset_silent(ctx, _pc):
+        dst, val, n = ctx.get_x(0), ctx.get_x(1) & 0xFF, ctx.get_x(2)
+        if n:
+            ctx.wr(dst, bytes([val]) * n)
+        ctx.set_x(0, dst)
+
+    # 21. 0x0295cd80: ClearResult
+    bl = HEAP_BASE + 0x1000
+    buf = HEAP_BASE + 0x2000
+    for cnt, fl in [(0, 0x02), (3, 0x01), (1, 0x10)]:
+        h.run_both(
+            0x0295cd80, x_in={0: bl},
+            mem_init={bl: u64(buf) + u16(0) + u16(cnt) + u32(fl), buf: b"\xA5" * (max(cnt, 1) * 0x50)},
+            check_ranges=[(bl + 0xc, 4), (buf, max(cnt, 1) * 0x50)],
+            stubs={0x0320e440: _memset_silent}, check_x0=True, label=f"0295cd80_cnt{cnt}",
+        )
+
+    # 22. 0x0295d380: BeginBlend
+    tbl = HEAP_BASE + 0x3000
+    for old_f, new_m in [(0, 0), (0, 2), (2, 1), (2, 3), (0xFF, 0)]:
+        h.run_both(
+            0x0295d380, x_in={0: bl, 1: new_m},
+            mem_init={
+                bl + 0xc: u32(old_f),
+                0x04318fc0: u64(tbl),
+                tbl + 0x00: u64(STUB_BASE + 0x400) + u64(0x20),        # adj=+0x10
+                tbl + 0x10: u64(STUB_BASE + 0x408) + u64((-16) & 0xFFFFFFFFFFFFFFFF),  # adj=-8
+            },
+            check_ranges=[(bl + 0xc, 4)],
+            stubs={
+                STUB_BASE + 0x400: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0))),
+                STUB_BASE + 0x408: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0))),
+            }, label=f"0295d380_{old_f}_{new_m}",
+        )
+
+    # 23. 0x0295d3e0: EndBlend (pure FP leaf)
+    for fl in (0x08, 0x09, 0x00):
+        mem_e = {bl: u64(buf) + u16(0) + u16(4) + u32(fl)}
+        weights = [0.0005, 1.0005, 2.5, -0.75]
+        for idx, w in enumerate(weights):
+            base = buf + idx * 0x50
+            mem_e[base] = b"".join(f32p(float(k + 1) * (idx + 1) * 0.375) for k in range(8))
+            mem_e[base + 0x44] = f32p(w)
+        h.run_both(
+            0x0295d3e0, x_in={0: bl}, mem_init=mem_e,
+            check_ranges=[(bl + 0xc, 4), (buf, 4 * 0x50)], label=f"0295d3e0_fl{fl:x}",
+        )
+    h.run_both(0x0295d3e0, x_in={0: bl}, mem_init={bl + 0xa: u16(0), bl + 0xc: u32(0x0A)},
+               check_ranges=[(bl + 0xc, 4)], label="0295d3e0_cnt0")
+
+    # 24. 0x0295a070: SkeletalAnimObj::Calculate (fast cache hit + miss)
+    anim = HEAP_BASE + 0x1000
+    frm = HEAP_BASE + 0x1400
+    for f_cur, f_new, idx_m in [(12.5, 12.5, 0), (12.5, 13.0, 2), (float("nan"), 0.0, 3)]:
+        h.run_both(
+            0x0295a070, x_in={0: anim},
+            mem_init={
+                anim + 0x08: u64(frm),
+                anim + 0x40: f32p(f_cur),
+                anim + 0x7c: u32(idx_m << 5),
+                frm: f32p(f_new),
+                0x04318f78: u64(tbl),
+                tbl + idx_m * 0x10: u64(STUB_BASE + 0x410) + u64(0x10),
+            },
+            check_ranges=[(anim + 0x40, 4)],
+            stubs={STUB_BASE + 0x410: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0)))},
+            label=f"0295a070_idx{idx_m}",
+        )
+
+    # 25. 0x0295a100: SkeletalAnimObj::ApplyTo
+    res = HEAP_BASE + 0x1800
+    for idx_m in (0, 5, 7):
+        h.run_both(
+            0x0295a100, x_in={0: anim, 1: HEAP_BASE + 0x5000},
+            mem_init={
+                anim + 0x68: u64(res),
+                res + 0x04: u32(idx_m << 12),
+                0x04318f80: u64(tbl),
+                tbl + idx_m * 0x10: u64(STUB_BASE + 0x418) + u64(0x08),
+            },
+            stubs={STUB_BASE + 0x418: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0), ctx.get_x(1)))},
+            label=f"0295a100_idx{idx_m}",
+        )
+
+
 def main():
     main_nso = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     assert main_nso.exists(), f"main NSO not found: {main_nso}"
@@ -1674,7 +1956,7 @@ def main():
         cnt = lib.test_t26_count()
         pcs = [lib.test_t26_pc(i) for i in range(cnt)]
         print(f"Loaded t26_island_hot: {cnt} registered PCs ({', '.join(f'0x{p:08x}' for p in pcs[:6])}, ...)")
-        assert cnt == 26, f"Expected 26 registered PCs (20 primary + 6 thunks), got {cnt}"
+        assert cnt == 38, f"Expected 38 registered PCs (25 primary + 6 thunks + 7 wrappers), got {cnt}"
 
         h = Harness(main_nso, lib)
         suites = [
@@ -1687,6 +1969,7 @@ def main():
             test_0101adc0,
             test_02c75760,
             test_01885950_and_thunks,
+            test_01885950_subclass_wrappers,
             test_01793d00,
             test_0176c880,
             test_017c24a0,
@@ -1698,13 +1981,14 @@ def main():
             test_02b50b30,
             test_02abd170,
             test_0115eb20,
+            test_wave_j_skel_blend_callees,
         ]
         for fn in suites:
             before = h.passed
             fn(h)
-            print(f"  PASS {fn.__name__:28s}: {h.passed - before:2d} vectors (0-ULP bit-exact)")
+            print(f"  PASS {fn.__name__:32s}: {h.passed - before:2d} vectors (0-ULP bit-exact)")
 
-        print(f"\nALL {h.passed} / {h.passed} UNICORN ARM64 DIFFERENTIAL VECTORS PASSED (26/26 PCs, 0-ULP)!")
+        print(f"\nALL {h.passed} / {h.passed} UNICORN ARM64 DIFFERENTIAL VECTORS PASSED (38/38 PCs, 0-ULP)!")
 
 
 if __name__ == "__main__":

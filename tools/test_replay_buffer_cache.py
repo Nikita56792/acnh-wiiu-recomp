@@ -57,32 +57,57 @@ int main(void) {
     puts("PASS: complete payload, interior transforms and partial words affect cache validation");
     memcpy(snapshot,src,512);
     RingUboCacheEntry *e=&s_ring_ubo_cache[0];
-    *e=(RingUboCacheEntry){.gen=1,.sub_gen=1,.src=src,.src_size=512,.sz=512,.dst=snapshot};
+    RingUboCacheCold  *c=&s_ring_ubo_cold[0];
+    *e=(RingUboCacheEntry){
+        .src=src,.dst=snapshot,.gen=1,.sub_gen=1,.src_size=512,
+        .sz_blocks=RING_UBO_PACK_SZ(512,true),.mut_gen=1,
+    };
+    *c=(RingUboCacheCold){.p0=0xFFFFFFFFu,.dgen=0,.p1_delta=0,.flags=RING_UBO_COLD_COH,.miss_streak=0};
     int reuse=-1;
     assert(ring_ubo_cache_lookup(src,512,0,&reuse)==e);
+    assert(ring_ubo_lru_victim(0)==1u); // way 0 became MRU -> way 1 is victim
     e->sub_gen=1;
     // Offset 128 lies outside all four old 16-byte samples for a 512-byte payload.
     src[128]^=1;
     assert(ring_ubo_cache_lookup(src,512,0,&reuse)==NULL);
     assert(e->gen==0 && reuse==0);
-    puts("PASS: cross-submit interior write rejects a stale UBO snapshot");
+    // Verify 2-way 1-bit LRU toggle on way 1 hit without moving structs
+    memcpy(snapshot,src,512);
+    RingUboCacheEntry *e1=&s_ring_ubo_cache[1];
+    RingUboCacheCold  *c1=&s_ring_ubo_cold[1];
+    *e1=(RingUboCacheEntry){
+        .src=src,.dst=snapshot,.gen=1,.sub_gen=2,.src_size=512,
+        .sz_blocks=RING_UBO_PACK_SZ(512,true),.mut_gen=1,
+    };
+    *c1=(RingUboCacheCold){.p0=0xFFFFFFFFu,.dgen=0,.p1_delta=0,.flags=RING_UBO_COLD_COH,.miss_streak=0};
+    assert(ring_ubo_cache_lookup(src,512,0,&reuse)==e1);
+    assert(ring_ubo_lru_victim(0)==0u); // way 1 became MRU -> way 0 is victim
+    assert(s_ring_ubo_cache[0].gen==0 && s_ring_ubo_cache[1].src==src); // ZERO struct move!
+    puts("PASS: cross-submit interior write rejects stale UBO snapshot & 2-way 1-bit LRU avoids struct moves");
     return 0;
 }
 '''
 
 
 def make_program(source):
-    a = source.index('typedef struct RingUboCacheEntry')
-    b = source.index('} RingUboCacheEntry;', a) + len('} RingUboCacheEntry;')
+    a = source.index('#define RING_UBO_SZ_MASK')
+    b = source.index('} RingUboCacheCold;', a) + len('} RingUboCacheCold;')
     helpers = function(source, 'ubo_content_hash') + '\n' + function(source, 'ubo_quick_hash')
     helpers += '\n' + function(source, 'ubo_quick_hash_bswap32') + '\n' + function(source, 'buf_eq_bswap32') + '\n' + source[a:b]
     helpers += '''
-#define RING_UBO_WAYS 4u
-static RingUboCacheEntry s_ring_ubo_cache[RING_UBO_WAYS];
+#define RING_UBO_SETS 32u
+#define RING_UBO_WAYS 2u
+static RingUboCacheEntry s_ring_ubo_cache[RING_UBO_SETS * RING_UBO_WAYS];
+static RingUboCacheCold  s_ring_ubo_cold[RING_UBO_SETS * RING_UBO_WAYS];
+static uint32_t s_ring_ubo_lru[RING_UBO_SETS >> 5];
 static uint32_t s_ring_cache_gen=1, s_coh_sub_gen=2;
 static uint16_t s_cur_mut_gen=1;
 static bool mut_gen_pages_clean(uint32_t a,uint32_t b,uint16_t g) {(void)a;(void)b;(void)g;return true;}
+static uint64_t g_to_guest(const void *p) { return (uint64_t)(uintptr_t)p; }
+static uint32_t gx2_guest_dirty_gen_at(uint64_t ga, uint64_t sz, bool *coh) { (void)ga; (void)sz; *coh = true; return 0u; }
 '''
+    helpers += function(source, 'ring_ubo_lru_mark_mru') + '\n'
+    helpers += function(source, 'ring_ubo_lru_victim') + '\n'
     helpers += function(source, 'ring_ubo_cache_lookup')
     return HARNESS.replace('// HELPERS', helpers)
 

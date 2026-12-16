@@ -30,6 +30,7 @@
    23.  0x0149aab0: FieldObj::submitDraw (200i)
    24.  0x02ae7b10: gsys::Model::applyShaderAndDraw (223i)
 """
+import os
 import ctypes
 import math
 import random
@@ -58,10 +59,7 @@ sys.path.insert(0, str(ROOT / "tools" / "recomp"))
 from nso import Nso, R_AARCH64_RELATIVE
 
 DEFAULT_MAIN_NSO = ROOT / "build" / "title" / "content" / "exefs" / "main"
-FALLBACK_MAIN_NSO = Path(
-    "../game/decrypted/"
-    "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"
-)
+FALLBACK_MAIN_NSO = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main"
 
 MAIN_BASE  = 0x01000000
 RET_LR     = 0x00800000
@@ -1041,6 +1039,36 @@ def test_13_01794d20(h: Harness):
         label="01794d20_mixed",
     )
 
+    # Verify static PC-table of 9 real 1-insn `ret` WorldMgr v48 slots against real main NSO!
+    noop_pcs = [
+        0x01661b70, 0x01660db0, 0x0173b880,
+        0x0175e2f0, 0x0178df20, 0x01791640,
+        0x01797c30, 0x0179cf20, 0x017a20b0,
+    ]
+    mem2 = {
+        mgr + 0x140: u32(0xdeadbeef),
+        vt1 + 0x48: u64(fn1),
+        vt2 + 0x48: u64(fn2),
+        sub1: u64(vt1),
+        sub2: u64(vt2),
+        mgr + 0x40 + 0 * 8: u64(sub1),
+        mgr + 0x40 + 20 * 8: u64(sub2),
+    }
+    for idx, npc in enumerate(noop_pcs):
+        vt_n = HEAP_BASE + 0x2200 + idx * 0x80
+        sub_n = HEAP_BASE + 0x3400 + idx * 0x40
+        mem2[vt_n + 0x48] = u64(npc)
+        mem2[sub_n] = u64(vt_n)
+        mem2[mgr + 0x40 + (idx + 2) * 8] = u64(sub_n)
+    h.run_both(
+        0x01794d20,
+        x_in={0: mgr},
+        mem_init=mem2,
+        check_ranges=[(mgr + 0x140, 4)],
+        stubs={fn1: s1, fn2: s2},
+        label="01794d20_noop_ret_table",
+    )
+
 
 def test_14_01055e20(h: Harness):
     obj = HEAP_BASE + 0x1000
@@ -1747,6 +1775,75 @@ def test_24_02ae7b10(h: Harness):
         )
 
 
+def test_25_to_27_wave_j_model_inst(h: Harness):
+    """25-27. Wave J callees of 0x02ae7b10: 0x029ca9b0, 0x02ae8410, 0x02ae82f0."""
+    # 25. 0x029ca9b0: agl::driver::NVN::setPrimitiveRestart
+    ctx_cb = HEAP_BASE + 0x1000
+    s_pr = struct.unpack_from("<Q", h.main_img_clean, 0x04318798 - MAIN_BASE)[0]
+    for w2_v in (0, 0xFFFF, 0xFFFFFFFF):
+        h.run_both(
+            0x029ca9b0, x_in={0: HEAP_BASE + 0x1100, 1: ctx_cb, 2: w2_v},
+            mem_init={ctx_cb + 0xc0: u64(0x06450000), s_pr: u64(STUB_BASE + 0x600)},
+            stubs={STUB_BASE + 0x600: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0), ctx.get_x(1), ctx.get_x(2)))},
+            label=f"029ca9b0_w2={w2_v:x}",
+        )
+
+    # 26. 0x02ae8410: gsys::ModelInstance::bindUniformBlock
+    inst = HEAP_BASE + 0x1200
+    arr = HEAP_BASE + 0x1400
+    ubo0 = HEAP_BASE + 0x1800
+    ubo1 = HEAP_BASE + 0x1900
+    for tag, slot2c, cnt, w2_i, w3_i in [
+        ("neg1", 0xFFFFFFFF, 2, 0, 0),
+        ("in_bounds", 5, 2, 1, 3),
+        ("oob_clamp", 7, 2, 5, 2),
+    ]:
+        h.run_both(
+            0x02ae8410, x_in={0: inst, 1: ctx_cb, 2: w2_i, 3: w3_i},
+            mem_init={
+                inst + 0x08: u32(cnt),
+                inst + 0x10: u64(arr),
+                inst + 0x2c: u32(slot2c),
+                arr + 0x00: u64(ubo0) + u32(0x100) + u32(0) + u64(0x40),
+                arr + 0x20: u64(ubo1) + u32(0x200) + u32(0) + u64(0x80),
+                ubo0 + 0x70: u64(0x10001000),
+                ubo1 + 0x70: u64(0x20002000),
+            },
+            stubs={0x01661000: lambda ctx, pc: ctx.log.append((
+                pc, ctx.get_x(0), ctx.get_x(1),
+                struct.unpack("<Q", ctx.rd(ctx.get_x(2), 8))[0],
+                ctx.get_x(3), ctx.get_x(4), ctx.get_x(5),
+            ))},
+            check_x0=True, label=f"02ae8410_{tag}",
+        )
+
+    # 27. 0x02ae82f0: gsys::ModelInstance::drawIndirect
+    drv_slot = struct.unpack_from("<Q", h.main_img_clean, 0x0430dda0 - MAIN_BASE)[0]
+    s_draw = struct.unpack_from("<Q", h.main_img_clean, 0x043187d0 - MAIN_BASE)[0]
+    for w2_i in (0, 1, 5):
+        h.run_both(
+            0x02ae82f0, x_in={0: inst, 1: ctx_cb, 2: w2_i},
+            mem_init={
+                drv_slot: u64(HEAP_BASE + 0x2000),
+                s_draw: u64(STUB_BASE + 0x608),
+                ctx_cb + 0xc0: u64(0x06450000),
+                inst + 0x08: u32(2),
+                inst + 0x10: u64(arr),
+                inst + 0x28: u32(2),
+                inst + 0x30: u32(0xFFFF),
+                arr + 0x00: u64(ubo0) + u64(0x100),
+                arr + 0x20: u64(ubo1) + u64(0x200),
+                ubo0 + 0x70: u64(0x30000000),
+                ubo1 + 0x70: u64(0x40000000),
+            },
+            stubs={
+                0x029ca9b0: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0), ctx.get_x(1), ctx.get_x(2))),
+                STUB_BASE + 0x608: lambda ctx, pc: ctx.log.append((pc, ctx.get_x(0), ctx.get_x(1), ctx.get_x(2), ctx.get_x(3), ctx.get_x(4))),
+            },
+            label=f"02ae82f0_w2={w2_i}",
+        )
+
+
 def main():
     main_nso = DEFAULT_MAIN_NSO if DEFAULT_MAIN_NSO.exists() else FALLBACK_MAIN_NSO
     if not main_nso.exists():
@@ -1758,7 +1855,7 @@ def main():
         n = lib.test_t27_count()
         pcs = [lib.test_t27_pc(i) for i in range(n)]
         print(f"Loaded t27_cold_leaves table: {n} PCs -> {[f'0x{p:08x}' for p in pcs]}")
-        assert n == 24, f"Expected 24 PCs, got {n}"
+        assert n == 27, f"Expected 27 PCs, got {n}"
 
         h = Harness(main_nso, lib)
         tests = [
@@ -1783,6 +1880,7 @@ def main():
             ("22. 0x02b4e5b0", test_22_02b4e5b0),
             ("23. 0x0149aab0", test_23_0149aab0),
             ("24. 0x02ae7b10", test_24_02ae7b10),
+            ("25-27. Wave J ModelInst callees", test_25_to_27_wave_j_model_inst),
         ]
         for name, fn in tests:
             before = h.passed

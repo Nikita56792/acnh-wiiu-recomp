@@ -19,6 +19,7 @@ bool        acnh_bot_should_dump_watermarks(void);
 // State-observer hooks (no-ops when bot is disabled)
 void        acnh_bot_on_present(uint64_t frame, uint32_t frame_draws);
 void        acnh_bot_on_eventflow(const char *ev_name);
+void        acnh_bot_on_stage_change(const char *stage_name);
 void        acnh_bot_on_heap_create(const char *heap_name, uint64_t req_bytes);
 void        acnh_bot_on_player_heap(uint64_t heap_ga);
 void        acnh_bot_on_npc_heap(uint64_t heap_ga);

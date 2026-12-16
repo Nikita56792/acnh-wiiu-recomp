@@ -15,6 +15,7 @@ Runs Unicorn UC_ARCH_ARM64 directly on the real ACNH v1.0.0 `main` NSO binary by
   - Exact return values (x0 where non-void)
   - Strict ABI preservation of ALL callee-saved registers (x19..x29, x30, sp)
 """
+import os
 import ctypes
 import random
 import struct
@@ -39,8 +40,7 @@ from nso import Nso, R_AARCH64_RELATIVE
 
 MAIN_NSO_CANDIDATES = [
     ROOT / "build" / "title" / "content" / "exefs" / "main",
-    Path("../game/decrypted/"
-         "bd68bf29c8500e9c88ca844e1a6f77e8/0/main"),
+    Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "exefs/main",
 ]
 
 MAIN_BASE  = 0x01000000
@@ -956,6 +956,478 @@ def test_06_field_render_cache_pass2(r: DifferentialRunner, rng: random.Random):
     return cnt
 
 
+def test_07_doubutsugo_sync(r: DifferentialRunner, rng: random.Random):
+    """0x0201c830: DoubutsugoMgr::sync (exact Unicorn AArch64 differential check)."""
+    cnt = 0
+    for idx, (mgr_off, init_flag) in enumerate([
+        (0x10000, 1),
+        (0x20000, 0),
+        (0x30000, 0xFF),
+        (0x40000, 0x01),
+    ]):
+        mgr_va = HEAP_BASE + mgr_off
+        r.reset_heap()
+        r.w8(0x04602EBC, init_flag)
+
+        def mk_wait(tag):
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append((tag, ctx.get_x(0)))
+                    ctx.set_x(0, 1)
+                return fn
+            return factory
+
+        def mk_post():
+            def factory(log):
+                def fn(ctx: MemCtx, pc: int):
+                    log.append(("0201de90", ctx.get_x(0)))
+                    # Verify [0x04602ebc] has NOT been cleared yet before 0x0201de90 returns!
+                    log.append(("flag_during_de90", ctx.r8(0x04602EBC)))
+                return fn
+            return factory
+
+        r.run_diff(
+            0x0201C830, args_x=(mgr_va,),
+            stubs={
+                0x03200F50: mk_wait("job_wait"),
+                0x0201DE90: mk_post(),
+            },
+            check_mem=[(0x04602EBC, 1)],
+            label=f"0201c830_case{idx}",
+        )
+        cnt += 1
+    return cnt
+
+
+def test_08_deferred_doubutsugo_protocol():
+    """Compile non-standalone game_hot_hle_t14_wait.c and verify 1-frame deferred Doubutsugo sync."""
+    harness_c = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "rt.h"
+#ifdef __APPLE__
+#undef ACNH_HOT
+#define ACNH_HOT
+#endif
+#include "game_hot_hle_t14_wait.c"
+
+volatile uint32_t g_nvn_last_frame_draws = 0u;
+volatile uint32_t g_audren_active = 0u;
+uint8_t *g_guest_base = NULL;
+
+static int s_mock_core = WIIU_CORE_MAIN;
+static int s_c2_submit_ret = 1;
+static int s_c2_submit_calls = 0;
+static int s_c2_join_calls = 0;
+static int s_c2_frc_active_at_submit = -1;
+static int s_c2_frc_active_at_join = -1;
+volatile uint32_t g_gx2_replaying = 1u;
+static int s_c0_submit_ret = 1;
+static int s_c0_submit_calls = 0;
+static int s_c0_join_calls = 0;
+static int s_c0_frc_active_at_submit = -1;
+static int s_c0_frc_active_at_join = -1;
+static void (*s_pending_c0_fn)(Cpu *, uint64_t, uint64_t) = NULL;
+static uint64_t s_pending_c0_a0 = 0, s_pending_c0_a1 = 0;
+static int s_p1_calls = 0, s_p2_calls = 0;
+static int s_exec_calls = 0;
+static void (*s_pending_c2_fn)(Cpu *, uint64_t, uint64_t) = NULL;
+static uint64_t s_pending_c2_a0 = 0, s_pending_c2_a1 = 0;
+
+int wiiu_current_core(void) { return s_mock_core; }
+bool t12_c2_mainscene_submit(void (*fn)(Cpu *c, uint64_t arg0, uint64_t arg1),
+                             uint64_t arg0, uint64_t arg1) {
+    s_c2_submit_calls++;
+    s_c2_frc_active_at_submit = (int)g_frc_active;
+    if (!s_c2_submit_ret) return false;
+    s_pending_c2_fn = fn;
+    s_pending_c2_a0 = arg0;
+    s_pending_c2_a1 = arg1;
+    return true;
+}
+void t12_c2_mainscene_join(void) {
+    s_c2_join_calls++;
+    s_c2_frc_active_at_join = (int)g_frc_active;
+    if (s_pending_c2_fn) {
+        Cpu c2;
+        memset(&c2, 0, sizeof(c2));
+        c2.mem = g_guest_base;
+        c2.sp  = 0x04700000ull;
+        void (*fn)(Cpu *, uint64_t, uint64_t) = s_pending_c2_fn;
+        s_pending_c2_fn = NULL;
+        fn(&c2, s_pending_c2_a0, s_pending_c2_a1);
+    }
+}
+bool t12_c0_mainscene_submit_bg(void (*fn)(Cpu *c, uint64_t arg0, uint64_t arg1),
+                                uint64_t arg0, uint64_t arg1) {
+    s_c0_submit_calls++;
+    s_c0_frc_active_at_submit = (int)g_frc_active;
+    if (!s_c0_submit_ret) return false;
+    s_pending_c0_fn = fn;
+    s_pending_c0_a0 = arg0;
+    s_pending_c0_a1 = arg1;
+    return true;
+}
+void t12_c0_mainscene_join(void) {
+    s_c0_join_calls++;
+    s_c0_frc_active_at_join = (int)g_frc_active;
+    if (s_pending_c0_fn) {
+        Cpu c0;
+        memset(&c0, 0, sizeof(c0));
+        c0.mem = g_guest_base;
+        c0.sp  = 0x04600000ull;
+        void (*fn)(Cpu *, uint64_t, uint64_t) = s_pending_c0_fn;
+        s_pending_c0_fn = NULL;
+        fn(&c0, s_pending_c0_a0, s_pending_c0_a1);
+    }
+}
+
+static int s_try_wait_ret = 0;
+static int s_try_wait_calls = 0;
+static int s_wait_calls = 0;
+static uint64_t s_last_le_va = 0;
+static int s_de90_calls = 0;
+static uint64_t s_last_de90_arg = 0;
+static int s_cs_locks = 0, s_cs_unlocks = 0;
+static int s_orig_d1c0_calls = 0, s_orig_a7f0_calls = 0;
+static int s_orig_flag_seen = -1;
+
+static HostFn s_wrap_d1c0 = NULL;
+static HostFn s_wrap_a7f0 = NULL;
+
+static void mock_orig_d1c0(Cpu *c) {
+    s_orig_d1c0_calls++;
+    s_orig_flag_seen = c->mem[0x04602ebcu];
+}
+static void mock_orig_a7f0(Cpu *c) {
+    s_orig_a7f0_calls++;
+    s_orig_flag_seen = c->mem[0x04602ebcu];
+}
+
+void hle_override(uint64_t pc, HostFn fn, const char *name) {
+    (void)name;
+    if (pc == 0x0201d1c0ull) s_wrap_d1c0 = fn;
+    if (pc == 0x0201a7f0ull) s_wrap_a7f0 = fn;
+}
+GuestFn dispatch_lookup(uint64_t pc) {
+    if (pc == 0x0201d1c0ull) return mock_orig_d1c0;
+    if (pc == 0x0201a7f0ull) return mock_orig_a7f0;
+    return NULL;
+}
+void rt_dispatch(Cpu *c) {
+    if (c->pc == 0x0201de90ull) {
+        s_de90_calls++;
+        s_last_de90_arg = c->x[0];
+        return;
+    }
+    if (c->pc == 0x0103fe00ull) {
+        le_st64(c->mem + (uint32_t)c->x[0], 0x03500000ull);
+        le_st8(c->mem + (uint32_t)c->x[0] + 0xau, 1u);
+        return;
+    }
+    if (c->pc == 0x03600020ull) { // actor vfn20 RTTI ok
+        c->x[0] = 1ull;
+        return;
+    }
+    if (c->pc == 0x01133c80ull) { c->x[0] = 0x03510000ull; return; }
+    if (c->pc == 0x0152bd40ull || c->pc == 0x0152c400ull ||
+        c->pc == 0x0156be40ull || c->pc == 0x0156c010ull ||
+        c->pc == 0x0156bf80ull || c->pc == 0x0152c0e0ull) {
+        return;
+    }
+    if (c->pc == 0x01565070ull) { c->x[0] = 0x03520000ull; return; }
+    if (c->pc == 0x010c29b0ull || c->pc == 0x010c2a10ull || c->pc == 0x010c2a90ull) {
+        s_exec_calls++;
+        return;
+    }
+    assert(0 && "unexpected rt_dispatch");
+}
+uint64_t lda8(Cpu *c, uint64_t addr) { return (uint64_t)c->mem[(uint32_t)addr]; }
+size_t g_guest_arena_size = (size_t)GUEST_SIZE;
+void wiiu_atomic_lock(uint32_t bucket) { (void)bucket; }
+void wiiu_atomic_unlock(uint32_t bucket) { (void)bucket; }
+WiiuMutex *wiiu_mutex_create(void) { return NULL; }
+void wiiu_mutex_lock(WiiuMutex *m) { (void)m; }
+void wiiu_mutex_unlock(WiiuMutex *m) { (void)m; }
+WiiuCond *wiiu_cond_create(void) { return NULL; }
+bool wiiu_cond_timedwait_ns(WiiuCond *cv, WiiuMutex *m, uint64_t ns) {
+    (void)cv; (void)m; (void)ns;
+    return false;
+}
+void wiiu_cond_broadcast(WiiuCond *cv) { (void)cv; }
+void wiiu_sleep_ns(uint64_t ns) { (void)ns; }
+void wiiu_log(const char *fmt, ...) { (void)fmt; }
+void hle_sead_cs_lock(Cpu *c) { (void)c; s_cs_locks++; }
+void hle_sead_cs_unlock(Cpu *c) { (void)c; s_cs_unlocks++; }
+void hle_game_01539320(Cpu *c) {
+    s_p1_calls++;
+    (void)game_hot_hle_t14_frc_alloc_slot();
+    le_st32(c->mem + (uint32_t)c->x[0] + 0xf8u, le_ld32(c->mem + (uint32_t)c->x[0] + 0xf8u) + 1u);
+    c->x[0] = 1ull;
+}
+void hle_game_015395f0(Cpu *c) {
+    s_p2_calls++;
+    (void)game_hot_hle_t14_frc_alloc_slot();
+    le_st32(c->mem + (uint32_t)c->x[0] + 0xf8u, le_ld32(c->mem + (uint32_t)c->x[0] + 0xf8u) + 1u);
+    c->x[0] = 1ull;
+}
+void hle_game_031ff260(Cpu *c) { (void)c; }
+void hle_game_03201100(Cpu *c) { (void)c; }
+void hle_nn_os_signal_light_event(Cpu *c) { (void)c; }
+void hle_nn_os_clear_light_event(Cpu *c) { (void)c; }
+void hle_nn_os_wait_light_event(Cpu *c) {
+    s_wait_calls++;
+    s_last_le_va = c->x[0];
+}
+void hle_nn_os_try_wait_light_event(Cpu *c) {
+    s_try_wait_calls++;
+    s_last_le_va = c->x[0];
+    c->x[0] = (uint64_t)s_try_wait_ret;
+}
+
+int main(void) {
+    uint8_t *mem = (uint8_t *)calloc(1u, 0x05000000u);
+    assert(mem != NULL);
+    g_guest_base = mem;
+    Cpu c;
+    memset(&c, 0, sizeof(c));
+    c.mem = mem;
+    c.sp  = 0x04800000ull;
+
+    game_hot_hle_t14_wait_register();
+    assert(s_wrap_d1c0 != NULL && s_wrap_a7f0 != NULL);
+
+    uint32_t mgr  = 0x03500000u;
+    uint32_t pool = 0x03700000u;
+    le_st64(mem + pool, 0x042ce160ull);                // standard mc::JobPool vtable
+    le_st64(mem + mgr + 0xbf3b0u + 0x20u, (uint64_t)pool);
+
+    // Case 1: Loading (< 60 draws) -> must block immediately, never defer.
+    g_nvn_last_frame_draws = 10u;
+    mem[0x04602ebcu] = 1u;
+    c.x[0] = mgr;
+    hle_game_0201c830(&c);
+    assert(s_wait_calls == 1 && s_try_wait_calls == 0);
+    assert(s_last_le_va == (uint64_t)mgr + 0xbf3b0ull + 0x58ull + 0x20ull);
+    assert(s_de90_calls == 1 && s_last_de90_arg == (uint64_t)mgr + 0xe30ull);
+    assert(mem[0x04602ebcu] == 0u);
+
+    // Case 2: 3D gameplay (>= 60 draws), job already done (try_wait == 1) -> immediate sync!
+    g_nvn_last_frame_draws = 500u;
+    s_try_wait_ret = 1;
+    mem[0x04602ebcu] = 1u;
+    c.x[0] = mgr;
+    hle_game_0201c830(&c);
+    assert(s_try_wait_calls == 1 && s_wait_calls == 1);
+    assert(s_last_le_va == (uint64_t)mgr + 0xbf428ull);
+    assert(s_de90_calls == 2 && mem[0x04602ebcu] == 0u);
+
+    // Case 3: 3D gameplay (>= 60 draws), job still running (try_wait == 0) -> DEFER!
+    s_try_wait_ret = 0;
+    mem[0x04602ebcu] = 1u;
+    c.x[0] = mgr;
+    hle_game_0201c830(&c);
+    assert(s_try_wait_calls == 2 && s_wait_calls == 1 && s_de90_calls == 2);
+    assert(mem[0x04602ebcu] == 1u); // still in flight!
+
+    // Sync via game_hot_hle_t14_sync_deferred_doubutsugo (as SoundMgr::calc does) — preserves x0..x7, v0..v7, lr!
+    for (int i = 0; i < 8; i++) {
+        c.x[i] = 0x1000ull + (uint64_t)i;
+        c.v[i].b[0] = (uint8_t)(0xA0 + i);
+    }
+    c.x[30] = 0x02055e74ull;
+    game_hot_hle_t14_sync_deferred_doubutsugo(&c);
+    assert(s_wait_calls == 2 && s_de90_calls == 3 && mem[0x04602ebcu] == 0u);
+    assert(s_cs_locks == 1 && s_cs_unlocks == 1);
+    for (int i = 0; i < 8; i++) {
+        assert(c.x[i] == 0x1000ull + (uint64_t)i);
+        assert(c.v[i].b[0] == (uint8_t)(0xA0 + i));
+    }
+    assert(c.x[30] == 0x02055e74ull);
+
+    // Second sync call is a no-op
+    game_hot_hle_t14_sync_deferred_doubutsugo(&c);
+    assert(s_wait_calls == 2 && s_de90_calls == 3);
+
+    // Case 4: Defer again, then invoke submit wrapper (0x0201d1c0) -> must sync BEFORE original submit sees flag!
+    mem[0x04602ebcu] = 1u;
+    c.x[0] = mgr;
+    hle_game_0201c830(&c);
+    assert(mem[0x04602ebcu] == 1u);
+    c.x[0] = mgr;
+    s_orig_flag_seen = -1;
+    s_wrap_d1c0(&c);
+    assert(s_orig_d1c0_calls == 1 && s_orig_flag_seen == 0);
+    assert(s_wait_calls == 3 && s_de90_calls == 4 && mem[0x04602ebcu] == 0u);
+
+    // Case 5: Defer again, then invoke dtor wrapper (0x0201a7f0) -> must sync BEFORE original dtor runs!
+    mem[0x04602ebcu] = 1u;
+    c.x[0] = mgr;
+    hle_game_0201c830(&c);
+    assert(mem[0x04602ebcu] == 1u);
+    c.x[0] = mgr;
+    s_orig_flag_seen = -1;
+    s_wrap_a7f0(&c);
+    assert(s_orig_a7f0_calls == 1 && s_orig_flag_seen == 0);
+    assert(s_wait_calls == 4 && s_de90_calls == 5 && mem[0x04602ebcu] == 0u);
+
+    // ---- Wave K FieldRenderCache Pass 2 & Pass 1 AsysParalellExecutor bypass checks ----
+    uint32_t self_va  = 0x03400000u;
+    uint32_t x20_va   = 0x03410000u;
+    uint32_t exec_va  = 0x03420000u;
+    uint32_t guard_va = 0x03430000u;
+    uint32_t vtbl_va  = 0x03440000u;
+    uint32_t scene_slot = 0x03450000u;
+    uint32_t scene_va = 0x03460000u;
+    uint32_t x25_va   = 0x03470000u;
+    uint32_t exec_slot = 0x03480000u;
+    uint32_t got_1ba8  = 0x03490000u;
+
+    le_st32(mem + 0x042d1d70u, guard_va);
+    mem[guard_va] = 1u; // guard already initialized
+    le_st32(mem + 0x03500000u, vtbl_va); // actor vtable
+    le_st64(mem + vtbl_va + 0x20u, 0x03600020ull); // actor vfn20
+    le_st32(mem + 0x042d3d68u, exec_slot);
+    le_st64(mem + exec_slot, (uint64_t)exec_va);
+    le_st32(mem + 0x042d0780u, scene_slot);
+    le_st32(mem + scene_slot, scene_va);
+    le_st32(mem + scene_va + 0xd0u, x25_va);
+    le_st32(mem + 0x042d1ba8u, got_1ba8);
+    le_st64(mem + got_1ba8, 0x03520000ull);
+    le_st64(mem + 0x03520000u + 0xa8u, (uint64_t)x20_va);
+    le_st64(mem + 0x03520000u + 0xb0u, 0x03530000ull); // Pass 1 grid != 0
+
+    // Standard delegates for Pass 1 & Pass 2
+    le_st8(mem + self_va + 8u, 1u);
+    le_st64(mem + self_va + 0x18u, (uint64_t)self_va);
+    le_st64(mem + self_va + 0x20u, 0x01539320ull);
+    le_st64(mem + self_va + 0x78u, (uint64_t)self_va);
+    le_st64(mem + self_va + 0x80u, 0x015395f0ull);
+    le_st64(mem + self_va + 0x100u, (uint64_t)x20_va);
+
+    // Case 6: Pass 2 with c_total == 0 (empty frustum) -> inline only, 0 submit, 0 AsysExec
+    le_st32(mem + self_va + 0xe0u, 0u); le_st32(mem + self_va + 0xe4u, 0u);
+    le_st32(mem + self_va + 0xf0u, 10u); le_st32(mem + self_va + 0xf4u, 10u);
+    le_st32(mem + x20_va + 0x18u, 20u); le_st32(mem + x20_va + 0x1cu, 20u);
+    le_st32(mem + x20_va + 0x28u, 30u); le_st32(mem + x20_va + 0x2cu, 30u);
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    g_audren_active = 0u; s_mock_core = WIIU_CORE_MAIN; s_c2_submit_ret = 1;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 1 && s_c2_submit_calls == 0 && s_c2_join_calls == 0 && s_exec_calls == 0);
+    assert(g_frc_active == 0u);
+
+    // Case 7: Pass 2 with c_total == 24 (6x4) -> inline only, 0 submit, 0 AsysExec
+    le_st32(mem + x20_va + 0x18u, 0u); le_st32(mem + x20_va + 0x1cu, 0u);
+    le_st32(mem + x20_va + 0x28u, 5u); le_st32(mem + x20_va + 0x2cu, 3u);
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 1 && s_c2_submit_calls == 0 && s_c2_join_calls == 0 && s_exec_calls == 0);
+
+    // Case 8: Pass 2 with c_total == 400 (20x20), g_audren_active == 1 -> inline only!
+    le_st32(mem + self_va + 0xf0u, 30u); le_st32(mem + self_va + 0xf4u, 30u);
+    le_st32(mem + x20_va + 0x28u, 19u);  le_st32(mem + x20_va + 0x2cu, 19u);
+    g_audren_active = 1u;
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 1 && s_c2_submit_calls == 0 && s_c2_join_calls == 0 && s_exec_calls == 0);
+
+    // Case 9: Pass 2 with c_total == 400, g_audren_active == 0, non-Core-1 -> inline only!
+    g_audren_active = 0u; s_mock_core = WIIU_CORE_AUX;
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 1 && s_c2_submit_calls == 0 && s_c2_join_calls == 0 && s_exec_calls == 0);
+
+    // Case 10: Pass 2 with c_total == 400, g_audren_active == 0, Core 1, submit fails -> clean inline fallback!
+    s_mock_core = WIIU_CORE_MAIN; s_c2_submit_ret = 0;
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 1 && s_c2_submit_calls == 1 && s_c2_join_calls == 0 && s_exec_calls == 0);
+    assert(g_frc_active == 0u);
+
+    // Case 11: Pass 2 with c_total == 400, g_audren_active == 0, Core 1, submit succeeds -> Core 1 + AcnhMsC2!
+    s_c2_submit_ret = 1;
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    s_c2_frc_active_at_submit = s_c2_frc_active_at_join = -1;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 2 && s_c2_submit_calls == 1 && s_c2_join_calls == 1 && s_exec_calls == 0);
+    assert(s_c2_frc_active_at_submit == 1 && s_c2_frc_active_at_join == 1 && g_frc_active == 0u);
+    assert(le_ld32(mem + self_va + 0xf8u) == 2u);
+
+    // Case 12 (Wave L3): Pass 1 (0x015397c0) runs inline on Core 1 (eliminating 99%-empty C2 wake/join #1),
+    // while Pass 2 (0x01539890) with 30x30=900 tiles & g_audren_active == 0 fans out to Core 2!
+    le_st32(mem + x25_va + 0x19b0u, 0u);  le_st32(mem + x25_va + 0x19b4u, 0u);
+    le_st32(mem + x25_va + 0x19c0u, 29u); le_st32(mem + x25_va + 0x19c4u, 29u);
+    s_p1_calls = s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_015397c0(&c);
+    assert(s_p1_calls == 1 && s_p2_calls == 2 && s_c2_submit_calls == 1 && s_c2_join_calls == 1 && s_exec_calls == 0);
+    assert(g_frc_active == 0u);
+
+    // Case 13: Pass 1 with g_audren_active == 1 -> BOTH Pass 1 and Pass 2 run inline (0 submit, 0 AsysExec)!
+    g_audren_active = 1u;
+    s_p1_calls = s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_015397c0(&c);
+    assert(s_p1_calls == 1 && s_p2_calls == 1 && s_c2_submit_calls == 0 && s_c2_join_calls == 0 && s_exec_calls == 0);
+    g_audren_active = 0u;
+
+    // Case 14 (Wave W): 3-way Pass 2 (Core 1 + AcnhMsC2 + AcnhMsC0) when !g_audren_active && !g_gx2_replaying
+    g_audren_active = 0u; g_gx2_replaying = 0u; s_c2_submit_ret = 1; s_c0_submit_ret = 1;
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_c0_submit_calls = s_c0_join_calls = s_exec_calls = 0;
+    s_c0_frc_active_at_submit = s_c0_frc_active_at_join = -1;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 3 && s_c2_submit_calls == 1 && s_c2_join_calls == 1 &&
+           s_c0_submit_calls == 1 && s_c0_join_calls == 1 && s_exec_calls == 0);
+    assert(s_c0_frc_active_at_submit == 1 && s_c0_frc_active_at_join == 1 && g_frc_active == 0u);
+
+    // Case 15 (Wave W): Automatic Core 0 fallback when g_audren_active == 1 && g_gx2_replaying == 0
+    g_audren_active = 1u; g_gx2_replaying = 0u;
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_c0_submit_calls = s_c0_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 2 && s_c2_submit_calls == 0 && s_c2_join_calls == 0 &&
+           s_c0_submit_calls == 1 && s_c0_join_calls == 1 && s_exec_calls == 0);
+    assert(g_frc_active == 0u);
+    g_audren_active = 0u; g_gx2_replaying = 1u;
+
+    // Case 16: Non-standard delegate -> falls back to AsysParalellExecutor cleanly!
+    le_st64(mem + self_va + 0x80u, 0x01999990ull);
+    s_p2_calls = s_c2_submit_calls = s_c2_join_calls = s_c0_submit_calls = s_c0_join_calls = s_exec_calls = 0;
+    c.x[0] = self_va;
+    hle_game_01539890(&c);
+    assert(s_p2_calls == 0 && s_c2_submit_calls == 0 && s_c0_submit_calls == 0 && s_exec_calls == 5);
+
+    free(mem);
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory() as td:
+        hc = Path(td) / "test_defer_doubutsugo.c"
+        exe = Path(td) / "test_defer_doubutsugo"
+        hc.write_text(harness_c)
+        cmd = [
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            "-Wno-unused-function",
+            f"-I{ROOT / 'runtime' / 'include'}",
+            f"-I{ROOT / 'runtime' / 'hle'}",
+            str(hc),
+            "-o", str(exe),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+    return 14
+
+
 def main():
     nso_path = find_main_nso()
     print(f"Loading real ACNH v1.0.0 main NSO: {nso_path}")
@@ -968,7 +1440,7 @@ def main():
         pcs = [lib.test_entry_pc(i) for i in range(n_entries)]
         print(f"Compiled host T14_wait library: {n_entries} entries (export count={n_export}): " +
               ", ".join(f"0x{p:08x}" for p in pcs))
-        assert n_entries == 6 and n_export == 6
+        assert n_entries == 7 and n_export == 7
 
         runner = DifferentialRunner(nso_img, lib)
         rng = random.Random(0x54313457)
@@ -980,6 +1452,7 @@ def main():
             ("0x03200b70 mc::Job::request",              test_04_job_request),
             ("0x015397c0 FieldRenderCache Pass 1",       test_05_field_render_cache_pass1),
             ("0x01539890 FieldRenderCache Pass 2",       test_06_field_render_cache_pass2),
+            ("0x0201c830 DoubutsugoMgr::sync",           test_07_doubutsugo_sync),
         ]
 
         total = 0
@@ -988,7 +1461,11 @@ def main():
             total += n
             print(f"  [PASS] {name:42s} ({n} cases)")
 
-        print(f"\nALL {total}/{total} Unicorn AArch64 differential tests PASSED (6/6 functions bit-exact)!")
+        n_def = test_08_deferred_doubutsugo_protocol()
+        total += n_def
+        print(f"  [PASS] {'Deferred Doubutsugo sync + wrappers':42s} ({n_def} cases)")
+
+        print(f"\nALL {total}/{total} Unicorn AArch64 differential & protocol tests PASSED (7/7 functions bit-exact)!")
 
 
 if __name__ == "__main__":

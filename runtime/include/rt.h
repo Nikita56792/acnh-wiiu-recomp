@@ -26,10 +26,10 @@
 #define HLE_SIZE       0x00080000ull
 #define TLS_BASE       0x04B40000ull   // 512 KiB thread TLS/IPC pages (up to 128 threads x 4 KiB)
 #define TLS_SIZE       0x00080000ull
-#define HLE_HEAP       0x04BC0000ull   // 3.5 MiB guest-visible memory owned by host code (FONT_STANDARD + movie/vi/etc.)
-#define HLE_HEAP_SIZE  0x00380000ull
-#define ALIAS_BASE     0x04F40000ull   // 768 KiB alias region (svcMapMemory / transfer memory -> ends 0x05000000)
-#define ALIAS_SIZE     0x000C0000ull
+#define HLE_HEAP       0x04BC0000ull   // 4.0 MiB guest-visible memory owned by host code (FONT_STANDARD + movie/vi/etc.)
+#define HLE_HEAP_SIZE  0x00400000ull
+#define ALIAS_BASE     0x04FC0000ull   // 256 KiB alias region (svcMapMemory / transfer memory -> ends 0x05000000)
+#define ALIAS_SIZE     0x00040000ull
 #define SDK_BASE       0x05000000ull   // sdk  v1.0.0 (~18.6 MiB -> ends 0x06298000); slot 19 MiB
 // Note: subsdk0 (nn::movie) is NOT loaded or lifted; replaced by movie_wiiu.c + Wii U hardware h264.rpl!
 #define STACK_BASE     0x06300000ull   // 1 MiB main thread stack (matches main.npdm 0x100000; workers use heap stacks)
@@ -105,14 +105,18 @@ uint32_t kernel_current_thread_handle(void);
 Cpu     *kernel_current_cpu(void);
 void     kernel_block_begin(void);
 void     kernel_sched_point(void);
+void     kernel_notify_ui_loading(void);
 uint64_t rt_game_ns(void);
+
+// ---- fs_wiiu.c
+bool     fs_wiiu_evict_rom_tables_for_rt_oom(void);
 
 // ---- ipc.c
 int      ipc_handle_request(Cpu *c, uint32_t handle);
 uint32_t ipc_connect_named_port(const char *name);
 
 // ---- helpers
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__APPLE__) && !defined(ACNH_NO_HOT_SECTION)
 #define ACNH_HOT __attribute__((section(".text.hot")))
 #else
 #define ACNH_HOT
@@ -135,6 +139,24 @@ ACNH_ALWAYS_INLINE CpuDcacheSlot *cpu_dcache_slot(Cpu *c) {
 #define CPU_HAS_INLINE_DCACHE 0
 #endif
 
+// Compact 32-bit guest VA bounds check (5 PPC32 insns / 1 branch vs 24 insns / 5 branches for 64-bit math).
+#define ACNH_RT_HAS_GUEST_VA_OK 1
+static inline int guest_va_ok(uint64_t va, uint32_t len) {
+    if (__builtin_expect((uint32_t)(va >> 32) != 0u, 0)) return 0;
+    uint32_t off = (uint32_t)va - (uint32_t)GUEST_LO;
+#if defined(GAME_HOT_HLE_STANDALONE)
+    uint32_t lim = (uint32_t)GUEST_SIZE;
+#else
+    uint32_t lim = (uint32_t)g_guest_arena_size;
+#ifndef __WIIU__
+    if (__builtin_expect(g_guest_arena_size == 0u || g_guest_arena_size > (size_t)GUEST_SIZE, 0)) {
+        lim = (uint32_t)GUEST_SIZE;
+    }
+#endif
+#endif
+    return (len <= lim) && (off <= (lim - len));
+}
+
 void     guest_call(Cpu *c, uint64_t addr);
 uint64_t guest_sym(const char *name);
 void    *hle_alloc(uint64_t size);
@@ -144,3 +166,77 @@ extern const char *g_romfs_dir;
 extern const char *g_save_dir;
 extern const char *g_exefs_dir;
 extern const char *g_shader_pak_path;
+
+// Global monotonic heap-destruction epoch (defined in loader.c; bumped via wiiu_atomic_lock
+// on every ExpHeap::destroy, ~ExpHeap, freeAll, and scene heap reset — zero lwarx/stwcx.).
+// Pointer-holding HLE caches tag entries with this epoch to eliminate stale-heap UAF/ABA.
+#define ACNH_RT_HAS_HEAP_EPOCH 1
+#if defined(__WIIU__) || defined(ACNH_HOST_FULL_RUNTIME) || defined(ACNH_PERF_HOOKS_TEST)
+extern volatile uint32_t g_heap_destroy_epoch;
+#endif
+uint32_t rt_bump_heap_destroy_epoch(void);
+
+static inline uint32_t rt_heap_destroy_epoch(void) {
+#if !defined(GAME_HOT_HLE_STANDALONE) && \
+    (defined(__WIIU__) || defined(ACNH_HOST_FULL_RUNTIME) || defined(ACNH_PERF_HOOKS_TEST))
+#ifdef __WIIU__
+    // Pure invalidation-signal counter: callers only compare `cached_ep != cur_ep` to clear
+    // stale caches and never acquire cross-thread payloads via the epoch itself. On Espresso
+    // PPC750CL, __ATOMIC_ACQUIRE emits `cmpw; bne-; isync` (full pipeline flush!) on every HLE
+    // cache check; __ATOMIC_RELAXED emits a single 1-cycle MESI-coherent `lwz` (volatile blocks hoisting).
+    return __atomic_load_n(&g_heap_destroy_epoch, __ATOMIC_RELAXED);
+#else
+    return __atomic_load_n(&g_heap_destroy_epoch, __ATOMIC_ACQUIRE);
+#endif
+#else
+    return 1u;
+#endif
+}
+
+// Wave T A1: Scene-level monotonic heap-destruction epoch (defined in loader.c).
+// Unlike g_heap_destroy_epoch (which bumps on every tiny transient actor/UI ExpHeap
+// destroy every ~2-3s and is required by pointer-holding UAF caches), g_scene_destroy_epoch
+// bumps ONLY on major scene / stage-UI / >=2 MiB heap tears and ares::HeapMgr::finalize.
+// Perf-hook caches (msync_cache, mc_pos_cache, actor_age, refl_cut_latched, shadow epoch)
+// key on this epoch so they never thrash every 2-3s during outdoor Island gameplay.
+#define ACNH_RT_HAS_SCENE_EPOCH 1
+#if defined(__WIIU__) || defined(ACNH_HOST_FULL_RUNTIME) || defined(ACNH_PERF_HOOKS_TEST)
+extern volatile uint32_t g_scene_destroy_epoch;
+#endif
+uint32_t rt_bump_scene_destroy_epoch(void);
+
+static inline uint32_t rt_scene_destroy_epoch(void) {
+#if !defined(GAME_HOT_HLE_STANDALONE) && \
+    (defined(__WIIU__) || defined(ACNH_HOST_FULL_RUNTIME) || defined(ACNH_PERF_HOOKS_TEST))
+#ifdef __WIIU__
+    // Pure invalidation-signal counter (see rt_heap_destroy_epoch): single 1-cycle `lwz`, zero `isync`.
+    return __atomic_load_n(&g_scene_destroy_epoch, __ATOMIC_RELAXED);
+#else
+    return __atomic_load_n(&g_scene_destroy_epoch, __ATOMIC_ACQUIRE);
+#endif
+#else
+    return 1u;
+#endif
+}
+
+// Runtime hardware detector & HLE policy override (defined in gx2_device.c):
+// - g_gx2_is_real_wiiu: strictly true ONLY on physical <=920 MiB retail Latte hardware
+//   (controls Cemu vs Latte endianness/MoltenVK ABI — NEVER flipped by config).
+// - g_hle_real_wiiu_policy: opt-in HLE policy flag via /vol/external01/acnh_mem.cfg
+//   (`real_wiiu_policy=1`) so Cemu can exercise real-Wii-U HLE policies without altering GX2 ABI.
+#if defined(__WIIU__) || defined(ACNH_HOST_FULL_RUNTIME) || defined(ACNH_PERF_HOOKS_TEST)
+extern bool g_gx2_is_real_wiiu;
+#endif
+#ifdef __WIIU__
+extern bool g_hle_real_wiiu_policy;
+#endif
+static inline bool rt_is_real_wiiu(void) {
+#if defined(__WIIU__) && !defined(GAME_HOT_HLE_STANDALONE)
+    return g_gx2_is_real_wiiu || g_hle_real_wiiu_policy;
+#elif !defined(GAME_HOT_HLE_STANDALONE) && \
+    (defined(ACNH_HOST_FULL_RUNTIME) || defined(ACNH_PERF_HOOKS_TEST))
+    return g_gx2_is_real_wiiu;
+#else
+    return false;
+#endif
+}
