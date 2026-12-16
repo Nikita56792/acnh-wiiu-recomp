@@ -260,6 +260,19 @@ This project is an independent reverse-engineering, static-recompilation, and sy
 
 ---
 
+## Parhelio Links & Support
+
+- **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
+- **Documentation:** [Animal Crossing: New Horizons on Wii U (RU)](https://parhelio.ru/docs/games/animal-crossing/) · [EN](https://parhelio.ru/docs/en/games/animal-crossing/)
+- **Companion Toolkit:** [`switch-wiiu-recomp`](https://github.com/Nikita56792/switch-wiiu-recomp)
+- **Parhelio Launcher:** [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
+- **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
+- **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
+
+Independent project, not affiliated with Nintendo or original rights holders.
+
+---
+
 ## License
 
 Released under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).
