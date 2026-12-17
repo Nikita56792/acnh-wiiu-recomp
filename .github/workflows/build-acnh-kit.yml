@@ -186,6 +186,43 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Fetch official Windows devkitPPC + WUT packages via dkp-pacman
+        if: inputs.include_devkitpro
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/winroot dist/windows-dkp
+          mkdir -p /tmp/winroot/var/lib/pacman /tmp/winroot/cache dist/windows-dkp
+          cat > /tmp/win-pacman.conf <<'EOF'
+          [options]
+          RootDir = /tmp/winroot
+          DBPath = /tmp/winroot/var/lib/pacman
+          CacheDir = /tmp/winroot/cache
+          GPGDir = /opt/devkitpro/pacman/etc/pacman.d/gnupg
+          Architecture = x86_64
+          SigLevel = Required DatabaseOptional
+
+          [dkp-libs]
+          Server = https://pkg.devkitpro.org/packages
+
+          [dkp-windows]
+          Server = https://pkg.devkitpro.org/packages/windows/x86_64
+          EOF
+          dkp-pacman --config /tmp/win-pacman.conf -Sy --noconfirm
+          dkp-pacman --config /tmp/win-pacman.conf -S --noconfirm --noscriptlet devkitPPC wut wut-tools
+          tar -czf dist/windows-dkp/devkitpro-windows-x64.tar.gz \
+            -C /tmp/winroot/opt/devkitpro devkitPPC tools wut
+          ls -lh dist/windows-dkp/devkitpro-windows-x64.tar.gz
+
+      - name: Upload Windows devkitPPC + WUT toolchain archive
+        if: inputs.include_devkitpro
+        uses: actions/upload-artifact@v4
+        with:
+          name: acnh-devkitpro-windows-x64
+          path: dist/windows-dkp/devkitpro-windows-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   build-kit:
     name: Build Clean-Room Kit (${{ matrix.platform_key }})
     needs: build-runtime
@@ -534,7 +571,7 @@ jobs:
             set -euo pipefail
             for bin in /opt/devkitpro/tools/bin/* /opt/devkitpro/devkitPPC/bin/* /opt/devkitpro/devkitPPC/libexec/gcc/powerpc-eabi/*/*; do
               [[ -f "$bin" && ! -L "$bin" ]] || continue
-              ldd "$bin" 2>/dev/null | awk "/=> \// {print \$1, \$3}" | while read -r soname target; do
+              (ldd "$bin" 2>/dev/null || true) | awk "/=> \// {print \$1, \$3}" | while read -r soname target; do
                 case "$soname" in
                   libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-x86-64.so.2|libgcc_s.so.1) ;;
                   *)
@@ -559,55 +596,26 @@ jobs:
               -o work/devkitpro-pacman-installer.pkg
             sudo installer -pkg work/devkitpro-pacman-installer.pkg -target /
           fi
-          sudo /opt/devkitpro/pacman/bin/dkp-pacman -Sy --noconfirm --needed devkitPPC wut wut-tools
+          sudo env PATH="/opt/devkitpro/pacman/bin:${PATH}" /opt/devkitpro/pacman/bin/pacman -Sy --noconfirm --needed devkitPPC wut wut-tools
           ls -la /opt/devkitpro/devkitPPC/bin /opt/devkitpro/tools/bin
 
-      - name: Install minimal devkitPPC + WUT tools (Windows)
+      - name: Download official Windows devkitPPC + WUT archive (Windows)
         if: inputs.include_devkitpro && runner.os == 'Windows'
-        shell: msys2 {0}
+        uses: actions/download-artifact@v4
+        with:
+          name: acnh-devkitpro-windows-x64
+          path: work/windows-dkp-dl
+
+      - name: Extract minimal devkitPPC + WUT tools (Windows)
+        if: inputs.include_devkitpro && runner.os == 'Windows'
+        shell: bash
         run: |
           set -euo pipefail
-          # Initialize pacman keyring and fetch devkitPro signing key with retries over port 80/443
-          if ! grep -q '^\[dkp-windows\]' /etc/pacman.conf; then
-            pacman-key --init
-            KEY_ID="BC26F752D25B92CE272E0F44F7FD5492264BB9D0"
-            KEY_OK=0
-            for ks in "hkp://keyserver.ubuntu.com:80" "hkps://keyserver.ubuntu.com:443" "hkp://keys.openpgp.org:80"; do
-              for attempt in 1 2 3; do
-                echo "Importing devkitPro GPG key from ${ks} (attempt ${attempt})..."
-                if pacman-key --recv "$KEY_ID" --keyserver "$ks"; then
-                  KEY_OK=1
-                  break 2
-                fi
-                sleep 3
-              done
-            done
-            if [[ "$KEY_OK" -ne 1 ]]; then
-              echo "ERROR: Failed to import devkitPro GPG key ${KEY_ID} from keyservers" >&2
-              exit 1
-            fi
-            pacman-key --lsign "$KEY_ID"
-
-            for attempt in 1 2 3; do
-              if pacman -U --noconfirm \
-                https://pkg.devkitpro.org/devkitpro-keyring.pkg.tar.xz; then
-                break
-              fi
-              [[ "$attempt" -eq 3 ]] && exit 1
-              sleep 3
-            done
-
-            cat >> /etc/pacman.conf <<'EOF'
-
-          [dkp-libs]
-          Server = https://pkg.devkitpro.org/packages
-          [dkp-windows]
-          Server = https://pkg.devkitpro.org/packages/windows/$arch/
-          EOF
-          fi
-          pacman -Sy --noconfirm --needed devkitPPC wut wut-tools
-          echo "WINDOWS_DKP_DIR=$(cygpath -w /opt/devkitpro)" >> "$GITHUB_ENV"
-          ls -la /opt/devkitpro/devkitPPC/bin /opt/devkitpro/tools/bin
+          rm -rf work/devkitpro
+          mkdir -p work/devkitpro
+          tar -xzf work/windows-dkp-dl/devkitpro-windows-x64.tar.gz -C work/devkitpro
+          echo "WINDOWS_DKP_DIR=$(cygpath -w "${PWD}/work/devkitpro")" >> "$GITHUB_ENV"
+          ls -la work/devkitpro/devkitPPC/bin work/devkitpro/tools/bin
 
       - name: Compile native host helper CLIs (macOS — minos 11.0)
         if: runner.os == 'macOS'
