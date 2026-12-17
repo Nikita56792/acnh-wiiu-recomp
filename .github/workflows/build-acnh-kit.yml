@@ -927,7 +927,7 @@ jobs:
             debian:12-slim \
             bash -euo pipefail -c '
               echo "=== Debian 12 clean container GLIBC ==="
-              ldd --version | head -n 1
+              ldd --version | awk "NR==1"
 
               echo "=== Testing bin/* native helpers under debian:12-slim ==="
               for tool in bars_ima_baker texdecode_cli maxwell_cli glslcompiler; do
@@ -935,12 +935,13 @@ jobs:
                 out="$("/kit/bin/${tool}" 2>&1)"
                 rc=$?
                 set -e
-                echo "  ${tool}: rc=${rc} | $(printf "%s" "$out" | head -n 1)"
+                first_line="$(printf "%s\n" "$out" | awk "NR==1")"
+                echo "  ${tool}: rc=${rc} | ${first_line}"
                 if [[ "$rc" -ge 126 ]]; then
                   echo "ERROR: ${tool} failed to execute (rc=${rc}): ${out}" >&2
                   exit 1
                 fi
-                if ! printf "%s" "$out" | grep -qE "Usage|texdecode_cli"; then
+                if ! printf "%s\n" "$out" | grep -E "Usage|texdecode_cli" >/dev/null; then
                   echo "ERROR: unexpected output from ${tool}: ${out}" >&2
                   exit 1
                 fi
