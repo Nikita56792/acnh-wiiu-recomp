@@ -42,7 +42,20 @@ else
 STRICT_DEV_FLAGS :=
 endif
 
-ARCH_FLAGS   := -DESPRESSO -D__WIIU__ -mcpu=750 -meabi -mhard-float -mpowerpc-gfxopt -Wa,-m750cl $(STRICT_DEV_FLAGS)
+# Optional zero-logging release build (`make ACNH_NO_LOG=1 rpx` -> build/acnh_nolog.rpx).
+# Eliminates all LOG()/OSReport/SD log file I/O and the Core 0 AcnhLogWriter thread while
+# leaving the default logging build (`build/acnh.rpx`) untouched.
+ACNH_NO_LOG ?= 0
+ifeq ($(ACNH_NO_LOG),1)
+NO_LOG_FLAGS := -DACNH_NO_LOG=1
+OBJ_RPX_DIR  := $(BUILD_DIR)/obj_rpx_nolog
+TARGET_RPX   := $(BUILD_DIR)/acnh_nolog.rpx
+TARGET_ELF   := $(BUILD_DIR)/acnh_nolog.elf
+else
+NO_LOG_FLAGS :=
+endif
+
+ARCH_FLAGS   := -DESPRESSO -D__WIIU__ -mcpu=750 -meabi -mhard-float -mpowerpc-gfxopt -Wa,-m750cl $(STRICT_DEV_FLAGS) $(NO_LOG_FLAGS)
 INC_FLAGS    := -Iruntime/include -Iruntime/nvn \
                 -I$(WUT_ROOT)/include \
                 -I$(PORTLIBS)/wiiu/include \

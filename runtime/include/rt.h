@@ -8,8 +8,13 @@
 #include "cpu.h"
 #include "wiiu_platform.h"
 
+#ifdef ACNH_NO_LOG
+#define LOG(...)   do { if (0) wiiu_log(__VA_ARGS__); } while (0)
+#define FATAL(...) do { wiiu_log_fatal("FATAL: " __VA_ARGS__); rt_fatal_trace(); } while (0)
+#else
 #define LOG(...)   wiiu_log(__VA_ARGS__)
 #define FATAL(...) do { wiiu_log("FATAL: " __VA_ARGS__); wiiu_log("\n"); rt_fatal_trace(); } while (0)
+#endif
 
 // ---- Compact 32-bit guest VA layout (830 MiB total: 0x03200000 .. 0x37000000)
 // Allocated as a single contiguous MEM2 arena at boot (g_guest_base = g_guest_arena - GUEST_LO).

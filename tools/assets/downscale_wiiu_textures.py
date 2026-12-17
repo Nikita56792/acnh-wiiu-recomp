@@ -26,12 +26,47 @@ import zstandard
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
-DEFAULT_ORIG_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
+DEFAULT_ORIG_ROMFS = Path(
+    "work/romfs"
+)
 DEFAULT_WIIU_ROMFS = REPO_ROOT / "build/romfs_wiiu"
 DEFAULT_TITLE_ROMFS = REPO_ROOT / "build/title/content/romfs_wiiu"
 
 # Block-compressed BNTX format high bytes (require width >= 4, height >= 4)
 BC_FORMATS_HI = {0x1A, 0x1B, 0x1C, 0x1D, 0x1E}
+# Bit 6 in BRTI flags marks a texture whose mip-0 was already dropped (idempotent resume guard)
+WIIU_BRTI_MIP0_DROPPED = 0x40
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists() or path.is_symlink():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        _safe_unlink(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
 
 
 def is_eye_alb_name(name: str) -> bool:
@@ -217,6 +252,7 @@ def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict, rel_path: str = "") -
         can_drop = False
         if (
             tile_mode == 1
+            and not (flags & WIIU_BRTI_MIP0_DROPPED)
             and d == 1
             and samples <= 1
             and arr_len >= 1
@@ -329,7 +365,8 @@ def drop_mip0_bntx(bntx: bytes, min_dim: int, stats: dict, rel_path: str = "") -
         assert new_img_sz < img_sz, f"mip0 drop did not shrink: {new_img_sz} >= {img_sz}"
         assert len(new_mip_abs) == new_mip_cnt
 
-        # Update BRTI header: mip_cnt, width, height, img_sz, align
+        # Update BRTI header: flags (idempotent mip0-dropped bit), mip_cnt, width, height, img_sz, align
+        struct.pack_into("<B", sec0, boff + 0x10, t["flags"] | WIIU_BRTI_MIP0_DROPPED)
         struct.pack_into("<H", sec0, boff + 0x16, new_mip_cnt)
         struct.pack_into("<II", sec0, boff + 0x24, nw, nh)
         struct.pack_into("<II", sec0, boff + 0x50, new_img_sz, tex_align)
@@ -575,17 +612,9 @@ def _worker_drop_chunk(
                 # Verify WLZ4 round-trip before overwriting
                 if is_wlz4:
                     assert load_wlz4(out_bytes) == new_dec
-                tmp = p.with_suffix(p.suffix + ".tmp")
-                tmp.write_bytes(out_bytes)
-                tmp.replace(p)
+                _atomic_write_bytes(p, out_bytes)
                 if title_s:
-                    tp = Path(title_s)
-                    tp.parent.mkdir(parents=True, exist_ok=True)
-                    if tp.is_symlink():
-                        tp.unlink()
-                    ttmp = tp.with_suffix(tp.suffix + ".tmp")
-                    ttmp.write_bytes(out_bytes)
-                    ttmp.replace(tp)
+                    _atomic_write_bytes(Path(title_s), out_bytes)
         except Exception as exc:
             stats["files_errors"] += 1
             if len(stats["errors"]) < 20:
@@ -724,10 +753,7 @@ def sync_exact_rstb(
         if title_romfs is not None and title_romfs.is_dir():
             dsts.append(title_romfs / "System/Resource/ResourceSizeTable.srsizetable")
         for dst in dsts:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_symlink():
-                dst.unlink()
-            dst.write_bytes(out_yaz0)
+            _atomic_write_bytes(dst, out_yaz0)
             print(f"[RSTB] wrote {dst} ({len(out_yaz0)} bytes)")
 
     return shrunk_cnt, grown_cnt, total_saved
@@ -782,6 +808,8 @@ def main() -> None:
                 flush=True,
             )
             n_workers = max(1, min(args.workers, len(work_items))) if work_items else 1
+            if sys.platform == "win32":
+                n_workers = min(n_workers, 60)
             chunks = [work_items[i::n_workers] for i in range(n_workers)]
 
             agg = {

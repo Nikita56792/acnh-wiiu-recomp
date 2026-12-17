@@ -11,11 +11,47 @@ import argparse
 import hashlib
 import os
 import struct
+import subprocess
 import sys
+import time
 import zlib
 from pathlib import Path
+from typing import Optional
 
 import lz4.block
+
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists() or path.is_symlink():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        _safe_unlink(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
 
 
 WUSH_MAGIC_1 = 0x57555348  # "WUSH" @ +0x04
@@ -470,7 +506,7 @@ def update_rstb_entry(rstb_path: Path, rel_key: str, delta: int) -> None:
         raise RuntimeError(f"RSTB key '{rel_key}' (crc={target_crc:#x}) not found in {rstb_path}")
 
     comp = lz4.block.compress(bytes(data), store_size=False)
-    rstb_path.write_bytes(b"WLZ4" + struct.pack("<I", len(data)) + comp)
+    _atomic_write_bytes(rstb_path, b"WLZ4" + struct.pack("<I", len(data)) + comp)
 
 
 def yaz0_compress_store(raw: bytes) -> bytes:
@@ -493,41 +529,59 @@ def yaz0_compress_store(raw: bytes) -> bytes:
 
 def rebuild_romfs_index(romfs_dir: Path, out_index: Path) -> None:
     """Rebuild WRFX v1 prebuilt RomFS index (exact binary format expected by fs_wiiu.c)."""
-    import subprocess
     script = Path(__file__).parent / "build_romfs_index.py"
     if script.exists():
         subprocess.run(
             [sys.executable, str(script), "--romfs", str(romfs_dir), "--out", str(out_index)],
+            stdin=subprocess.DEVNULL,
+            creationflags=_SUBPROCESS_FLAGS,
             check=True,
         )
     else:
         raise RuntimeError(f"Missing {script}")
 
 
+def _opt_path(val: str) -> Optional[Path]:
+    return Path(val) if val else None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    repo_root = Path(__file__).resolve().parents[2]
     ap.add_argument(
         "--orig-romfs",
         type=Path,
-        default=Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs",
+        default=Path("work/romfs"),
     )
     ap.add_argument(
         "--wiiu-romfs",
         type=Path,
-        default=repo_root / "build/romfs_wiiu",
+        default=Path("build/romfs_wiiu"),
     )
     ap.add_argument(
         "--title-romfs",
-        type=Path,
-        default=repo_root / "build/title/content/romfs",
+        type=_opt_path,
+        default=Path("build/title/content/romfs"),
     )
     ap.add_argument(
         "--title-index",
-        type=Path,
-        default=repo_root / "build/title/content/romfs_index.bin",
+        type=_opt_path,
+        default=Path("build/title/content/romfs_index.bin"),
+    )
+    ap.add_argument(
+        "--no-index",
+        action="store_true",
+        help="Skip rebuilding WRFX v1 romfs_index.bin",
     )
     args = ap.parse_args()
+
+    target_roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for root in (args.wiiu_romfs, args.title_romfs):
+        if root is not None and root.is_dir():
+            resolved = root.resolve()
+            if resolved not in seen_roots:
+                seen_roots.add(resolved)
+                target_roots.append(root)
 
     rel = "Shader/Park_UBER_All.Nin_NX_NVN.szs"
     orig_file = args.orig_romfs / rel
@@ -544,12 +598,11 @@ def main():
         f"  WLZ4 packed: {len(wlz4)/1048576:.2f} MiB (uncomp {len(sarc_new)/1048576:.2f} MiB)"
     )
 
-    # Write to both build/romfs_wiiu and build/title/content/romfs
-    for root in (args.wiiu_romfs, args.title_romfs):
-        if root.is_dir():
-            dst = root / rel
-            dst.write_bytes(wlz4)
-            print(f"  wrote {dst}")
+    # Write to wiiu_romfs (and distinct existing title_romfs, if any)
+    for root in target_roots:
+        dst = root / rel
+        _atomic_write_bytes(dst, wlz4)
+        print(f"  wrote {dst}")
 
     # Update RSTB in both locations (idempotently compute from original Yaz0-compressed RSTB)
     rstb_rel = "System/Resource/ResourceSizeTable.srsizetable"
@@ -586,7 +639,7 @@ def main():
         )
         tcrc = zlib.crc32(found_key.encode("utf-8")) & 0xFFFFFFFF
 
-        for root in (args.wiiu_romfs, args.title_romfs):
+        for root in target_roots:
             rp = root / rstb_rel
             if not rp.exists():
                 continue
@@ -601,15 +654,15 @@ def main():
                     struct.pack_into("<I", data, off + 4, target_val)
                     print(f"  updated {rp}: {cur_sz/1048576:.2f} -> {target_val/1048576:.2f} MiB")
                     break
-            rp.write_bytes(yaz0_compress_store(bytes(data)))
+            _atomic_write_bytes(rp, yaz0_compress_store(bytes(data)))
     else:
         print("  note: Park_UBER_All not indexed in RSTB (sized directly from RomFS virtual file size)")
 
-    if args.title_romfs.is_dir():
-        # 2. Also strip unused Maxwell GPU microcode from Effect/Park_Static.Nin_NX_NVN.szs (~7.6 MiB saved!)
-        # IMPORTANT: read from wiiu_romfs (WLZ4) so Wii U BC1/BC3/BC5 converted BNTX textures are preserved!
-        ps_rel = "Effect/Park_Static.Nin_NX_NVN.szs"
-        ps_wiiu_file = args.wiiu_romfs / ps_rel
+    # 2. Also strip unused Maxwell GPU microcode from Effect/Park_Static.Nin_NX_NVN.szs (~7.6 MiB saved!)
+    # IMPORTANT: read from wiiu_romfs (WLZ4) so Wii U BC1/BC3/BC5 converted BNTX textures are preserved!
+    ps_rel = "Effect/Park_Static.Nin_NX_NVN.szs"
+    ps_wiiu_file = args.wiiu_romfs / ps_rel
+    if ps_wiiu_file.is_file():
         print(f"[strip_maxwell_ucode] reading Wii U converted {ps_wiiu_file}")
         ps_raw = ps_wiiu_file.read_bytes()
         if ps_raw[:4] == b"WLZ4":
@@ -626,14 +679,16 @@ def main():
                 f"  Park_Static WLZ4 packed: {len(ps_wlz4)/1048576:.2f} MiB "
                 f"(uncomp {len(ps_sarc_new)/1048576:.2f} MiB, saved {ps_delta/1048576:.2f} MiB)"
             )
-            for root in (args.wiiu_romfs, args.title_romfs):
-                if root.is_dir():
-                    dst = root / ps_rel
-                    dst.write_bytes(ps_wlz4)
-                    print(f"  wrote {dst}")
+            for root in target_roots:
+                dst = root / ps_rel
+                _atomic_write_bytes(dst, ps_wlz4)
+                print(f"  wrote {dst}")
         else:
             print("  Park_Static already stripped; skipping")
+    else:
+        print(f"  warning: {ps_wiiu_file} not found; skipping Park_Static strip")
 
+    if not args.no_index and args.title_romfs is not None and args.title_romfs.is_dir() and args.title_index is not None:
         rebuild_romfs_index(args.title_romfs, args.title_index)
     print("[strip_maxwell_ucode] DONE!")
 

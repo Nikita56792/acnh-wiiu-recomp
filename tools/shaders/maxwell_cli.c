@@ -11,6 +11,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 #include "shader.h"
 #include "yaz0.h"
@@ -437,14 +440,39 @@ static bool mark_seen(uint64_t hash, int stage) {
 static void mkdir_p(const char *path) {
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+    size_t len = strlen(tmp);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        if (len == 3 && tmp[1] == ':') break;
+        tmp[--len] = 0;
+    }
+    char *start = tmp;
+    if (isalpha((unsigned char)start[0]) && start[1] == ':') {
+        start += 2;
+    }
+    if (*start == '/' || *start == '\\') {
+        start++;
+    }
+    for (char *p = start; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
             *p = 0;
-            mkdir(tmp, 0755);
-            *p = '/';
+            if (tmp[0]) {
+#ifdef _WIN32
+                _mkdir(tmp);
+#else
+                mkdir(tmp, 0755);
+#endif
+            }
+            *p = saved;
         }
     }
-    mkdir(tmp, 0755);
+    if (tmp[0]) {
+#ifdef _WIN32
+        _mkdir(tmp);
+#else
+        mkdir(tmp, 0755);
+#endif
+    }
 }
 
 static const char *g_scan_outdir = NULL;
@@ -711,7 +739,9 @@ static int cmd_scan(int argc, char **argv) {
         }
     }
     fclose(g_scan_index);
-    fprintf(stdout, "{\"extracted_unique\":%zu,\"index\":\"%s\"}\n", g_seen_n, idx_path);
+    fprintf(stdout, "{\"extracted_unique\":%zu,\"index\":", g_seen_n);
+    json_escape(stdout, idx_path);
+    fprintf(stdout, "}\n");
     return 0;
 }
 

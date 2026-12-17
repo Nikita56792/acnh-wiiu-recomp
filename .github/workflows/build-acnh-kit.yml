@@ -1,0 +1,1094 @@
+# Clean-Room ACNH Wii U Runtime Pack & Builder Kit Release Workflow
+#
+# Builds 100% clean-room release artifacts containing ZERO Nintendo game assets,
+# ROMs, ExeFS/RomFS binaries, encryption keys, or personal developer paths:
+#
+#   1. Artifact A: ACNH_WiiU_Runtime_<runtime_version>.zip (~4.2 MB)
+#      - acnh.rpx (NoLog release build), acnh_rt.rpl, acnh_rt.def
+#      - Clean XML templates only (app.xml, cos.xml, meta.xml)
+#      - Clean runtime C headers (runtime/include/**/*.h) + runtime_manifest.json
+#
+#   2. Artifact B: OS-specific Builder Kits (--archive-format auto: .zip on Windows, .tar.gz on macOS/Linux):
+#      - acnh-builder-kit-macos-arm64.tar.gz
+#      - acnh-builder-kit-windows-x64.zip
+#      - acnh-builder-kit-linux-x64.tar.gz
+#      Each bundles:
+#      - Clean-room recomp/shader/asset/pipeline Python tools + validated hex address lists
+#      - Byte-identical runtime_pack/ copy of Artifact A
+#      - Native host CLIs: texdecode_cli, bars_ima_baker, maxwell_cli, CafeGLSL glslcompiler
+#        * macOS arm64: built with -mmacosx-version-min=11.0 (verified minos <= 12.0, zero Homebrew/RPATH leaks)
+#        * Linux x64: C helpers built statically with musl-gcc -static (zero @GLIBC_2.38), ELF RPATH '$ORIGIN'
+#        * Windows x64: C helpers built statically with MinGW-w64 -static, all PE/DLL/PYD & MSVC CRT imports verified
+#      - Minimal relocatable devkitPPC + WUT tools (--include-devkitpro)
+#      - Mandatory relocatable python-build-standalone + pinned binary wheels (--python-standalone)
+#
+#   3. Artifact C: Merged clean-room manifest (acnh-builder-kit-manifest.json)
+#      + SHA-256 checksums, gated by `tools/packaging/build_acnh_kit.py --audit`.
+
+name: Build ACNH Clean-Room Kit & Runtime Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      kit_version:
+        description: "Builder kit version tag (kitVersion in acnh-builder-kit-manifest.json)"
+        required: true
+        default: "1.4.1"
+        type: string
+      runtime_version:
+        description: "Runtime pack version tag (ACNH_WiiU_Runtime_<runtime_version>.zip)"
+        required: true
+        default: "W.10.3-safe-nolog"
+        type: string
+      mirror_base_url:
+        description: "Base mirror URL written into acnh-builder-kit-manifest.json"
+        required: false
+        default: "https://dl.parhelio.ru/releases"
+        type: string
+      nx_main_repo:
+        description: "Optional GitHub repo (owner/name) providing runtime/nvn/{tegra,astc,bc_soft,maxwell/translate}.c"
+        required: false
+        default: "Nikita56792/switch-wiiu-recomp"
+        type: string
+      nx_main_ref:
+        description: "Git ref (branch/tag/SHA) to checkout for nx_main_repo"
+        required: false
+        default: "main"
+        type: string
+      python_version:
+        description: "CPython version from astral-sh/python-build-standalone"
+        required: false
+        default: "3.12.10"
+        type: string
+      python_standalone_release:
+        description: "Release tag of astral-sh/python-build-standalone"
+        required: false
+        default: "20250409"
+        type: string
+      cafeglsl_version:
+        description: "CafeGLSL release version (used in archive filename and source tag v<version>)"
+        required: false
+        default: "1.0.0-rc1"
+        type: string
+      cafeglsl_release_base_url:
+        description: "Base URL hosting cafeglsl-<version>-{macos-arm64.tar.xz,windows-x86_64.zip,linux-x86_64.tar.xz}"
+        required: false
+        default: "https://github.com/Exzap/CafeGLSL/releases/download/v1.0.0-rc1"
+        type: string
+      build_cafeglsl_macos_from_source:
+        description: "Build CafeGLSL on macOS arm64 from Exzap/CafeGLSL source with -mmacosx-version-min=11.0 and -Dzstd=disabled"
+        required: false
+        default: true
+        type: boolean
+      include_devkitpro:
+        description: "Bundle minimal relocatable devkitPPC + WUT tools into each kit"
+        required: false
+        default: true
+        type: boolean
+      include_python:
+        description: "Bundle relocatable python-build-standalone + pinned wheels into each kit (required for releases)"
+        required: false
+        default: true
+        type: boolean
+      include_ffmpeg:
+        description: "Bundle ffmpeg/ffprobe binaries into bin/ for movie transcoding"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-acnh-kit-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KIT_VERSION: ${{ inputs.kit_version }}
+  RUNTIME_VERSION: ${{ inputs.runtime_version }}
+  MIRROR_BASE_URL: ${{ inputs.mirror_base_url }}
+  PYTHON_VERSION: ${{ inputs.python_version }}
+  PYTHON_STANDALONE_RELEASE: ${{ inputs.python_standalone_release }}
+  CAFEGLSL_VERSION: ${{ inputs.cafeglsl_version }}
+  CAFEGLSL_RELEASE_BASE_URL: ${{ inputs.cafeglsl_release_base_url }}
+  # Exact pinned, tested wheels (all publish macosx_11_0_arm64, manylinux_2_17_x86_64, win_amd64 for cp312; unused capstone removed)
+  KIT_PIP_PACKAGES: "etcpak==0.9.15 lz4==4.4.5 numpy==1.26.4 Pillow==11.2.1 unicorn==2.1.4 zstandard==0.25.0"
+
+jobs:
+  build-runtime:
+    name: Build Clean-Room Runtime Pack (devkitPPC)
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitppc:latest
+    steps:
+      - name: Checkout acnh-wiiu repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Wii U portlibs and Python 3 are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+          # Ensure WUT and Wii U compression portlibs (zlib, lz4, zstd) are installed
+          dkp-pacman -Sy --noconfirm --needed wut wut-tools ppc-zlib ppc-lz4 ppc-zstd || true
+
+      - name: Build Cafe OS NoLog runtime binaries (acnh_nolog.rpx, acnh_rt.rpl, acnh_rt.def)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" ACNH_NO_LOG=1 all
+          # Verify zero strong undefined symbols in both Cafe OS ELFs
+          ! /opt/devkitpro/devkitPPC/bin/powerpc-eabi-nm -u build/acnh_nolog.elf | awk '$1 == "U"' | grep -q .
+          ! /opt/devkitpro/devkitPPC/bin/powerpc-eabi-nm -u build/acnh_rt.elf | awk '$1 == "U"' | grep -q .
+          /opt/devkitpro/tools/bin/readrpl -h build/acnh_nolog.rpx
+          /opt/devkitpro/tools/bin/readrpl -h build/acnh_rt.rpl
+
+      - name: Stage, package, and audit ACNH_WiiU_Runtime_<version>.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/runtime
+          python3 tools/packaging/build_acnh_kit.py \
+            --runtime-only \
+            --version "$KIT_VERSION" \
+            --runtime-version "$RUNTIME_VERSION" \
+            --rpx build/acnh_nolog.rpx \
+            --rt-rpl build/acnh_rt.rpl \
+            --rt-def build/acnh_rt.def \
+            --mirror-base-url "$MIRROR_BASE_URL" \
+            --out-dir dist/runtime \
+            --json-report dist/runtime/runtime-report.json
+
+          RUNTIME_ZIP="dist/runtime/ACNH_WiiU_Runtime_${RUNTIME_VERSION}.zip"
+          python3 tools/packaging/build_acnh_kit.py --audit "$RUNTIME_ZIP"
+
+          cp build/acnh_nolog.rpx dist/runtime/acnh_nolog.rpx
+          cp build/acnh_rt.rpl dist/runtime/acnh_rt.rpl
+          cp build/acnh_rt.def dist/runtime/acnh_rt.def
+          (cd dist/runtime && sha256sum "ACNH_WiiU_Runtime_${RUNTIME_VERSION}.zip" > "ACNH_WiiU_Runtime_${RUNTIME_VERSION}.zip.sha256")
+          ls -lh dist/runtime
+
+      - name: Upload clean-room runtime pack & Cafe OS runtime binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: acnh-runtime-pack
+          path: |
+            dist/runtime/ACNH_WiiU_Runtime_${{ inputs.runtime_version }}.zip
+            dist/runtime/ACNH_WiiU_Runtime_${{ inputs.runtime_version }}.zip.sha256
+            dist/runtime/acnh-builder-kit-manifest.json
+            dist/runtime/runtime-report.json
+            dist/runtime/acnh_nolog.rpx
+            dist/runtime/acnh_rt.rpl
+            dist/runtime/acnh_rt.def
+          if-no-files-found: error
+          retention-days: 30
+
+  build-kit:
+    name: Build Clean-Room Kit (${{ matrix.platform_key }})
+    needs: build-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            os_tag: macos
+            arch_tag: arm64
+            platform_key: macos-arm64
+            archive_ext: tar.gz
+            python_triple: aarch64-apple-darwin
+            cafeglsl_arch: arm64
+            cafeglsl_ext: tar.xz
+            exe_ext: ""
+          - os: windows-latest
+            os_tag: windows
+            arch_tag: x64
+            platform_key: windows-x64
+            archive_ext: zip
+            python_triple: x86_64-pc-windows-msvc
+            cafeglsl_arch: x86_64
+            cafeglsl_ext: zip
+            exe_ext: ".exe"
+          - os: ubuntu-latest
+            os_tag: linux
+            arch_tag: x64
+            platform_key: linux-x64
+            archive_ext: tar.gz
+            python_triple: x86_64-unknown-linux-gnu
+            cafeglsl_arch: x86_64
+            cafeglsl_ext: tar.xz
+            exe_ext: ""
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout acnh-wiiu repository
+        uses: actions/checkout@v4
+
+      - name: Checkout switch-wiiu-recomp / nx-main helper sources (if configured)
+        if: inputs.nx_main_repo != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.nx_main_repo }}
+          ref: ${{ inputs.nx_main_ref }}
+          token: ${{ secrets.NX_MAIN_READ_TOKEN || github.token }}
+          path: external/nx-main
+
+      - name: Install Linux musl-tools & patchelf (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools patchelf binutils
+          musl-gcc --version
+          patchelf --version
+
+      - name: Install Homebrew zstd runtime dependency (macOS prebuilt CafeGLSL fallback)
+        if: runner.os == 'macOS' && !inputs.build_cafeglsl_macos_from_source
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install zstd
+          ls -la /opt/homebrew/opt/zstd/lib/libzstd*.dylib
+
+      - name: Setup host Python 3 (for running build_acnh_kit.py)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup MSYS2 MinGW-w64 toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-zstd
+            curl
+
+      - name: Download built runtime pack artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: acnh-runtime-pack
+          path: dist/runtime
+
+      - name: Fetch portable python-build-standalone, install pinned wheels, scrub & smoke-test
+        if: inputs.include_python
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf work/python-standalone work/pip-wheels
+          mkdir -p work/python-standalone work/pip-wheels
+          PBS_ARCHIVE="cpython-${PYTHON_VERSION}+${PYTHON_STANDALONE_RELEASE}-${{ matrix.python_triple }}-install_only_stripped.tar.gz"
+          PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_STANDALONE_RELEASE}/${PBS_ARCHIVE}"
+          echo "Downloading ${PBS_URL}"
+          curl -fSL --retry 3 "$PBS_URL" -o "work/${PBS_ARCHIVE}"
+          tar -xzf "work/${PBS_ARCHIVE}" -C work/python-standalone --strip-components=1
+          rm -f "work/${PBS_ARCHIVE}"
+
+          if [[ "${{ matrix.os_tag }}" == "windows" ]]; then
+            STAGE_PY="work/python-standalone/python.exe"
+          else
+            STAGE_PY="work/python-standalone/bin/python3"
+          fi
+          "$STAGE_PY" --version
+          PY_MM="$("$STAGE_PY" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+
+          # Install exact pinned binary wheels (zero source builds, avoiding macosx_14_0_arm64 wheels on macOS)
+          if [[ "${{ matrix.os_tag }}" == "macos" ]]; then
+            "$STAGE_PY" -m pip download --no-cache-dir --only-binary=:all: \
+              --platform macosx_12_0_arm64 \
+              --python-version "$PY_MM" \
+              --implementation cp \
+              -d work/pip-wheels \
+              ${KIT_PIP_PACKAGES}
+            ls -lh work/pip-wheels
+            "$STAGE_PY" -m pip install --no-cache-dir --no-index --find-links work/pip-wheels \
+              --only-binary=:all: ${KIT_PIP_PACKAGES}
+          else
+            "$STAGE_PY" -m pip install --no-cache-dir --only-binary=:all: ${KIT_PIP_PACKAGES}
+          fi
+
+          # Scrub CLI wrappers, pip, bloat stdlib packages, direct_url.json, and bytecode caches
+          rm -rf work/python-standalone/Scripts work/python-standalone/tcl
+          rm -f work/python-standalone/bin/pip* \
+                work/python-standalone/bin/f2py* \
+                work/python-standalone/bin/numpy-config \
+                work/python-standalone/bin/cstool \
+                work/python-standalone/bin/wheel* \
+                work/python-standalone/bin/pydoc* \
+                work/python-standalone/bin/idle* \
+                work/python-standalone/bin/2to3* || true
+          for stdlib in work/python-standalone/Lib work/python-standalone/lib/python3*; do
+            [[ -d "$stdlib" ]] || continue
+            rm -rf "${stdlib}/ensurepip" "${stdlib}/idlelib" "${stdlib}/tkinter" "${stdlib}/turtledemo" "${stdlib}/test"
+            rm -rf "${stdlib}/site-packages/pip" "${stdlib}/site-packages"/pip-*.dist-info
+            rm -f "${stdlib}/lib-dynload"/_tkinter* || true
+          done
+          rm -f work/python-standalone/DLLs/_tkinter* || true
+          find work/python-standalone -path '*.dist-info/direct_url.json' -delete || true
+          find work/python-standalone -type d -name '__pycache__' -exec rm -rf {} + || true
+          find work/python-standalone -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete || true
+
+          # Isolated smoke-import verification of all 6 required packages
+          env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV -u CONDA_PREFIX \
+            PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+            "$STAGE_PY" -s -c "import sys, unicorn, etcpak, lz4.block, numpy, PIL.Image, zstandard; assert sys.version_info >= (3, 10); print('Python smoke OK:', sys.version.split()[0])"
+
+          # On macOS arm64, report max Mach-O minos across installed wheels/stdlib
+          if [[ "${{ matrix.os_tag }}" == "macos" ]]; then
+            python3 - work/python-standalone <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "tools/packaging")
+          import build_acnh_kit as bk
+
+          py_root = pathlib.Path(sys.argv[1]).resolve()
+          max_v = None
+          max_f = ""
+          count = 0
+          for p in sorted(py_root.rglob("*")):
+              if not bk._is_macho_file(p):
+                  continue
+              count += 1
+              info = bk._macos_parse_otool_l(p)
+              for mv in info["minos_versions"]:
+                  if max_v is None or bk._version_gt(mv, max_v):
+                      max_v = mv
+                      max_f = p.relative_to(py_root).as_posix()
+          print(f"macOS python/ Mach-O wheel minos audit: {count} binaries, max minos={bk._format_version_tuple(max_v)} ({max_f})")
+          if max_v is not None and bk._version_gt(max_v, (12, 0)):
+              raise SystemExit(f"ERROR: python/ Mach-O wheel exceeds minos 12.0: {max_f} has minos {bk._format_version_tuple(max_v)}")
+          PY
+          fi
+
+      - name: Build CafeGLSL (glslcompiler) from source with minos 11.0 & -Dzstd=disabled (macOS)
+        if: runner.os == 'macOS' && inputs.build_cafeglsl_macos_from_source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/host-bin work/cafeglsl-src
+          brew install bison flex ninja pkgconf
+
+          python3 -m venv work/meson-venv
+          work/meson-venv/bin/pip install --no-cache-dir --upgrade pip 'meson>=1.4' mako pyyaml packaging
+          export PATH="${PWD}/work/meson-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:${PATH}"
+
+          CAFE_TAG="v${CAFEGLSL_VERSION}"
+          echo "Cloning Exzap/CafeGLSL (${CAFE_TAG})..."
+          git clone --depth 1 --branch "$CAFE_TAG" https://github.com/Exzap/CafeGLSL.git work/cafeglsl-src/repo \
+            || git clone --depth 1 https://github.com/Exzap/CafeGLSL.git work/cafeglsl-src/repo
+
+          # Disable HAVE_MEMORY_RESOURCE so Mesa r600 sfn uses its portable std::list fallback
+          # instead of Apple libc++ std::pmr (which requires macOS 14.0+ at dyld load time).
+          python3 - work/cafeglsl-src/repo/src/gallium/drivers/r600/meson.build <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          needle = "r600_cpp_args += '-DHAVE_MEMORY_RESOURCE'"
+          if needle in txt:
+              p.write_text(txt.replace(needle, "# disabled for macOS 11.0 compatibility: " + needle), encoding="utf-8")
+              print("Patched r600/meson.build to disable HAVE_MEMORY_RESOURCE for macOS 11.0 compatibility")
+          PY
+
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          meson setup work/cafeglsl-src/build work/cafeglsl-src/repo \
+            -Dtools=glsl \
+            -Dgallium-drivers=r600 \
+            -Dvulkan-drivers= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dplatforms= \
+            -Dllvm=disabled \
+            -Dzstd=disabled \
+            -Db_sanitize=none \
+            -Db_lundef=false \
+            --buildtype=release \
+            -Dc_args="-mmacosx-version-min=11.0" \
+            -Dcpp_args="-mmacosx-version-min=11.0" \
+            -Dc_link_args="-mmacosx-version-min=11.0" \
+            -Dcpp_link_args="-mmacosx-version-min=11.0"
+
+          ninja -C work/cafeglsl-src/build cafecompiler/glslcompiler
+          cp work/cafeglsl-src/build/cafecompiler/glslcompiler work/host-bin/glslcompiler
+          chmod +x work/host-bin/glslcompiler
+
+          echo "=== Verifying built macOS glslcompiler ==="
+          otool -L work/host-bin/glslcompiler
+          otool -l work/host-bin/glslcompiler | grep -E "cmd LC_BUILD_VERSION|minos|sdk|cmd LC_RPATH" -A 1 || true
+          if nm -u work/host-bin/glslcompiler | grep -q "pmr"; then
+            echo "ERROR: glslcompiler still imports macOS 14+ std::pmr symbols!" >&2
+            exit 1
+          fi
+          rm -rf work/cafeglsl-src work/meson-venv
+
+      - name: Fetch or stage prebuilt CafeGLSL (glslcompiler)
+        if: runner.os != 'macOS' || !inputs.build_cafeglsl_macos_from_source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/host-bin work/cafeglsl
+          BIN_NAME="glslcompiler${{ matrix.exe_ext }}"
+
+          PYTHON_HOST="python3"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            PYTHON_HOST="python"
+          fi
+
+          # 1. Reuse repo-cached CafeGLSL if present for this platform
+          CACHED_BIN="$(find tools/cache -maxdepth 3 -type f \( -path "*cafeglsl*${{ matrix.platform_key }}*/bin/${BIN_NAME}" -o -path "*cafeglsl*${{ matrix.os_tag }}-${{ matrix.cafeglsl_arch }}*/bin/${BIN_NAME}" \) 2>/dev/null | head -n 1 || true)"
+          if [[ -n "${CACHED_BIN:-}" && -f "$CACHED_BIN" ]]; then
+            echo "Using cached CafeGLSL binary: $CACHED_BIN"
+            cp "$CACHED_BIN" "work/host-bin/${BIN_NAME}"
+            CACHED_DIR="$(dirname "$CACHED_BIN")"
+            if [[ "${{ matrix.os_tag }}" == "windows" ]]; then
+              for dll in "$CACHED_DIR"/*.dll; do
+                [[ -f "$dll" ]] && cp "$dll" work/host-bin/
+              done
+            elif [[ "${{ matrix.os_tag }}" == "linux" ]]; then
+              for so in "$CACHED_DIR"/*.so* "$CACHED_DIR"/../lib/*.so*; do
+                [[ -f "$so" ]] && cp -L "$so" work/host-bin/
+              done
+            fi
+          else
+            BASE_URL="${CAFEGLSL_RELEASE_BASE_URL%/}"
+            FALLBACK_BASE="https://github.com/Exzap/CafeGLSL/releases/download/v${CAFEGLSL_VERSION}"
+            CANDIDATE_NAMES=(
+              "cafeglsl-${CAFEGLSL_VERSION}-${{ matrix.os_tag }}-${{ matrix.cafeglsl_arch }}.${{ matrix.cafeglsl_ext }}"
+              "cafeglsl-${CAFEGLSL_VERSION}-${{ matrix.platform_key }}.${{ matrix.cafeglsl_ext }}"
+            )
+            CANDIDATE_URLS=()
+            for aname in "${CANDIDATE_NAMES[@]}"; do
+              CANDIDATE_URLS+=("${BASE_URL}/${aname}")
+              if [[ "$FALLBACK_BASE" != "$BASE_URL" ]]; then
+                CANDIDATE_URLS+=("${FALLBACK_BASE}/${aname}")
+              fi
+            done
+
+            DOWNLOADED_ARCHIVE=""
+            TRIED_LOG=""
+            for url in "${CANDIDATE_URLS[@]}"; do
+              fname="$(basename "$url")"
+              echo "Trying CafeGLSL download: ${url}"
+              http_code="$(curl -sSL --retry 2 -w '%{http_code}' "$url" -o "work/cafeglsl/${fname}" || echo "000")"
+              if [[ "$http_code" == "200" && -s "work/cafeglsl/${fname}" ]]; then
+                DOWNLOADED_ARCHIVE="work/cafeglsl/${fname}"
+                echo "Downloaded CafeGLSL (${http_code}): ${DOWNLOADED_ARCHIVE}"
+                break
+              fi
+              rm -f "work/cafeglsl/${fname}"
+              TRIED_LOG="${TRIED_LOG}\n  - HTTP ${http_code}: ${url}"
+            done
+
+            if [[ -z "$DOWNLOADED_ARCHIVE" ]]; then
+              echo -e "ERROR: Failed to download CafeGLSL for ${{ matrix.platform_key }}. Tried:${TRIED_LOG}" >&2
+              echo "Check inputs.cafeglsl_release_base_url (default: ${FALLBACK_BASE}) and inputs.cafeglsl_version (${CAFEGLSL_VERSION})." >&2
+              exit 1
+            fi
+
+            mkdir -p work/cafeglsl/extracted
+            if [[ "${{ matrix.cafeglsl_ext }}" == "zip" ]]; then
+              "$PYTHON_HOST" -m zipfile -e "$DOWNLOADED_ARCHIVE" work/cafeglsl/extracted
+            else
+              tar -xJf "$DOWNLOADED_ARCHIVE" -C work/cafeglsl/extracted
+            fi
+
+            FOUND_BIN="$(find work/cafeglsl/extracted -type f -name "${BIN_NAME}" | head -n 1)"
+            if [[ -z "${FOUND_BIN:-}" || ! -f "$FOUND_BIN" ]]; then
+              echo "ERROR: ${BIN_NAME} not found after extracting ${DOWNLOADED_ARCHIVE}" >&2
+              find work/cafeglsl/extracted -maxdepth 4 >&2 || true
+              exit 1
+            fi
+            cp "$FOUND_BIN" "work/host-bin/${BIN_NAME}"
+            FOUND_DIR="$(dirname "$FOUND_BIN")"
+            if [[ "${{ matrix.os_tag }}" == "windows" ]]; then
+              for dll in "$FOUND_DIR"/*.dll; do
+                [[ -f "$dll" ]] && cp "$dll" work/host-bin/
+              done
+            elif [[ "${{ matrix.os_tag }}" == "linux" ]]; then
+              for so in "$FOUND_DIR"/*.so* "$FOUND_DIR"/../lib/*.so*; do
+                [[ -f "$so" ]] && cp -L "$so" work/host-bin/
+              done
+            fi
+          fi
+          chmod +x "work/host-bin/${BIN_NAME}" || true
+
+      - name: Install minimal devkitPPC + WUT tools (Linux)
+        if: inputs.include_devkitpro && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Extract exact devkitPro toolchain tree + any non-base host .so libs from devkitpro/devkitppc container
+          rm -rf work/devkitpro work/devkitpro-host-libs
+          mkdir -p work/devkitpro work/devkitpro-host-libs
+          CID="$(docker create devkitpro/devkitppc:latest)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          docker cp "${CID}:/opt/devkitpro/." work/devkitpro/
+
+          docker run --rm --entrypoint bash -v "${PWD}/work/devkitpro-host-libs:/out" devkitpro/devkitppc:latest -c '
+            set -euo pipefail
+            for bin in /opt/devkitpro/tools/bin/* /opt/devkitpro/devkitPPC/bin/* /opt/devkitpro/devkitPPC/libexec/gcc/powerpc-eabi/*/*; do
+              [[ -f "$bin" && ! -L "$bin" ]] || continue
+              ldd "$bin" 2>/dev/null | awk "/=> \// {print \$1, \$3}" | while read -r soname target; do
+                case "$soname" in
+                  libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-x86-64.so.2|libgcc_s.so.1) ;;
+                  *)
+                    if [[ -f "$target" && ! -f "/out/$soname" ]]; then
+                      cp -L "$target" "/out/$soname"
+                    fi
+                    ;;
+                esac
+              done
+            done
+          '
+          ls -la work/devkitpro/devkitPPC/bin work/devkitpro/tools/bin work/devkitpro-host-libs
+
+      - name: Install minimal devkitPPC + WUT tools (macOS)
+        if: inputs.include_devkitpro && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d /opt/devkitpro/devkitPPC ]]; then
+            curl -fSL --retry 3 \
+              https://github.com/devkitPro/pacman/releases/latest/download/devkitpro-pacman-installer.pkg \
+              -o work/devkitpro-pacman-installer.pkg
+            sudo installer -pkg work/devkitpro-pacman-installer.pkg -target /
+          fi
+          sudo /opt/devkitpro/pacman/bin/dkp-pacman -Sy --noconfirm --needed devkitPPC wut wut-tools
+          ls -la /opt/devkitpro/devkitPPC/bin /opt/devkitpro/tools/bin
+
+      - name: Install minimal devkitPPC + WUT tools (Windows)
+        if: inputs.include_devkitpro && runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          # Initialize pacman keyring and fetch devkitPro signing key with retries over port 80/443
+          if ! grep -q '^\[dkp-windows\]' /etc/pacman.conf; then
+            pacman-key --init
+            KEY_ID="BC26F752D25B92CE272E0F44F7FD5492264BB9D0"
+            KEY_OK=0
+            for ks in "hkp://keyserver.ubuntu.com:80" "hkps://keyserver.ubuntu.com:443" "hkp://keys.openpgp.org:80"; do
+              for attempt in 1 2 3; do
+                echo "Importing devkitPro GPG key from ${ks} (attempt ${attempt})..."
+                if pacman-key --recv "$KEY_ID" --keyserver "$ks"; then
+                  KEY_OK=1
+                  break 2
+                fi
+                sleep 3
+              done
+            done
+            if [[ "$KEY_OK" -ne 1 ]]; then
+              echo "ERROR: Failed to import devkitPro GPG key ${KEY_ID} from keyservers" >&2
+              exit 1
+            fi
+            pacman-key --lsign "$KEY_ID"
+
+            for attempt in 1 2 3; do
+              if pacman -U --noconfirm \
+                https://pkg.devkitpro.org/devkitpro-keyring.pkg.tar.xz \
+                https://pkg.devkitpro.org/devkitpro-mirrorlist.pkg.tar.xz; then
+                break
+              fi
+              [[ "$attempt" -eq 3 ]] && exit 1
+              sleep 3
+            done
+
+            cat >> /etc/pacman.conf <<'EOF'
+
+          [dkp-libs]
+          Server = https://pkg.devkitpro.org/packages
+          [dkp-windows]
+          Server = https://pkg.devkitpro.org/packages/windows/$arch/
+          EOF
+          fi
+          pacman -Sy --noconfirm --needed devkitPPC wut wut-tools
+          echo "WINDOWS_DKP_DIR=$(cygpath -w /opt/devkitpro)" >> "$GITHUB_ENV"
+          ls -la /opt/devkitpro/devkitPPC/bin /opt/devkitpro/tools/bin
+
+      - name: Compile native host helper CLIs (macOS — minos 11.0)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/host-bin
+          CC_BIN="clang"
+
+          NX_MAIN=""
+          for cand in external/nx-main ../nx-main; do
+            if [[ -f "${cand}/runtime/nvn/maxwell/translate.c" ]]; then
+              NX_MAIN="$cand"
+              break
+            fi
+          done
+          if [[ -z "$NX_MAIN" ]]; then
+            echo "ERROR: Could not locate nx-main/runtime/nvn sources for texdecode_cli & maxwell_cli" >&2
+            exit 1
+          fi
+
+          # 1. bars_ima_baker (standalone C99, macOS 11.0+)
+          "$CC_BIN" -O3 -mmacosx-version-min=11.0 -Wall -Wextra \
+            tools/assets/bars_ima_baker.c \
+            -o work/host-bin/bars_ima_baker
+
+          # 2. texdecode_cli (Tegra X1 deswizzler + ASTC/BC1-BC7 decoder, macOS 11.0+)
+          "$CC_BIN" -O3 -mmacosx-version-min=11.0 \
+            -I"${NX_MAIN}/runtime/nvn" \
+            tools/assets/texdecode_cli.c \
+            "${NX_MAIN}/runtime/nvn/tegra.c" \
+            "${NX_MAIN}/runtime/nvn/astc.c" \
+            "${NX_MAIN}/runtime/nvn/bc_soft.c" \
+            -lm \
+            -o work/host-bin/texdecode_cli
+
+          # 3. maxwell_cli (Maxwell -> GLSL translator & fast Yaz0/BNSH scanner, macOS 11.0+)
+          "$CC_BIN" -O2 -mmacosx-version-min=11.0 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+            -I"${NX_MAIN}/runtime/nvn/maxwell" \
+            -I"${NX_MAIN}/runtime/nvn" \
+            tools/shaders/maxwell_cli.c \
+            "${NX_MAIN}/runtime/nvn/maxwell/translate.c" \
+            -lm \
+            -o work/host-bin/maxwell_cli
+
+          chmod +x work/host-bin/bars_ima_baker work/host-bin/texdecode_cli work/host-bin/maxwell_cli
+          for b in work/host-bin/bars_ima_baker work/host-bin/texdecode_cli work/host-bin/maxwell_cli; do
+            echo "=== $b ==="
+            otool -l "$b" | grep -E "cmd LC_BUILD_VERSION|minos|sdk" -A 1
+          done
+          ls -lh work/host-bin
+
+      - name: Compile native host helper CLIs (Linux — static musl-gcc, zero GLIBC deps)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/host-bin
+
+          NX_MAIN=""
+          for cand in external/nx-main ../nx-main; do
+            if [[ -f "${cand}/runtime/nvn/maxwell/translate.c" ]]; then
+              NX_MAIN="$cand"
+              break
+            fi
+          done
+          if [[ -z "$NX_MAIN" ]]; then
+            echo "ERROR: Could not locate nx-main/runtime/nvn sources for texdecode_cli & maxwell_cli" >&2
+            exit 1
+          fi
+
+          # Compile 100% static musl binaries to completely eliminate @GLIBC_2.38 symbols
+          musl-gcc -O3 -static -Wall -Wextra \
+            tools/assets/bars_ima_baker.c \
+            -o work/host-bin/bars_ima_baker
+
+          musl-gcc -O3 -static \
+            -I"${NX_MAIN}/runtime/nvn" \
+            tools/assets/texdecode_cli.c \
+            "${NX_MAIN}/runtime/nvn/tegra.c" \
+            "${NX_MAIN}/runtime/nvn/astc.c" \
+            "${NX_MAIN}/runtime/nvn/bc_soft.c" \
+            -lm \
+            -o work/host-bin/texdecode_cli
+
+          musl-gcc -O2 -static -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+            -I"${NX_MAIN}/runtime/nvn/maxwell" \
+            -I"${NX_MAIN}/runtime/nvn" \
+            tools/shaders/maxwell_cli.c \
+            "${NX_MAIN}/runtime/nvn/maxwell/translate.c" \
+            -lm \
+            -o work/host-bin/maxwell_cli
+
+          chmod +x work/host-bin/bars_ima_baker work/host-bin/texdecode_cli work/host-bin/maxwell_cli
+          for b in work/host-bin/bars_ima_baker work/host-bin/texdecode_cli work/host-bin/maxwell_cli; do
+            file "$b"
+            if readelf -d "$b" 2>/dev/null | grep -q "(NEEDED)"; then
+              echo "ERROR: Expected static musl binary, but $b has dynamic NEEDED entries!" >&2
+              exit 1
+            fi
+          done
+          ls -lh work/host-bin
+
+      - name: Compile native host helper CLIs (Windows MSYS2 MinGW-w64)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p work/host-bin
+
+          NX_MAIN=""
+          for cand in external/nx-main ../nx-main; do
+            if [[ -f "${cand}/runtime/nvn/maxwell/translate.c" ]]; then
+              NX_MAIN="$cand"
+              break
+            fi
+          done
+          if [[ -z "$NX_MAIN" ]]; then
+            echo "ERROR: Could not locate nx-main/runtime/nvn sources for texdecode_cli & maxwell_cli" >&2
+            exit 1
+          fi
+
+          # Link statically against MinGW runtime so binaries are 100% standalone on Windows
+          gcc -O3 -Wall -Wextra -static \
+            tools/assets/bars_ima_baker.c \
+            -o work/host-bin/bars_ima_baker.exe
+
+          gcc -O3 -static \
+            -I"${NX_MAIN}/runtime/nvn" \
+            tools/assets/texdecode_cli.c \
+            "${NX_MAIN}/runtime/nvn/tegra.c" \
+            "${NX_MAIN}/runtime/nvn/astc.c" \
+            "${NX_MAIN}/runtime/nvn/bc_soft.c" \
+            -lm \
+            -o work/host-bin/texdecode_cli.exe
+
+          gcc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -static \
+            -I"${NX_MAIN}/runtime/nvn/maxwell" \
+            -I"${NX_MAIN}/runtime/nvn" \
+            tools/shaders/maxwell_cli.c \
+            "${NX_MAIN}/runtime/nvn/maxwell/translate.c" \
+            -lm \
+            -o work/host-bin/maxwell_cli.exe
+
+          ls -lh work/host-bin
+
+      - name: Build OS-specific acnh-builder-kit & run clean-room audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/${{ matrix.platform_key }}"
+          mkdir -p "$OUT_DIR"
+
+          BUILD_ARGS=(
+            --version "$KIT_VERSION"
+            --runtime-version "$RUNTIME_VERSION"
+            --os "${{ matrix.os_tag }}"
+            --arch "${{ matrix.arch_tag }}"
+            --archive-format auto
+            --rpx dist/runtime/acnh_nolog.rpx
+            --rt-rpl dist/runtime/acnh_rt.rpl
+            --rt-def dist/runtime/acnh_rt.def
+            --bin-dir work/host-bin
+            --mirror-base-url "$MIRROR_BASE_URL"
+            --out-dir "$OUT_DIR"
+            --json-report "${OUT_DIR}/kit-report-${{ matrix.platform_key }}.json"
+          )
+
+          if [[ "${{ inputs.include_devkitpro }}" == "true" ]]; then
+            if [[ "${{ runner.os }}" == "Linux" ]]; then
+              DKP_DIR="work/devkitpro"
+              if [[ -d work/devkitpro-host-libs ]]; then
+                BUILD_ARGS+=(--linux-lib-dir work/devkitpro-host-libs)
+              fi
+            elif [[ "${{ runner.os }}" == "Windows" ]]; then
+              DKP_DIR="${WINDOWS_DKP_DIR:?WINDOWS_DKP_DIR not exported by MSYS2 step}"
+            else
+              DKP_DIR="/opt/devkitpro"
+            fi
+            BUILD_ARGS+=(--include-devkitpro --devkitpro-dir "$DKP_DIR")
+          fi
+
+          if [[ "${{ inputs.include_python }}" == "true" ]]; then
+            BUILD_ARGS+=(--python-standalone work/python-standalone)
+          else
+            BUILD_ARGS+=(--allow-no-python)
+          fi
+
+          if [[ "${{ inputs.include_ffmpeg }}" == "true" ]]; then
+            BUILD_ARGS+=(--include-ffmpeg)
+          fi
+
+          PYTHON_HOST="python3"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            PYTHON_HOST="python"
+            export PATH="/c/msys64/mingw64/bin:${PATH}"
+          fi
+
+          "$PYTHON_HOST" tools/packaging/build_acnh_kit.py "${BUILD_ARGS[@]}"
+
+          KIT_ARCHIVE="${OUT_DIR}/acnh-builder-kit-${{ matrix.platform_key }}.${{ matrix.archive_ext }}"
+          RT_ZIP="${OUT_DIR}/ACNH_WiiU_Runtime_${RUNTIME_VERSION}.zip"
+
+          # Explicit standalone clean-room audit gate on finalized archives
+          "$PYTHON_HOST" tools/packaging/build_acnh_kit.py --audit "$KIT_ARCHIVE"
+          "$PYTHON_HOST" tools/packaging/build_acnh_kit.py --audit "$RT_ZIP"
+
+          # Emit deterministic SHA-256 checksum
+          "$PYTHON_HOST" - "$KIT_ARCHIVE" <<'PY'
+          import hashlib, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          h = hashlib.sha256()
+          with p.open("rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          p.with_name(p.name + ".sha256").write_text(f"{h.hexdigest()}  {p.name}\n", encoding="utf-8")
+          print(f"SHA-256 ({p.name}): {h.hexdigest()}")
+          PY
+
+          ls -lh "$OUT_DIR"
+
+      - name: Verify Windows PE DLL imports across bin/, devkitpro/, and python/ (.exe/.dll/.pyd)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf work/dll-verify
+          mkdir -p work/dll-verify
+          python - "dist/${{ matrix.platform_key }}/acnh-builder-kit-${{ matrix.platform_key }}.${{ matrix.archive_ext }}" work/dll-verify <<'PY'
+          import pathlib, sys, zipfile
+          sys.path.insert(0, "tools/packaging")
+          import build_acnh_kit as bk
+
+          arc = pathlib.Path(sys.argv[1]).resolve()
+          out = pathlib.Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(arc, "r") as zf:
+              for info in zf.infolist():
+                  if info.filename.startswith(("bin/", "devkitpro/", "python/")) and not info.is_dir():
+                      zf.extract(info, out)
+          bk.verify_windows_pe_dll_imports(out, verbose=True)
+          PY
+          rm -rf work/dll-verify
+
+      - name: Clean-PATH Windows smoke test (PATH=C:\Windows\System32)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          setlocal EnableExtensions
+          if exist work\win-smoke rmdir /s /q work\win-smoke
+          mkdir work\win-smoke
+          python -m zipfile -e dist\windows-x64\acnh-builder-kit-windows-x64.zip work\win-smoke
+          if errorlevel 1 exit /b 1
+
+          echo int acnh_smoke_add(int a, int b) { return a + b; } > work\win-smoke\smoke.c
+
+          set "PATH=C:\Windows\System32"
+          set "PYTHONPATH="
+          set "PYTHONHOME="
+          set "VIRTUAL_ENV="
+          set "CONDA_PREFIX="
+          set "PYTHONNOUSERSITE=1"
+          set "PYTHONDONTWRITEBYTECODE=1"
+
+          if /i not "${{ inputs.include_python }}"=="true" goto skip_win_py
+          echo === Clean-PATH Python 6-package smoke test ===
+          work\win-smoke\python\python.exe -s -c "import sys, unicorn, etcpak, lz4.block, numpy, PIL.Image, zstandard; assert sys.version_info >= (3, 10); print('WIN CLEAN-PATH PYTHON OK:', sys.version.split()[0])"
+          if errorlevel 1 exit /b 1
+          :skip_win_py
+
+          if /i not "${{ inputs.include_devkitpro }}"=="true" goto skip_win_dkp
+          echo === Clean-PATH powerpc-eabi-gcc smoke compile ===
+          work\win-smoke\devkitpro\devkitPPC\bin\powerpc-eabi-gcc.exe -O2 -mcpu=750 -meabi -c work\win-smoke\smoke.c -o work\win-smoke\smoke.o
+          if errorlevel 1 exit /b 1
+          work\win-smoke\devkitpro\devkitPPC\bin\powerpc-eabi-size.exe work\win-smoke\smoke.o
+          if errorlevel 1 exit /b 1
+          :skip_win_dkp
+
+          echo === Clean-PATH native bin/*.exe launch check (zero STATUS_DLL_NOT_FOUND) ===
+          work\win-smoke\bin\bars_ima_baker.exe 2>&1 | C:\Windows\System32\findstr.exe /C:"Usage" >nul
+          if errorlevel 1 goto fail_win_bin
+          work\win-smoke\bin\texdecode_cli.exe 2>&1 | C:\Windows\System32\findstr.exe /C:"texdecode_cli" >nul
+          if errorlevel 1 goto fail_win_bin
+          work\win-smoke\bin\maxwell_cli.exe 2>&1 | C:\Windows\System32\findstr.exe /C:"Usage" >nul
+          if errorlevel 1 goto fail_win_bin
+          work\win-smoke\bin\glslcompiler.exe 2>&1 | C:\Windows\System32\findstr.exe /C:"Usage" >nul
+          if errorlevel 1 goto fail_win_bin
+
+          echo Windows clean-PATH smoke test PASSED!
+          rmdir /s /q work\win-smoke
+          exit /b 0
+
+          :fail_win_bin
+          echo ERROR: One or more native Windows bin/*.exe helpers failed to launch under clean PATH!
+          exit /b 1
+
+      - name: Clean-container Linux smoke test (debian:12-slim)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf work/linux-smoke
+          mkdir -p work/linux-smoke
+          tar -xzf "dist/${{ matrix.platform_key }}/acnh-builder-kit-${{ matrix.platform_key }}.${{ matrix.archive_ext }}" -C work/linux-smoke
+
+          docker run --rm \
+            -v "${PWD}/work/linux-smoke:/kit:ro" \
+            -e INCLUDE_PYTHON="${{ inputs.include_python }}" \
+            -e INCLUDE_DEVKITPRO="${{ inputs.include_devkitpro }}" \
+            debian:12-slim \
+            bash -euo pipefail -c '
+              echo "=== Debian 12 clean container GLIBC ==="
+              ldd --version | head -n 1
+
+              echo "=== Testing bin/* native helpers under debian:12-slim ==="
+              for tool in bars_ima_baker texdecode_cli maxwell_cli glslcompiler; do
+                set +e
+                out="$("/kit/bin/${tool}" 2>&1)"
+                rc=$?
+                set -e
+                echo "  ${tool}: rc=${rc} | $(printf "%s" "$out" | head -n 1)"
+                if [[ "$rc" -ge 126 ]]; then
+                  echo "ERROR: ${tool} failed to execute (rc=${rc}): ${out}" >&2
+                  exit 1
+                fi
+                if ! printf "%s" "$out" | grep -qE "Usage|texdecode_cli"; then
+                  echo "ERROR: unexpected output from ${tool}: ${out}" >&2
+                  exit 1
+                fi
+              done
+
+              if [[ "$INCLUDE_PYTHON" == "true" ]]; then
+                echo "=== Testing bundled Python 6-package imports under debian:12-slim ==="
+                PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+                  /kit/python/bin/python3 -s -c "import sys, unicorn, etcpak, lz4.block, numpy, PIL.Image, zstandard; assert sys.version_info >= (3, 10); print(\"DEBIAN12 PYTHON OK:\", sys.version.split()[0])"
+              fi
+
+              if [[ "$INCLUDE_DEVKITPRO" == "true" ]]; then
+                echo "=== Testing bundled powerpc-eabi-gcc under debian:12-slim ==="
+                printf "int acnh_smoke_add(int a, int b) { return a + b; }\n" > /tmp/smoke.c
+                /kit/devkitpro/devkitPPC/bin/powerpc-eabi-gcc -O2 -mcpu=750 -meabi -c /tmp/smoke.c -o /tmp/smoke.o
+                /kit/devkitpro/devkitPPC/bin/powerpc-eabi-size /tmp/smoke.o
+              fi
+
+              echo "Debian 12 clean-container smoke test PASSED!"
+            '
+          rm -rf work/linux-smoke
+
+      - name: Upload platform builder kit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acnh-builder-kit-${{ matrix.platform_key }}
+          path: |
+            dist/${{ matrix.platform_key }}/acnh-builder-kit-${{ matrix.platform_key }}.${{ matrix.archive_ext }}
+            dist/${{ matrix.platform_key }}/acnh-builder-kit-${{ matrix.platform_key }}.${{ matrix.archive_ext }}.sha256
+            dist/${{ matrix.platform_key }}/acnh-builder-kit-manifest.json
+            dist/${{ matrix.platform_key }}/kit-report-${{ matrix.platform_key }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+  merge-manifest:
+    name: Audit All Archives & Merge acnh-builder-kit-manifest.json
+    needs: [build-runtime, build-kit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout acnh-wiiu repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download runtime pack and all platform builder kits
+        uses: actions/download-artifact@v4
+        with:
+          path: incoming
+
+      - name: Re-audit every release archive and merge acnh-builder-kit-manifest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/final
+
+          # Copy canonical runtime pack from build-runtime
+          RT_ZIP_NAME="ACNH_WiiU_Runtime_${RUNTIME_VERSION}.zip"
+          cp "incoming/acnh-runtime-pack/${RT_ZIP_NAME}" "dist/final/${RT_ZIP_NAME}"
+          cp "incoming/acnh-runtime-pack/${RT_ZIP_NAME}.sha256" "dist/final/${RT_ZIP_NAME}.sha256"
+
+          # Copy all three OS-specific builder kits (auto format: .zip on Windows, .tar.gz on macOS/Linux)
+          for spec in macos-arm64:tar.gz windows-x64:zip linux-x64:tar.gz; do
+            plat="${spec%%:*}"
+            ext="${spec##*:}"
+            KIT_NAME="acnh-builder-kit-${plat}.${ext}"
+            cp "incoming/acnh-builder-kit-${plat}/${KIT_NAME}" "dist/final/${KIT_NAME}"
+            cp "incoming/acnh-builder-kit-${plat}/${KIT_NAME}.sha256" "dist/final/${KIT_NAME}.sha256"
+          done
+
+          # Final clean-room security audit gate across ALL finalized archives
+          python3 tools/packaging/build_acnh_kit.py --audit "dist/final/${RT_ZIP_NAME}"
+          for spec in macos-arm64:tar.gz windows-x64:zip linux-x64:tar.gz; do
+            plat="${spec%%:*}"
+            ext="${spec##*:}"
+            python3 tools/packaging/build_acnh_kit.py --audit "dist/final/acnh-builder-kit-${plat}.${ext}"
+          done
+
+          # Merge per-platform manifests into one authoritative acnh-builder-kit-manifest.json
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import sys
+
+          sys.path.insert(0, "tools/packaging")
+          import build_acnh_kit as bk
+
+          final_dir = Path("dist/final")
+          incoming_dir = Path("incoming")
+          rt_name = f"ACNH_WiiU_Runtime_{os.environ['RUNTIME_VERSION']}.zip"
+          rt_path = final_dir / rt_name
+
+          base_manifest = json.loads(
+              (incoming_dir / "acnh-runtime-pack" / "acnh-builder-kit-manifest.json").read_text(encoding="utf-8")
+          )
+          merged_kits: dict[str, dict] = {}
+          for plat in ("macos-arm64", "windows-x64", "linux-x64"):
+              plat_manifest = json.loads(
+                  (incoming_dir / f"acnh-builder-kit-{plat}" / "acnh-builder-kit-manifest.json").read_text(encoding="utf-8")
+              )
+              entry = dict(plat_manifest["kits"][plat])
+              archive = final_dir / entry["fileName"]
+              assert archive.is_file(), f"Missing kit archive: {archive}"
+              actual_sha = bk.sha256_file(archive)
+              actual_size = archive.stat().st_size
+              assert entry.get("available") is True, f"Kit {plat} not marked available"
+              assert entry.get("sha256") == actual_sha, f"SHA-256 mismatch for {plat}"
+              assert entry.get("sizeBytes") == actual_size, f"Size mismatch for {plat}"
+              merged_kits[plat] = entry
+
+          rt_sha = bk.sha256_file(rt_path)
+          rt_size = rt_path.stat().st_size
+          assert base_manifest["runtimePack"]["sha256"] == rt_sha, "Runtime pack SHA-256 mismatch"
+          assert base_manifest["runtimePack"]["sizeBytes"] == rt_size, "Runtime pack size mismatch"
+
+          merged = {
+              "schemaVersion": base_manifest["schemaVersion"],
+              "kitVersion": os.environ["KIT_VERSION"],
+              "runtimeVersion": os.environ["RUNTIME_VERSION"],
+              "titleId": base_manifest["titleId"],
+              "productCode": base_manifest["productCode"],
+              "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "runtimePack": base_manifest["runtimePack"],
+              "kits": merged_kits,
+          }
+          manifest_text = json.dumps(merged, indent=2, sort_keys=False) + "\n"
+          for pat, desc in bk.PERSONAL_TEXT_PATTERNS:
+              if pat.search(manifest_text):
+                  raise SystemExit(f"FATAL: Merged manifest failed clean-room check ({desc})")
+
+          manifest_out = final_dir / "acnh-builder-kit-manifest.json"
+          manifest_out.write_text(manifest_text, encoding="utf-8")
+          print(f"Wrote merged {manifest_out} ({manifest_out.stat().st_size:,} B)")
+          PY
+
+          # Generate combined SHA256SUMS.txt covering all release files + merged manifest
+          (
+            cd dist/final
+            sha256sum \
+              "${RT_ZIP_NAME}" \
+              acnh-builder-kit-macos-arm64.tar.gz \
+              acnh-builder-kit-windows-x64.zip \
+              acnh-builder-kit-linux-x64.tar.gz \
+              acnh-builder-kit-manifest.json \
+              > SHA256SUMS.txt
+          )
+          cat dist/final/SHA256SUMS.txt
+          cat dist/final/acnh-builder-kit-manifest.json
+
+      - name: Upload unified clean-room release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: acnh-wiiu-clean-room-kit-${{ inputs.kit_version }}
+          path: dist/final/
+          if-no-files-found: error
+          retention-days: 30

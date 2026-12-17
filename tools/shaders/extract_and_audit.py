@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Extract all Maxwell shaders from ACNH v1.0.0 RomFS/ExeFS and audit against shader_variants.txt."""
-import os
 import argparse
 from collections import Counter, defaultdict
 import json
@@ -12,13 +11,13 @@ import sys
 import lz4.block
 import zstandard
 
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_GAME_DIR = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted"))
-DEFAULT_ROMFS = DEFAULT_GAME_DIR / "romfs"
-DEFAULT_EXEFS = DEFAULT_GAME_DIR / "exefs"
-DEFAULT_VARIANTS = Path(os.environ.get("ACNH_NX_MAIN_DIR", "nx-main")) / "games/acnh/shader_variants.txt"
-DEFAULT_OUT = REPO_ROOT / "build/shaders"
+
+DEFAULT_ROMFS = Path("work/romfs")
+DEFAULT_EXEFS = Path("work/exefs")
+DEFAULT_VARIANTS = Path("data/shader_variants.txt")
+DEFAULT_OUT = Path("build/shaders")
 DEFAULT_CLI = DEFAULT_OUT / "maxwell_cli"
 
 # Exact NVN format -> ShaderKey kind (0=float, 1=sint, 2=uint) from nx-main/runtime/nvn/vulkan/exec.c
@@ -46,7 +45,7 @@ def rt_kind(fmt: int) -> int:
 
 def parse_variants(path: Path) -> list[dict]:
     records = []
-    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -151,7 +150,7 @@ def extract_zs_shader_files(romfs_dir: Path, tmp_dir: Path) -> list[Path]:
             except Exception:
                 continue
             if b"BNSH\x00\x00\x00\x00" in dec or b"\x78\x56\x34\x12" in dec:
-                rel_safe = str(p.relative_to(romfs_dir)).replace("/", "__")
+                rel_safe = p.relative_to(romfs_dir).as_posix().replace("/", "__")
                 out_p = tmp_dir / f"{rel_safe}.bin"
                 out_p.write_bytes(dec)
                 out_files.append(out_p)
@@ -162,13 +161,31 @@ def run_batch_translate(cli_bin: Path, rows: list[list[str]], work_dir: Path, na
     if not rows:
         return []
     tsv_path = work_dir / f"batch_{name}.tsv"
-    tsv_path.write_text("\n".join("\t".join(r) for r in rows) + "\n")
-    res = subprocess.run([str(cli_bin), "batch", str(tsv_path)], capture_output=True, text=True)
+    tsv_path.write_text("\n".join("\t".join(r) for r in rows) + "\n", encoding="utf-8")
+    res = subprocess.run(
+        [str(cli_bin), "batch", str(tsv_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     results = []
     for line in res.stdout.splitlines():
         line = line.strip()
         if line:
             results.append(json.loads(line))
+    if res.returncode != 0:
+        # maxwell_cli batch exits 1 when >=1 individual shader returns {"ok":false} while still
+        # emitting one JSON result per input row; any other exit code, truncated output, or
+        # 100% failure indicates a fatal CLI/launch error.
+        if res.returncode != 1 or len(results) != len(rows) or not any(r.get("ok") for r in results):
+            raise RuntimeError(
+                f"maxwell_cli batch ({name}) failed with exit code {res.returncode} "
+                f"(expected {len(rows)} rows, got {len(results)}): "
+                f"{(res.stderr or res.stdout).strip()[:500]}"
+            )
     return results
 
 
@@ -194,7 +211,7 @@ def main():
         if r["fp"] and r["fc"][0]:
             target_rows.add(f"{r['fp']} {r['fs']} {r['fc'][0]:x} {r['fc'][1]:x} fs")
     targets_path = args.out / "targets.tsv"
-    targets_path.write_text("\n".join(sorted(target_rows)) + "\n")
+    targets_path.write_text("\n".join(sorted(target_rows)) + "\n", encoding="utf-8")
 
     # Decompress ExeFS NSO0 segments and Zstd (.zs) shader-bearing files (Layout/*.zs, etc.)
     exefs_bins = extract_exefs_nso_segments(args.exefs, args.out / "tmp_exefs")
@@ -212,8 +229,24 @@ def main():
         scan_dirs.append(str(args.out / "tmp_zs"))
 
     cmd = [str(args.cli), "scan", "--out", str(args.out), "--targets", str(targets_path)] + scan_dirs
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    scan_summary = json.loads(res.stdout.strip().splitlines()[-1])
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"maxwell_cli scan failed with exit code {res.returncode}: "
+            f"{(res.stderr or res.stdout).strip()[:500]}"
+        )
+    stdout_lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+    if not stdout_lines:
+        raise RuntimeError("maxwell_cli scan produced empty output")
+    scan_summary = json.loads(stdout_lines[-1])
 
     # Load extracted index
     idx_path = Path(scan_summary["index"])
@@ -222,7 +255,7 @@ def main():
     by_hash = defaultdict(list)
     stage_counts = Counter()
     source_file_counts = Counter()
-    for line in idx_path.read_text().splitlines():
+    for line in idx_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         ent = json.loads(line)
@@ -407,7 +440,7 @@ def main():
     }
 
     audit_path = args.out / "shader_audit.json"
-    audit_path.write_text(json.dumps(audit, indent=2) + "\n")
+    audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
 
     print(f"=== ACNH v1.0.0 SHADER EXTRACTION & AUDIT ===")
     print(f"Total unique shaders extracted: {len(extracted)} -> {dict(stage_counts)}")

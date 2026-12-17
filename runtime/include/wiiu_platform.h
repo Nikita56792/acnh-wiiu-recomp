@@ -36,6 +36,7 @@ void          wiiu_platform_exit_wiiu(void);
 
 // Zero-stall async logger (writes to OSReport + Core 0 SD ring buffer + crash dump)
 void     wiiu_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void     wiiu_log_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void     wiiu_log_flush(void);
 void     wiiu_log_flush_sync(void);
 void     wiiu_log_set_gpu_diag(uint64_t frame_count, uint32_t frame_draws, uint32_t in_render_pass,

@@ -30,6 +30,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -40,6 +41,37 @@ ROM_ENC_RAW = 0
 ALIGN_BYTES = 64
 MAX_PAKS = 16
 LIMIT_32BIT_PAK_BYTES = 2047 * 1024 * 1024
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists() or path.is_symlink():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def write_all(stream, data: bytes | bytearray | memoryview) -> None:
+    """Write all bytes to an unbuffered (bufsize=0) raw pipe without partial-write deadlock."""
+    mv = memoryview(data)
+    total = len(mv)
+    sent = 0
+    while sent < total:
+        n = stream.write(mv[sent:])
+        if not n:
+            raise BrokenPipeError("short write to subprocess stdin")
+        sent += n
 
 # Core cold-boot Sound/Resource/*.bars banks placed first inside Tier 0 Sound/Resource/
 BOOT_BARS_PRIORITY = (
@@ -297,6 +329,63 @@ def parse_romfs_paths(
     return paths
 
 
+_OPEN_RDONLY_BIN = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+_PREAD_LOCK = threading.Lock()
+_THREAD_FILE_CACHE = threading.local()
+
+
+def _close_thread_pread_files() -> None:
+    cache: dict[str, object] | None = getattr(_THREAD_FILE_CACHE, "files", None)
+    if cache:
+        for fp in cache.values():
+            try:
+                fp.close()
+            except OSError:
+                pass
+        cache.clear()
+
+
+def _pread(fd: int, size: int, offset: int, path: Path | str | None = None) -> bytes:
+    """Portable positioned read: os.pread on POSIX, per-thread/locked open(path, 'rb') seek+read on Windows."""
+    if size <= 0:
+        return b""
+    if hasattr(os, "pread"):
+        buf = bytearray()
+        cur_off = offset
+        rem = size
+        while rem > 0:
+            chunk = os.pread(fd, rem, cur_off)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            cur_off += len(chunk)
+            rem -= len(chunk)
+        return bytes(buf)
+    if path is not None:
+        key = str(path)
+        cache: dict[str, object] | None = getattr(_THREAD_FILE_CACHE, "files", None)
+        if cache is None:
+            cache = {}
+            _THREAD_FILE_CACHE.files = cache
+        fp = cache.get(key)
+        if fp is None or fp.closed:
+            fp = open(key, "rb")
+            cache[key] = fp
+        fp.seek(offset)
+        return fp.read(size)
+    with _PREAD_LOCK:
+        os.lseek(fd, offset, os.SEEK_SET)
+        buf = bytearray()
+        rem = size
+        while rem > 0:
+            chunk = os.read(fd, rem)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            rem -= len(chunk)
+        return bytes(buf)
+
+
 def _read_exact(stream, n: int) -> bytes:
     buf = bytearray(n)
     mv = memoryview(buf)
@@ -323,30 +412,35 @@ def _bake_worker_chunk(
     if not jobs:
         return []
 
-    src_fds = [os.open(str(p), os.O_RDONLY) for p in src_pak_paths]
-    proc = subprocess.Popen(
-        [str(baker_bin), "--batch-stdio"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        bufsize=0,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
+    src_fds: list[int] = []
+    proc = None
     results: list[tuple[int, bool, int, bytes, bool]] = []
 
-    def _call_baker(raw: bytes, dst_cap: int, mode: int) -> tuple[bool, int, bytes]:
-        proc.stdin.write(struct.pack("<III", len(raw), dst_cap, mode))
-        proc.stdin.write(raw)
-        proc.stdin.flush()
-        resp = _read_exact(proc.stdout, 8)
-        ok_u, final_sz = struct.unpack("<II", resp)
-        if ok_u == 1:
-            baked = _read_exact(proc.stdout, dst_cap)
-            return True, final_sz, baked
-        return False, 0, b""
-
     try:
+        src_fds = [os.open(str(p), _OPEN_RDONLY_BIN) for p in src_pak_paths]
+        proc = subprocess.Popen(
+            [str(baker_bin), "--batch-stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def _call_baker(raw: bytes, dst_cap: int, mode: int) -> tuple[bool, int, bytes]:
+            write_all(proc.stdin, struct.pack("<III", len(raw), dst_cap, mode))
+            if raw:
+                write_all(proc.stdin, raw)
+            proc.stdin.flush()
+            resp = _read_exact(proc.stdout, 8)
+            ok_u, final_sz = struct.unpack("<II", resp)
+            if ok_u == 1:
+                baked = _read_exact(proc.stdout, dst_cap)
+                return True, final_sz, baked
+            return False, 0, b""
+
         for file_idx, path, orig_sz, virt_sz, mode, _sz_rel, pak_id, pak_off in jobs:
-            raw = os.pread(src_fds[pak_id], orig_sz, pak_off)
+            raw = _pread(src_fds[pak_id], orig_sz, pak_off, path=src_pak_paths[pak_id])
             if len(raw) != orig_sz:
                 raise IOError(f"Short pread for {path}: {len(raw)} != {orig_sz}")
 
@@ -375,16 +469,20 @@ def _bake_worker_chunk(
 
             results.append((file_idx, False, orig_sz, b"", False))
 
-        proc.stdin.write(struct.pack("<III", 0, 0, 0))
+        write_all(proc.stdin, struct.pack("<III", 0, 0, 0))
         proc.stdin.flush()
         proc.stdin.close()
         rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"bars_ima_baker --batch-stdio exited with status {rc}")
     finally:
+        _close_thread_pread_files()
         for fd in src_fds:
-            os.close(fd)
-        if proc.poll() is None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
 
@@ -535,16 +633,17 @@ def repack_romfs(
     order_items.sort(key=lambda x: x[0])
 
     dst_dir.mkdir(parents=True, exist_ok=True)
-    for old_pak in dst_dir.glob("romfs_*.pak"):
-        old_pak.unlink()
+    for old_pak in list(dst_dir.glob("romfs_*.pak")) + list(dst_dir.glob("romfs_*.pak.*.tmp")):
+        _safe_unlink(old_pak)
 
     # Keep updated 24-byte WRFX v2 records in EXACT original start-sorted order!
     out_recs = bytearray(nfiles * 24)
-    src_fds = [os.open(str(p), os.O_RDONLY) for p in src_pak_paths]
+    src_fds: list[int] = []
+    pak_fp = None
+    cur_pak_tmp: Path | None = None
 
     pak_id = 0
     pak_off = 0
-    pak_fp = open(dst_dir / f"romfs_{pak_id}.pak", "wb", buffering=8 * 1024 * 1024)
     dst_pak_sizes: list[int] = []
 
     tier_counts = [0, 0, 0]
@@ -553,7 +652,17 @@ def repack_romfs(
     cur_tier_end: dict[int, tuple[int, int] | None] = {0: None, 1: None, 2: None}
     pad_zeros = b"\x00" * align
 
+    def _open_pak_tmp(pid: int):
+        tmp_p = dst_dir / f"romfs_{pid}.pak.{os.getpid()}.tmp"
+        return tmp_p, open(tmp_p, "wb", buffering=8 * 1024 * 1024)
+
+    def _commit_pak_tmp(pid: int, tmp_p: Path, fp) -> None:
+        fp.close()
+        _retry_win_io(os.replace, tmp_p, dst_dir / f"romfs_{pid}.pak")
+
     try:
+        src_fds = [os.open(str(p), _OPEN_RDONLY_BIN) for p in src_pak_paths]
+        cur_pak_tmp, pak_fp = _open_pak_tmp(pak_id)
         for sort_key, file_idx in order_items:
             tier = sort_key[0]
             start, orig_vsz, src_pak_off, src_disk_sz, src_pid, orig_enc = recs[file_idx]
@@ -568,7 +677,12 @@ def repack_romfs(
                 new_disk_sz = src_disk_sz
                 new_enc = orig_enc
                 if new_disk_sz > 0:
-                    payload = os.pread(src_fds[src_pid], new_disk_sz, src_pak_off)
+                    payload = _pread(
+                        src_fds[src_pid],
+                        new_disk_sz,
+                        src_pak_off,
+                        path=src_pak_paths[src_pid],
+                    )
                     if len(payload) != new_disk_sz:
                         raise IOError(
                             f"Short pread for idx={file_idx} ({paths[file_idx]}): {len(payload)} != {new_disk_sz}"
@@ -578,14 +692,18 @@ def repack_romfs(
 
             pad = (-pak_off) & (align - 1)
             if pak_off > 0 and pak_off + pad + new_disk_sz > max_pak_bytes:
-                pak_fp.close()
+                assert cur_pak_tmp is not None and pak_fp is not None
+                _commit_pak_tmp(pak_id, cur_pak_tmp, pak_fp)
+                cur_pak_tmp = None
+                pak_fp = None
                 dst_pak_sizes.append(pak_off)
                 pak_id += 1
                 assert pak_id < MAX_PAKS, f"Exceeded MAX_PAKS={MAX_PAKS}"
                 pak_off = 0
                 pad = 0
-                pak_fp = open(dst_dir / f"romfs_{pak_id}.pak", "wb", buffering=8 * 1024 * 1024)
+                cur_pak_tmp, pak_fp = _open_pak_tmp(pak_id)
 
+            assert pak_fp is not None
             if pad:
                 pak_fp.write(pad_zeros[:pad])
                 pak_off += pad
@@ -616,13 +734,22 @@ def repack_romfs(
                 cur_tier_start[tier] = (pak_id, entry_off)
             cur_tier_end[tier] = (pak_id, pak_off)
 
-        pak_fp.close()
+        assert cur_pak_tmp is not None and pak_fp is not None
+        _commit_pak_tmp(pak_id, cur_pak_tmp, pak_fp)
+        cur_pak_tmp = None
+        pak_fp = None
         dst_pak_sizes.append(pak_off)
     finally:
+        _close_thread_pread_files()
         for fd in src_fds:
-            os.close(fd)
-        if not pak_fp.closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if pak_fp is not None and not pak_fp.closed:
             pak_fp.close()
+        if cur_pak_tmp is not None:
+            _safe_unlink(cur_pak_tmp)
 
     dst_npaks = len(dst_pak_sizes)
     dst_total_pak_bytes = sum(dst_pak_sizes)
@@ -666,11 +793,17 @@ def repack_romfs(
     assert len(out_wrfx_hdr) == 48
 
     out_idx_path = dst_dir / "romfs_index.bin"
-    with open(out_idx_path, "wb") as f_out:
-        f_out.write(out_wrfx_hdr)
-        f_out.write(rom_hdr)
-        f_out.write(tables)
-        f_out.write(out_recs)
+    out_idx_tmp = out_idx_path.with_name(f"{out_idx_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(out_idx_tmp, "wb") as f_out:
+            f_out.write(out_wrfx_hdr)
+            f_out.write(rom_hdr)
+            f_out.write(tables)
+            f_out.write(out_recs)
+        _retry_win_io(os.replace, out_idx_tmp, out_idx_path)
+    except Exception:
+        _safe_unlink(out_idx_tmp)
+        raise
 
     out_bima = bytearray(32 + len(unbaked_entries) * 24)
     struct.pack_into(
@@ -688,7 +821,13 @@ def repack_romfs(
         struct.pack_into(">IIIB3xQ", out_bima, 32 + i * 24, fidx, osz, vsz, mode, sz_rel)
 
     out_bima_path = dst_dir / "wiiu_bars_ima.bin"
-    out_bima_path.write_bytes(out_bima)
+    out_bima_tmp = out_bima_path.with_name(f"{out_bima_path.name}.{os.getpid()}.tmp")
+    try:
+        out_bima_tmp.write_bytes(out_bima)
+        _retry_win_io(os.replace, out_bima_tmp, out_bima_path)
+    except Exception:
+        _safe_unlink(out_bima_tmp)
+        raise
 
     elapsed = time.perf_counter() - t_start
     delta_bytes = src_total_pak_bytes - dst_total_pak_bytes

@@ -11,6 +11,33 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+_WORKER_CB1: dict[str, bytes] = {}
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def _init_worker(cb1_path_str: str) -> None:
+    global _WORKER_CB1
+    _WORKER_CB1 = load_wcb1(Path(cb1_path_str)) if cb1_path_str else {}
 
 try:
     import lz4.block as _lz4_block
@@ -27,11 +54,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from extract_and_audit import parse_variants
 from r600_audit import audit_and_patch_gsh
 
-REPO_ROOT = SCRIPT_DIR.parents[1]
-DEFAULT_COMPILER = Path(os.environ.get("CAFEGLSL_COMPILER", str(REPO_ROOT / "tools/cache/cafeglsl/bin/glslcompiler")))
-DEFAULT_VARIANTS = Path(os.environ.get("ACNH_NX_MAIN_DIR", "nx-main")) / "games/acnh/shader_variants.txt"
-DEFAULT_BUILD = REPO_ROOT / "build/shaders"
-DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
+DEFAULT_COMPILER = Path("bin/glslcompiler")
+DEFAULT_VARIANTS = Path("data/shader_variants.txt")
+DEFAULT_BUILD = Path("build/shaders")
+DEFAULT_ROMFS = Path("work/romfs")
 
 # Built-in utility shader definitions (compiled via CafeGLSL + R600 audited)
 UTILITY_SHADERS = [
@@ -3513,16 +3539,22 @@ def compile_one_pair(task: dict) -> dict:
     """Worker: sanitize, compile via CafeGLSL, and run R600 hardware audit/patch."""
     compiler = task["compiler"]
     pair_id = task["pair_id"]
-    vs_raw = Path(task["vs_glsl_raw"]).read_text()
-    ps_raw = Path(task["ps_glsl_raw"]).read_text()
+    vs_raw = Path(task["vs_glsl_raw"]).read_text(encoding="utf-8")
+    ps_raw = Path(task["ps_glsl_raw"]).read_text(encoding="utf-8")
     enable_opts = task.get("enable_opts", True)
     dual_bind = task.get("dual_bind_cbuf", False)
+    vs_cb1 = task.get("vs_cb1_bytes")
+    if vs_cb1 is None:
+        vs_cb1 = _WORKER_CB1.get(task["vs_hash"])
+    ps_cb1 = task.get("ps_cb1_bytes")
+    if ps_cb1 is None:
+        ps_cb1 = _WORKER_CB1.get(task["fs_hash"])
 
     vs_clean, vs_refl = sanitize_glsl_stage(
         vs_raw,
         "vs",
         task["vs_meta"],
-        cb1_bytes=task.get("vs_cb1_bytes"),
+        cb1_bytes=vs_cb1,
         enable_opts=enable_opts,
         dual_bind_cbuf=dual_bind,
         shader_hash=task["vs_hash"],
@@ -3531,7 +3563,7 @@ def compile_one_pair(task: dict) -> dict:
         ps_raw,
         "fs",
         task["ps_meta"],
-        cb1_bytes=task.get("ps_cb1_bytes"),
+        cb1_bytes=ps_cb1,
         enable_opts=enable_opts,
         dual_bind_cbuf=dual_bind,
         shader_hash=task["fs_hash"],
@@ -3544,15 +3576,19 @@ def compile_one_pair(task: dict) -> dict:
     vs_path = out_dir / f"{pair_id}.vert"
     ps_path = out_dir / f"{pair_id}.frag"
     gsh_path = out_dir / f"{pair_id}.gsh"
-    vs_path.write_text(vs_clean)
-    ps_path.write_text(ps_clean)
+    vs_path.write_text(vs_clean, encoding="utf-8")
+    ps_path.write_text(ps_clean, encoding="utf-8")
 
     def run_cafeglsl(vp: Path, pp: Path, gp: Path):
         return subprocess.run(
             [compiler, "-vs", str(vp), "-ps", str(pp), "--uniform-mode", "block", "-v", "-o", str(gp)],
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=180,
+            creationflags=_SUBPROCESS_FLAGS,
         )
 
     try:
@@ -3562,7 +3598,7 @@ def compile_one_pair(task: dict) -> dict:
             "pair_id": pair_id,
             "ok": False,
             "stage": "compile_timeout",
-            "error": "glslcompiler timeout (>60s)",
+            "error": "glslcompiler timeout (>180s)",
         }
 
     disasm = (res.stdout or "") + "\n" + (res.stderr or "")
@@ -3575,8 +3611,8 @@ def compile_one_pair(task: dict) -> dict:
             vs_shrunk = vs_clean.replace("uint lmem[256]; for (int li_ = 0; li_ < 256; li_++)", f"uint lmem[{lmem_n}]; for (int li_ = 0; li_ < {lmem_n}; li_++)")
             vs_shrunk = vs_shrunk.replace("& 255u]", f"& {mask}u]")
             if ps_shrunk != ps_clean or vs_shrunk != vs_clean:
-                vs_path.write_text(vs_shrunk)
-                ps_path.write_text(ps_shrunk)
+                vs_path.write_text(vs_shrunk, encoding="utf-8")
+                ps_path.write_text(ps_shrunk, encoding="utf-8")
                 try:
                     res = run_cafeglsl(vs_path, ps_path, gsh_path)
                     disasm = (res.stdout or "") + "\n" + (res.stderr or "")
@@ -3620,17 +3656,16 @@ def compile_one_pair(task: dict) -> dict:
                     ps_raw,
                     "fs",
                     task["ps_meta"],
-                    cb1_bytes=task.get("ps_cb1_bytes"),
+                    cb1_bytes=ps_cb1,
                     enable_opts=enable_opts,
                     dual_bind_cbuf=dual_bind,
                     shader_hash=task["fs_hash"],
                     pcf_mode=alt_mode,
                 )
                 alt_vs_m, alt_ps_m = match_vs_ps_interface(vs_clean_orig, vs_refl, alt_ps, alt_refl)
-                tmp_vs.write_text(alt_vs_m)
-                tmp_ps.write_text(alt_ps_m)
-                if tmp_gsh.exists():
-                    tmp_gsh.unlink()
+                tmp_vs.write_text(alt_vs_m, encoding="utf-8")
+                tmp_ps.write_text(alt_ps_m, encoding="utf-8")
+                _safe_unlink(tmp_gsh)
                 try:
                     alt_res = run_cafeglsl(tmp_vs, tmp_ps, tmp_gsh)
                 except subprocess.TimeoutExpired:
@@ -3643,15 +3678,14 @@ def compile_one_pair(task: dict) -> dict:
                     patched_gsh = alt_patched
                     audit_rep = alt_rep
                     ps_refl = alt_refl
-                    vs_path.write_text(alt_vs_m)
-                    ps_path.write_text(alt_ps_m)
+                    vs_path.write_text(alt_vs_m, encoding="utf-8")
+                    ps_path.write_text(alt_ps_m, encoding="utf-8")
                     gsh_path.write_bytes(patched_gsh)
                     if audit_rep["ps_gprs"] <= 32:
                         break
         finally:
             for tp in (tmp_vs, tmp_ps, tmp_gsh):
-                if tp.exists():
-                    tp.unlink()
+                _safe_unlink(tp)
 
     if not audit_rep["ok"]:
         return {
@@ -4037,13 +4071,17 @@ def compile_utility_shaders(compiler: Path, out_dir: Path) -> list[dict]:
         vs_path = out_dir / f"{pid}.vert"
         ps_path = out_dir / f"{pid}.frag"
         gsh_path = out_dir / f"{pid}.gsh"
-        vs_path.write_text(u["vs_src"])
-        ps_path.write_text(u["fs_src"])
+        vs_path.write_text(u["vs_src"], encoding="utf-8")
+        ps_path.write_text(u["fs_src"], encoding="utf-8")
         res = subprocess.run(
             [str(compiler), "-vs", str(vs_path), "-ps", str(ps_path), "--uniform-mode", "block", "-v", "-o", str(gsh_path)],
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=180,
+            creationflags=_SUBPROCESS_FLAGS,
         )
         disasm = (res.stdout or "") + "\n" + (res.stderr or "")
         if res.returncode != 0 or not gsh_path.exists():
@@ -4231,12 +4269,19 @@ def write_shader_pak(compiled: list[dict], pak_path: Path) -> int:
     )
     pad_after_table = b"\x00" * (data_offset - (header_size + table_size))
 
-    with open(pak_path, "wb") as f:
-        f.write(hdr)
-        f.write(entries_bytes)
-        f.write(pad_after_table)
-        for b in payload_blobs:
-            f.write(b)
+    pak_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pak = pak_path.with_name(f"{pak_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_pak, "wb") as f:
+            f.write(hdr)
+            f.write(entries_bytes)
+            f.write(pad_after_table)
+            for b in payload_blobs:
+                f.write(b)
+        _retry_win_io(os.replace, tmp_pak, pak_path)
+    except Exception:
+        _safe_unlink(tmp_pak)
+        raise
 
     return total_size
 
@@ -4247,6 +4292,12 @@ def main():
     ap.add_argument("--variants", type=Path, default=DEFAULT_VARIANTS)
     ap.add_argument("--romfs", type=Path, default=DEFAULT_ROMFS)
     ap.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD)
+    ap.add_argument(
+        "--cli",
+        type=Path,
+        default=None,
+        help="Optional path to maxwell_cli binary (default: <build-dir>/maxwell_cli[.exe])",
+    )
     ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 4))
     ap.add_argument("--limit", type=int, default=0, help="Optional max pairs to compile (for quick testing)")
     ap.add_argument(
@@ -4263,11 +4314,20 @@ def main():
     )
     args = ap.parse_args()
 
-    cli_bin = args.build_dir / "maxwell_cli"
+    if args.cli is not None:
+        cli_bin = args.cli
+    else:
+        cli_name = "maxwell_cli.exe" if sys.platform == "win32" else "maxwell_cli"
+        cli_bin = args.build_dir / cli_name
+        if sys.platform == "win32" and not cli_bin.is_file() and (args.build_dir / "maxwell_cli").is_file():
+            cli_bin = args.build_dir / "maxwell_cli"
+    if not cli_bin.is_file():
+        raise FileNotFoundError(f"maxwell_cli binary not found: {cli_bin}")
     idx_path = args.build_dir / "extracted_index.jsonl"
-    cb1_by_hash = load_wcb1(args.build_dir / "wiiu_shader_cb1.bin")
+    cb1_path = args.build_dir / "wiiu_shader_cb1.bin"
+    cb1_by_hash = load_wcb1(cb1_path)
     by_hash_stage = {}
-    for line in idx_path.read_text().splitlines():
+    for line in idx_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         e = json.loads(line)
@@ -4351,9 +4411,24 @@ def main():
         vs_rows.append([ve["blob_path"], "vs", f"{ve['const_offset']:x}", f"{r['flags']:x}", "0", ak, "", out_p])
 
     tsv_vs = args.build_dir / "batch_pairs_vs.tsv"
-    tsv_vs.write_text("\n".join("\t".join(row) for row in vs_rows) + "\n")
-    res_vs = subprocess.run([str(cli_bin), "batch", str(tsv_vs)], capture_output=True, text=True)
+    tsv_vs.write_text("\n".join("\t".join(row) for row in vs_rows) + "\n", encoding="utf-8")
+    res_vs = subprocess.run(
+        [str(cli_bin), "batch", str(tsv_vs)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     vs_metas = [json.loads(l) for l in res_vs.stdout.splitlines() if l.strip()]
+    if res_vs.returncode != 0:
+        if res_vs.returncode != 1 or len(vs_metas) != len(vs_rows) or (vs_rows and not any(m.get("ok") for m in vs_metas)):
+            raise RuntimeError(
+                f"maxwell_cli batch (vs) failed with exit code {res_vs.returncode} "
+                f"(expected {len(vs_rows)} rows, got {len(vs_metas)}): "
+                f"{(res_vs.stderr or res_vs.stdout).strip()[:500]}"
+            )
 
     # Step 2: Batch translate all FS using each pair's exact VS out_attr_mask
     fs_rows = []
@@ -4367,9 +4442,24 @@ def main():
         fs_rows.append([fe["blob_path"], "fs", f"{fe['const_offset']:x}", f"{r['flags']:x}", f"{vout:x}", "", rk, out_p])
 
     tsv_fs = args.build_dir / "batch_pairs_fs.tsv"
-    tsv_fs.write_text("\n".join("\t".join(row) for row in fs_rows) + "\n")
-    res_fs = subprocess.run([str(cli_bin), "batch", str(tsv_fs)], capture_output=True, text=True)
+    tsv_fs.write_text("\n".join("\t".join(row) for row in fs_rows) + "\n", encoding="utf-8")
+    res_fs = subprocess.run(
+        [str(cli_bin), "batch", str(tsv_fs)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     fs_metas = [json.loads(l) for l in res_fs.stdout.splitlines() if l.strip()]
+    if res_fs.returncode != 0:
+        if res_fs.returncode != 1 or len(fs_metas) != len(fs_rows) or (fs_rows and not any(m.get("ok") for m in fs_metas)):
+            raise RuntimeError(
+                f"maxwell_cli batch (fs) failed with exit code {res_fs.returncode} "
+                f"(expected {len(fs_rows)} rows, got {len(fs_metas)}): "
+                f"{(res_fs.stderr or res_fs.stdout).strip()[:500]}"
+            )
 
     # Step 3: Compile all pairs in parallel via CafeGLSL + R600 hardware audit/patch
     tasks = []
@@ -4377,7 +4467,7 @@ def main():
         if not vm.get("ok") or not fm.get("ok"):
             continue
         pair_id = f"p{idx:04d}_{r['vs'][:8]}_{r['fs'][:8]}_f{r['flags']:x}"
-        tasks.append({
+        task = {
             "compiler": str(args.compiler.resolve()),
             "pair_id": pair_id,
             "vs_hash": r["vs"],
@@ -4389,17 +4479,33 @@ def main():
             "ps_glsl_raw": fs_raw_paths[idx],
             "vs_meta": vm,
             "ps_meta": fm,
-            "vs_cb1_bytes": _get_cb1(r["vs"], "vs"),
-            "ps_cb1_bytes": _get_cb1(r["fs"], "fs"),
             "enable_opts": not args.no_opts,
             "dual_bind_cbuf": args.dual_bind_cbuf,
             "pair_out_dir": str(latte_dir),
-        })
+        }
+        # Workers load wiiu_shader_cb1.bin once via initializer; only attach fallback bytes if absent from WCB1.
+        if r["vs"] not in cb1_by_hash:
+            fb_vs = _get_cb1(r["vs"], "vs")
+            if fb_vs is not None:
+                task["vs_cb1_bytes"] = fb_vs
+        if r["fs"] not in cb1_by_hash:
+            fb_fs = _get_cb1(r["fs"], "fs")
+            if fb_fs is not None:
+                task["ps_cb1_bytes"] = fb_fs
+        tasks.append(task)
 
     passed = []
     failed = []
     extra_passed_by_src = Counter()
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    max_workers = max(1, args.workers)
+    if sys.platform == "win32":
+        max_workers = min(max_workers, 60)
+    cb1_init_arg = str(cb1_path) if cb1_path.is_file() else ""
+    with ProcessPoolExecutor(
+        max_workers=max_workers,
+        initializer=_init_worker,
+        initargs=(cb1_init_arg,),
+    ) as pool:
         futs = {pool.submit(compile_one_pair, t): t for t in tasks}
         for fut in as_completed(futs):
             t = futs[fut]
@@ -4490,7 +4596,7 @@ def main():
         "failed_details": failed[:40],
     }
     rep_path = args.build_dir / "compile_report.json"
-    rep_path.write_text(json.dumps(report, indent=2) + "\n")
+    rep_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print(f"\n=== MAXWELL -> LATTE GX2 COMPILATION SUMMARY ===")
     print(f"Active ACNH variants : {len(active_passed)}/{len(active_passed) + len(active_failed)} passed")

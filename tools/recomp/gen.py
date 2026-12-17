@@ -8,7 +8,9 @@ Usage:
          [--chunk N] [--chunk-bytes N] [--big-fn N] [--limit N]
 """
 import argparse
+import array
 import bisect
+import gc
 import io
 import json
 import math
@@ -1210,9 +1212,14 @@ def sanitize(sym):
     return 'hle_' + re.sub(r'[^A-Za-z0-9_]', '_', sym)
 
 
-def rt_const(name):
-    rt_h = Path(__file__).resolve().parent.parent.parent / 'runtime/include/rt.h'
-    m = re.search(rf'^#define\s+{name}\s+(0x[0-9a-fA-F]+)', rt_h.read_text(), re.M)
+def rt_const(name, rt_h_path=None):
+    if rt_h_path:
+        rt_h = Path(rt_h_path)
+    elif os.environ.get('ACNH_RT_H'):
+        rt_h = Path(os.environ['ACNH_RT_H'])
+    else:
+        rt_h = Path(__file__).resolve().parent.parent.parent / 'runtime/include/rt.h'
+    m = re.search(rf'^#define\s+{name}\s+(0x[0-9a-fA-F]+)', rt_h.read_text(encoding='utf-8'), re.M)
     if not m:
         raise RuntimeError(f'{rt_h}: missing {name}')
     return int(m[1], 16)
@@ -1226,13 +1233,20 @@ class Module:
         n = self.nso
         self.lo = base + n.text[0]
         self.hi = base + n.text[0] + n.text[1]
-        self.words = struct.unpack(f'<{n.text[1] // 4}I', bytes(n.image[n.text[0]:n.text[0] + n.text[1]]))
+        t0, t1 = n.text[0], (n.text[1] // 4) * 4
+        words = array.array('I')
+        with memoryview(n.image) as mv:
+            words.frombytes(mv[t0:t0 + t1])
+        if sys.byteorder == 'big':
+            words.byteswap()
+        self.words = words
         self.lifter = Lifter(base, simd='c', inline_mode=False)
         self.inline_lifter = Lifter(base, simd='c', inline_mode=True)
         self.turbo_lifter = Lifter(base, simd='c', inline_mode=True, turbo_mem=True)
         self.cache = {}
         self.inline_cache = {}
         self.turbo_cache = {}
+        self._unsupported_pcs = set()
         self.stats = Counter()
         self.mu = None
         self.plt_info = self.plt_stubs()
@@ -1397,6 +1411,11 @@ class Module:
     def word(self, a):
         return self.words[(a - self.lo) // 4]
 
+    def clear_caches(self):
+        self.cache.clear()
+        self.inline_cache.clear()
+        self.turbo_cache.clear()
+
     def lift(self, a, inline_mode=False, turbo_mem=False):
         if turbo_mem:
             cache = self.turbo_cache
@@ -1412,9 +1431,12 @@ class Module:
             try:
                 ins = lifter.lift(self.word(a), a)
             except Unsupported as e:
-                if not inline_mode and not turbo_mem:
+                if not inline_mode and not turbo_mem and a not in self._unsupported_pcs:
+                    self._unsupported_pcs.add(a)
                     self.stats['unsupported'] += 1
                 ins = Insn('trap', f'rt_udf(c, {hx(a)}); /* {e} */')
+            if len(cache) >= 50_000:
+                cache.clear()
             cache[a] = ins
         return ins
 
@@ -6353,15 +6375,38 @@ def discover_entries(m):
     return entries, len(starts), len(fde), rounds
 
 
-def write_if_changed(path, text):
+def _retry_win_io(fn, *args, retries=8, base_delay=0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != 'win32' or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _remove_file(path):
     try:
-        with open(path) as f:
-            if f.read() == text:
-                return
+        _retry_win_io(os.remove, path)
     except FileNotFoundError:
         pass
-    with open(path, 'w') as f:
-        f.write(text)
+
+
+def write_if_changed(path, text):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            if f.read() == text:
+                return
+    except (FileNotFoundError, UnicodeDecodeError, OSError):
+        pass
+    tmp = f'{path}.{os.getpid()}.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        _remove_file(tmp)
+        raise
 
 
 def _is_rtcache_target(t):
@@ -8001,7 +8046,7 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
         for fn in os.listdir(outdir):
             mm = re.fullmatch(re.escape(file_prefix) + r'_(\d{3})\.c', fn)
             if mm and int(mm.group(1)) >= nchunks:
-                os.remove(os.path.join(outdir, fn))
+                _remove_file(os.path.join(outdir, fn))
 
     emit_group(cold_order, part_name, False, chunk_limit, chunk_bytes, big_fn)
     m._slow_sink = []
@@ -8009,7 +8054,7 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
         # Remove any stale legacy hot_0_hot_*.c / hot_0_slow_*.c / hot_0_t2_cold_*.c files
         for fn in os.listdir(outdir):
             if re.fullmatch(re.escape(part_name) + r'_(?:hot|slow|t2_cold)_(\d{3})\.c', fn):
-                os.remove(os.path.join(outdir, fn))
+                _remove_file(os.path.join(outdir, fn))
         # Tiered L2 cache layout (ZERO compact t2_cold — every hot_0 function runs full turbo!):
         #   t0 (-O2): top <= 450 hottest functions with <= 300 ARM64 insns (pinned in Core 1's 2 MiB L2)
         #   t1 (-O2 turbo): large hottest functions (> 300 insns) + next 100 hot functions + large RESCUED
@@ -8087,7 +8132,7 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
     for fn in os.listdir(outdir):
         mm = re.fullmatch(re.escape(slow_prefix) + r'_(\d{3})\.c', fn)
         if mm and int(mm.group(1)) >= nslow:
-            os.remove(os.path.join(outdir, fn))
+            _remove_file(os.path.join(outdir, fn))
 
     # CRITICAL: dispatch_lookup() binary-searches fn_addrs[], so table_order MUST be ascending-sorted!
     table_order = sorted(part_order)
@@ -8111,6 +8156,7 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
         f.write(f'const GameLibModule *acnh_rpl_get_module(void) {{ return &{part_name}_module; }}\n')
         write_if_changed(os.path.join(outdir, table_file), f.getvalue())
 
+    m.clear_caches()
     return {
         'part': part_name,
         'base': m.base,
@@ -8576,27 +8622,34 @@ def main():
     ap.add_argument('--chunk-bytes', type=int, default=1200000, help='Approx max C bytes per .c file')
     ap.add_argument('--big-fn', type=int, default=100000, help='C bytes above which a function gets its own file')
     ap.add_argument('--limit', type=int, default=0, help='Emit only first N functions (benchmarking)')
+    ap.add_argument('--rt-h', default=None,
+                    help='Path to runtime/include/rt.h for base="auto" (default: $ACNH_RT_H or repo runtime/include/rt.h)')
     args = ap.parse_args()
 
     if args.base == 'auto':
-        base = rt_const('MAIN_BASE' if args.name == 'main' else 'SDK_BASE')
+        base = rt_const('MAIN_BASE' if args.name == 'main' else 'SDK_BASE', args.rt_h)
     else:
         base = int(args.base, 0)
 
     t0 = time.time()
     m = Module(args.name, args.nso, base)
     entries, nbounds, nfde, rounds = discover_entries(m)
+    m.clear_caches()
+    m.mu = None
+    gc.collect()
 
     hle = {}
     if args.hle and os.path.exists(args.hle):
-        want = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}
+        with open(args.hle, 'r', encoding='utf-8') as f_hle:
+            want = {l.strip() for l in f_hle if l.strip() and not l.startswith('#')}
         for name, info, shndx, value, size in m.nso.syms:
             if shndx and name in want:
                 hle[base + value] = name
 
     order = sorted(entries)
     if args.only_addrs and os.path.exists(args.only_addrs):
-        keep = {int(l.strip(), 0) for l in open(args.only_addrs) if l.strip() and not l.startswith('#')}
+        with open(args.only_addrs, 'r', encoding='utf-8') as f_only:
+            keep = {int(l.strip(), 0) for l in f_only if l.strip() and not l.startswith('#')}
         order = [a for a in order if a in keep]
     if args.limit:
         order = order[:args.limit]
@@ -8615,14 +8668,15 @@ def main():
     if args.inline_addrs and os.path.exists(args.inline_addrs):
         raw_inline_order = []
         raw_inline_set = set()
-        for l in open(args.inline_addrs):
-            ls = l.strip()
-            if not ls or ls.startswith('#'):
-                continue
-            a = int(ls.split()[0], 0)
-            if a in entries and a not in EXCLUDE_FROM_HOT_EMIT and a not in raw_inline_set:
-                raw_inline_set.add(a)
-                raw_inline_order.append(a)
+        with open(args.inline_addrs, 'r', encoding='utf-8') as f_inl:
+            for l in f_inl:
+                ls = l.strip()
+                if not ls or ls.startswith('#'):
+                    continue
+                a = int(ls.split()[0], 0)
+                if a in entries and a not in EXCLUDE_FROM_HOT_EMIT and a not in raw_inline_set:
+                    raw_inline_set.add(a)
+                    raw_inline_order.append(a)
         rescued_elig = (
             [a for a in sorted(RESCUED_HOT_T0_T1_ADDRS) if a in entries and a not in EXCLUDE_FROM_HOT_EMIT]
             if args.name == 'main' else []
@@ -8665,7 +8719,7 @@ def main():
                 op_toks = {x.strip() for x in args.only_parts.split(',') if x.strip()}
                 if 'hot' in op_toks and not all(str(i) in op_toks for i in range(nparts)):
                     print(f'  [WARN] hot_0 L2 filter changed the hot_0/main_p* partition! '
-                          f'hot_0 and main_p0..{nparts - 1} are DISJOINT — rebuild ALL main_p0..{nparts - 1} '
+                          f'hot_0 and main_p0..{nparts - 1} are DISJOINT -- rebuild ALL main_p0..{nparts - 1} '
                           f'alongside hot_0 to preserve 100.000% vtable & dispatch coverage!', file=sys.stderr)
         else:
             inline_order = raw_inline_order
@@ -8678,6 +8732,7 @@ def main():
     if inline_addrs or cold_o2_addrs:
         m.ret_flush_all_set = compute_ret_flush_all(m, inline_addrs | cold_o2_addrs)
         m.nzcv_in_targets, m.scratch_in_targets, m.indirect_nzcv_safe = compute_callee_entry_hazards(m, entries)
+        m.clear_caches()
         if inline_addrs:
             m.callee_arg_reads = compute_callee_arg_reads(m, entries, inline_addrs)
             m.tiny_leaves = compute_tiny_leaves(m, entries, inline_addrs)

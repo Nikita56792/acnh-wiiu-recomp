@@ -28,14 +28,62 @@ and rebuilds build/romfs_index.bin + build/title/content/romfs_index.bin.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from pathlib import Path
 
 import lz4.block
+
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists() or path.is_symlink():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        _safe_unlink(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
+
+
+def _atomic_copy2(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        _safe_unlink(dst)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        _retry_win_io(os.replace, tmp, dst)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -418,20 +466,27 @@ def shrink_vfxb_both_fshas(sarc_orig: bytes, label: str = "") -> tuple[bytes, in
 def backup_once(src: Path, backup_root: Path, rel: str) -> Path:
     dst = backup_root / rel
     if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        _atomic_copy2(src, dst)
         print(f"  [backup] saved original -> {dst}")
     else:
         print(f"  [backup] already exists (using as clean source): {dst}")
     return dst
 
 
-def sync_file(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_symlink():
-        dst.unlink()
-    shutil.copy2(src, dst)
+def _opt_path(val: str) -> Path | None:
+    return Path(val) if val else None
+
+
+def sync_file(src: Path, dst: Path | None) -> bool:
+    if dst is None:
+        return False
+    if not dst.parent.exists():
+        return False
+    if src.resolve() == dst.resolve():
+        return False
+    _atomic_copy2(src, dst)
     assert not dst.is_symlink()
+    return True
 
 
 def update_rstb_yaz0(rstb_src_backup: Path, dst_paths: list[Path], updates: dict[str, int]) -> None:
@@ -467,20 +522,22 @@ def update_rstb_yaz0(rstb_src_backup: Path, dst_paths: list[Path], updates: dict
     chk = yaz0_decompress(out_yaz0)
     assert chk == bytes(data)
     for dst in dst_paths:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.is_symlink():
-            dst.unlink()
-        dst.write_bytes(out_yaz0)
+        _atomic_write_bytes(dst, out_yaz0)
         print(f"  [RSTB] wrote {dst} ({len(out_yaz0)} bytes)")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--wiiu-romfs", type=Path, default=DEFAULT_WIIU_ROMFS)
-    ap.add_argument("--title-romfs", type=Path, default=DEFAULT_TITLE_ROMFS)
+    ap.add_argument("--title-romfs", type=_opt_path, default=DEFAULT_TITLE_ROMFS)
     ap.add_argument("--backup-dir", type=Path, default=DEFAULT_BACKUP_DIR)
     ap.add_argument("--index", type=Path, default=DEFAULT_INDEX)
-    ap.add_argument("--title-index", type=Path, default=DEFAULT_TITLE_INDEX)
+    ap.add_argument("--title-index", type=_opt_path, default=DEFAULT_TITLE_INDEX)
+    ap.add_argument(
+        "--no-index",
+        action="store_true",
+        help="Skip rebuilding WRFX v1 romfs_index.bin",
+    )
     ap.add_argument(
         "--font-stub",
         choices=("tiny_bfotf", "parkext"),
@@ -488,6 +545,8 @@ def main() -> None:
         help="Stub source for the 6 CJK fonts (default: FOT-NewRodinPro-EB_Park.bfotf = 3.4 KiB)",
     )
     args = ap.parse_args()
+
+    title_romfs = args.title_romfs if (args.title_romfs is not None and args.title_romfs.is_dir()) else None
 
     summary = []
     rstb_updates: dict[str, int] = {}
@@ -515,8 +574,8 @@ def main() -> None:
     sarc_new = rebuild_sarc(parsed, new_datas, aligns)
     wlz4_new = pack_wlz4(sarc_new)
     assert load_wlz4_bytes(wlz4_new) == sarc_new
-    (args.wiiu_romfs / rel).write_bytes(wlz4_new)
-    sync_file(args.wiiu_romfs / rel, args.title_romfs / rel)
+    _atomic_write_bytes(args.wiiu_romfs / rel, wlz4_new)
+    sync_file(args.wiiu_romfs / rel, (title_romfs / rel) if title_romfs is not None else None)
     summary.append((rel, len(sarc_orig), len(sarc_new), orig_comp_sz, len(wlz4_new)))
 
     # ------------------------------------------------------------------
@@ -532,8 +591,8 @@ def main() -> None:
     sarc_new = rebuild_sarc(parsed, [nd], [0x1000])
     wlz4_new = pack_wlz4(sarc_new)
     assert load_wlz4_bytes(wlz4_new) == sarc_new
-    (args.wiiu_romfs / rel).write_bytes(wlz4_new)
-    sync_file(args.wiiu_romfs / rel, args.title_romfs / rel)
+    _atomic_write_bytes(args.wiiu_romfs / rel, wlz4_new)
+    sync_file(args.wiiu_romfs / rel, (title_romfs / rel) if title_romfs is not None else None)
     summary.append((rel, len(sarc_orig), len(sarc_new), orig_comp_sz, len(wlz4_new)))
 
     # ------------------------------------------------------------------
@@ -547,8 +606,8 @@ def main() -> None:
     sarc_new, d = shrink_vfxb_both_fshas(sarc_orig, rel)
     wlz4_new = pack_wlz4(sarc_new)
     assert load_wlz4_bytes(wlz4_new) == sarc_new
-    (args.wiiu_romfs / rel).write_bytes(wlz4_new)
-    sync_file(args.wiiu_romfs / rel, args.title_romfs / rel)
+    _atomic_write_bytes(args.wiiu_romfs / rel, wlz4_new)
+    sync_file(args.wiiu_romfs / rel, (title_romfs / rel) if title_romfs is not None else None)
     summary.append((rel, len(sarc_orig), len(sarc_new), orig_comp_sz, len(wlz4_new)))
 
     # ------------------------------------------------------------------
@@ -573,8 +632,8 @@ def main() -> None:
     sarc_new = rebuild_sarc(parsed, new_datas, aligns)
     wlz4_new = pack_wlz4(sarc_new)
     assert load_wlz4_bytes(wlz4_new) == sarc_new
-    (args.wiiu_romfs / rel).write_bytes(wlz4_new)
-    sync_file(args.wiiu_romfs / rel, args.title_romfs / rel)
+    _atomic_write_bytes(args.wiiu_romfs / rel, wlz4_new)
+    sync_file(args.wiiu_romfs / rel, (title_romfs / rel) if title_romfs is not None else None)
     summary.append((rel, len(sarc_orig), len(sarc_new), orig_comp_sz, len(wlz4_new)))
 
     # ------------------------------------------------------------------
@@ -614,8 +673,8 @@ def main() -> None:
     font_delta = len(sarc_orig) - len(sarc_new)
     wlz4_new = pack_wlz4(sarc_new)
     assert load_wlz4_bytes(wlz4_new) == sarc_new
-    (args.wiiu_romfs / rel).write_bytes(wlz4_new)
-    sync_file(args.wiiu_romfs / rel, args.title_romfs / rel)
+    _atomic_write_bytes(args.wiiu_romfs / rel, wlz4_new)
+    sync_file(args.wiiu_romfs / rel, (title_romfs / rel) if title_romfs is not None else None)
     summary.append((rel, len(sarc_orig), len(sarc_new), orig_comp_sz, len(wlz4_new)))
     rstb_updates["Font/ScalableFont.sarc"] = font_delta
 
@@ -625,19 +684,30 @@ def main() -> None:
     rstb_rel = "System/Resource/ResourceSizeTable.srsizetable"
     print(f"\n=== [3] {rstb_rel} ===")
     rstb_bkp = backup_once(args.wiiu_romfs / rstb_rel, args.backup_dir, rstb_rel)
-    update_rstb_yaz0(rstb_bkp, [args.wiiu_romfs / rstb_rel, args.title_romfs / rstb_rel], rstb_updates)
+    rstb_dsts = [args.wiiu_romfs / rstb_rel]
+    if title_romfs is not None:
+        title_rstb = title_romfs / rstb_rel
+        if title_rstb.parent.exists() and title_rstb.resolve() != rstb_dsts[0].resolve():
+            rstb_dsts.append(title_rstb)
+    update_rstb_yaz0(rstb_bkp, rstb_dsts, rstb_updates)
 
     # ------------------------------------------------------------------
     # 4. Rebuild build/romfs_index.bin & copy to build/title/content/romfs_index.bin
     # ------------------------------------------------------------------
-    print("\n=== [4] Rebuilding romfs_index.bin ===")
-    idx_script = SCRIPT_DIR / "build_romfs_index.py"
-    subprocess.run(
-        [sys.executable, str(idx_script), "--romfs", str(args.wiiu_romfs), "--out", str(args.index)],
-        check=True,
-    )
-    sync_file(args.index, args.title_index)
-    print(f"  Synced {args.index} -> {args.title_index}")
+    if not args.no_index:
+        print("\n=== [4] Rebuilding romfs_index.bin ===")
+        idx_script = SCRIPT_DIR / "build_romfs_index.py"
+        args.index.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, str(idx_script), "--romfs", str(args.wiiu_romfs), "--out", str(args.index)],
+            stdin=subprocess.DEVNULL,
+            creationflags=_SUBPROCESS_FLAGS,
+            check=True,
+        )
+        if sync_file(args.index, args.title_index):
+            print(f"  Synced {args.index} -> {args.title_index}")
+    else:
+        print("\n=== [4] Skipping romfs_index.bin (--no-index) ===")
 
     # ------------------------------------------------------------------
     # Summary table

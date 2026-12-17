@@ -27,6 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static inline uint16_t le_ld16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -499,6 +503,10 @@ static bool write_exact(FILE *fp, const uint8_t *buf, size_t n) {
 }
 
 static int run_batch_stdio(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     for (;;) {
         uint8_t req[12];
         size_t r = fread(req, 1, sizeof req, stdin);

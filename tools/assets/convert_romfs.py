@@ -46,13 +46,30 @@ from PIL import Image
 import zstandard
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-TEXDECODE_BIN = SCRIPT_DIR / "texdecode_cli"
-REPO_ROOT = SCRIPT_DIR.parents[1]
-DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
-DEFAULT_OUT_DIR = REPO_ROOT / "build/romfs_wiiu"
+TEXDECODE_BIN = SCRIPT_DIR / ("texdecode_cli.exe" if sys.platform == "win32" else "texdecode_cli")
+DEFAULT_ROMFS = Path(
+    "work/romfs"
+)
+DEFAULT_OUT_DIR = Path(
+    "build/romfs_wiiu"
+)
 
 WLZ4_MAGIC = b"WLZ4"
 WIIU_BRTI_FLAG = 0x80  # Bit 7 in BRTI flags marks pre-converted Wii U linear surface
+_RESAMPLING = getattr(Image, "Resampling", Image)
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def write_all(stream, data: bytes | bytearray | memoryview) -> None:
+    """Write all bytes to an unbuffered (bufsize=0) raw pipe without partial-write deadlock."""
+    mv = memoryview(data)
+    total = len(mv)
+    sent = 0
+    while sent < total:
+        n = stream.write(mv[sent:])
+        if not n:
+            raise BrokenPipeError("short write to texdecode_cli stdin")
+        sent += n
 
 # BNTX format info: hi_byte -> (bpb, bw, bh, is_wiiu_native)
 BNTX_FMT_INFO = {
@@ -175,22 +192,34 @@ def yaz0_compress_store(raw: bytes) -> bytes:
 
 
 class TexDecodeWorker:
-    """Persistent subprocess pipe to native ARM64 `texdecode_cli --batch`."""
+    """Persistent subprocess pipe to native `texdecode_cli --batch` with auto-respawn."""
 
     def __init__(self, binary: Path = TEXDECODE_BIN):
         self.binary = binary
+        self.proc = None
+        self._spawn()
+
+    def _spawn(self) -> None:
         self.proc = subprocess.Popen(
-            [str(binary), "--batch"],
+            [str(self.binary), "--batch"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
+            creationflags=_SUBPROCESS_FLAGS,
         )
 
-    def _call(self, op: int, fmt: int, w: int, h: int, tile_mode: int, bh_log2: int, data: bytes) -> bytes | None:
+    def _respawn(self) -> None:
+        self.close()
+        self._spawn()
+
+    def _call_once(self, op: int, fmt: int, w: int, h: int, tile_mode: int, bh_log2: int, data: bytes) -> bytes | None:
+        if self.proc is None or self.proc.poll() is not None:
+            self._respawn()
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
         hdr = struct.pack("<7I", op, fmt, w, h, tile_mode, bh_log2, len(data))
-        self.proc.stdin.write(hdr)
+        write_all(self.proc.stdin, hdr)
         if data:
-            self.proc.stdin.write(data)
+            write_all(self.proc.stdin, data)
         self.proc.stdin.flush()
         resp = self._read_exact(8)
         if not resp:
@@ -200,7 +229,18 @@ class TexDecodeWorker:
             return None
         return self._read_exact(out_len) if out_len > 0 else b""
 
+    def _call(self, op: int, fmt: int, w: int, h: int, tile_mode: int, bh_log2: int, data: bytes) -> bytes | None:
+        for attempt in range(2):
+            try:
+                return self._call_once(op, fmt, w, h, tile_mode, bh_log2, data)
+            except (EOFError, BrokenPipeError):
+                self._respawn()
+                if attempt == 1:
+                    raise
+        return None
+
     def _read_exact(self, n: int) -> bytes:
+        assert self.proc is not None and self.proc.stdout is not None
         chunks = []
         rem = n
         while rem > 0:
@@ -218,12 +258,30 @@ class TexDecodeWorker:
         return self._call(1, fmt, w, h, tile_mode, bh_log2, data)
 
     def close(self) -> None:
-        if self.proc and self.proc.poll() is None:
+        if self.proc is None:
+            return
+        proc = self.proc
+        self.proc = None
+        if proc.poll() is None:
             try:
-                self.proc.stdin.close()
+                if proc.stdin is not None:
+                    proc.stdin.close()
             except Exception:
                 pass
-            self.proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 def is_normal_name(name: str) -> bool:
@@ -302,7 +360,7 @@ def encode_bc_surface(rgba_img: Image.Image, target_hi: int, target_lo: int = 0x
     if is_bc and (w < 4 or h < 4 or (w % 4 != 0) or (h % 4 != 0)):
         pw = max(4, align_up(w, 4))
         ph = max(4, align_up(h, 4))
-        rgba_img = _resize_rgba_straight(rgba_img, (pw, ph), Image.Resampling.BILINEAR)
+        rgba_img = _resize_rgba_straight(rgba_img, (pw, ph), _RESAMPLING.BILINEAR)
         w, h = pw, ph
     raw = rgba_img.tobytes("raw", "RGBA")
     if target_hi == 0x1A:
@@ -353,13 +411,13 @@ def build_linear_mipchain(
         else:
             nw = max(1, int(round(w * scale)))
             nh = max(1, int(round(h * scale)))
-        base_img = _resize_rgba_straight(base_img, (nw, nh), Image.Resampling.LANCZOS)
+        base_img = _resize_rgba_straight(base_img, (nw, nh), _RESAMPLING.LANCZOS)
         w, h = nw, nh
 
     if is_bc and w >= 4 and h >= 4 and (w % 4 != 0 or h % 4 != 0):
         nw = align_up(w, 4)
         nh = align_up(h, 4)
-        base_img = _resize_rgba_straight(base_img, (nw, nh), Image.Resampling.LANCZOS)
+        base_img = _resize_rgba_straight(base_img, (nw, nh), _RESAMPLING.LANCZOS)
         w, h = nw, nh
 
     max_possible_mips = int(math.floor(math.log2(max(w, h)))) + 1
@@ -373,7 +431,7 @@ def build_linear_mipchain(
         if lvl + 1 < target_mips:
             cw = max(1, cw // 2)
             ch = max(1, ch // 2)
-            cur = _resize_rgba_straight(base_img, (cw, ch), Image.Resampling.LANCZOS)
+            cur = _resize_rgba_straight(base_img, (cw, ch), _RESAMPLING.LANCZOS)
     return mips, w, h
 
 
@@ -904,10 +962,11 @@ def _worker_convert_chunk(
     max_dim: int,
     deswizzle_all: bool,
     lz4_hc: bool,
+    texdecode_bin: str | Path = TEXDECODE_BIN,
 ) -> dict:
     """ProcessPoolExecutor worker: keeps one persistent `texdecode_cli --batch` pipe."""
     dctx = zstandard.ZstdDecompressor()
-    decoder = TexDecodeWorker(TEXDECODE_BIN)
+    decoder = TexDecodeWorker(Path(texdecode_bin))
     stats = {
         "files_processed": 0,
         "files_repacked_wlz4": 0,
@@ -1093,10 +1152,17 @@ def main() -> None:
     ap.add_argument("--no-deswizzle-native", action="store_true", help="Leave native Wii U BC1-BC5 textures Tegra-swizzled")
     ap.add_argument("--lz4-hc", action="store_true", help="Use LZ4-HC level 9 (smaller files, slower offline build)")
     ap.add_argument("--report", type=Path, default=None, help="Write JSON summary report")
+    ap.add_argument(
+        "--texdecode",
+        type=Path,
+        default=TEXDECODE_BIN,
+        help="Path to native texdecode_cli binary",
+    )
     args = ap.parse_args()
 
-    if not TEXDECODE_BIN.is_file():
-        sys.exit(f"Missing compiled native helper {TEXDECODE_BIN}. Compile texdecode_cli.c first!")
+    texdecode_bin = args.texdecode.resolve()
+    if not texdecode_bin.is_file():
+        sys.exit(f"Missing compiled native helper {texdecode_bin}. Compile texdecode_cli.c first!")
 
     romfs = args.romfs.resolve()
     out_dir = args.out.resolve()
@@ -1116,7 +1182,9 @@ def main() -> None:
         (str(p), str(out_dir / p.relative_to(romfs)), p.relative_to(romfs).as_posix())
         for p in files
     ]
-    n_workers = max(1, min(args.workers, len(work_items)))
+    n_workers = max(1, min(args.workers, len(work_items))) if work_items else 1
+    if sys.platform == "win32":
+        n_workers = min(n_workers, 60)
     chunks = [work_items[i::n_workers] for i in range(n_workers)]
 
     agg = {
@@ -1139,7 +1207,14 @@ def main() -> None:
 
     with ProcessPoolExecutor(max_workers=n_workers) as ex:
         futs = [
-            ex.submit(_worker_convert_chunk, ch, args.max_dim, not args.no_deswizzle_native, args.lz4_hc)
+            ex.submit(
+                _worker_convert_chunk,
+                ch,
+                args.max_dim,
+                not args.no_deswizzle_native,
+                args.lz4_hc,
+                str(texdecode_bin),
+            )
             for ch in chunks if ch
         ]
         for fut in as_completed(futs):

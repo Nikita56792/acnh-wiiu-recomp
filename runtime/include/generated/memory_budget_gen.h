@@ -83,11 +83,11 @@
 
 // Cemu / 2 GiB devkit (838 MiB arena -> 786 MiB heap_max -> 778.00 MiB total)
 #define ACNH_MEM_CEMU_CSYS                     122683392ULL
-#define ACNH_MEM_CEMU_CGFX                     106692608ULL
+#define ACNH_MEM_CEMU_CGFX                     81526784ULL
 #define ACNH_MEM_CEMU_CRES                     71303168ULL
 #define ACNH_MEM_CEMU_CSND                     32768000ULL
 #define ACNH_MEM_CEMU_CSCENE                   127926272ULL
-#define ACNH_MEM_CEMU_COTHERS                  354418688ULL
+#define ACNH_MEM_CEMU_COTHERS                  379584512ULL
 
 // ---- ResUnitMgr / StaticResUnitMgr / UIIconResMgr Table ----
 #define ACNH_MEM_RES_POOLS_PATCH_OFF           0x029D4E10ULL

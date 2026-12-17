@@ -11,7 +11,6 @@ Wii U H264DEC hardware constraints satisfied:
 """
 from __future__ import annotations
 
-import os
 import argparse
 import json
 from pathlib import Path
@@ -19,22 +18,43 @@ import shutil
 import subprocess
 import sys
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ROMFS = Path(os.environ.get("ACNH_GAME_DIR", "game/decrypted")) / "romfs"
-DEFAULT_OUT_DIR = REPO_ROOT / "build/romfs_wiiu/Movie"
+DEFAULT_ROMFS = Path(
+    "work/romfs"
+)
+DEFAULT_OUT_DIR = Path(
+    "build/romfs_wiiu/Movie"
+)
+
+
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
 def find_bin(name: str) -> str:
-    for cand in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"):
+    if sys.platform == "win32" and not name.lower().endswith(".exe"):
+        names = (f"{name}.exe", name)
+    else:
+        names = (name,)
+    for nm in names:
+        cand = shutil.which(nm)
         if cand and Path(cand).is_file():
             return cand
+    if sys.platform != "win32":
+        for cand in (f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"):
+            if Path(cand).is_file():
+                return cand
     raise FileNotFoundError(f"Required tool not found on PATH: {name}")
 
 
 def ffprobe_json(ffprobe: str, path: Path) -> dict:
     proc = subprocess.run(
         [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        check=True,
+        creationflags=_SUBPROCESS_FLAGS,
     )
     return json.loads(proc.stdout)
 
@@ -75,7 +95,14 @@ def convert_movie(src: Path, out_dir: Path, bitrate: str = "4500k", maxrate: str
         "-f", "h264",
         str(out_h264),
     ]
-    subprocess.run(vid_cmd, check=True)
+    subprocess.run(
+        vid_cmd,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
 
     print(f"[movie] Extracting audio {src.name} -> {out_pcm} (48 kHz stereo s16be PCM) ...", flush=True)
     aud_cmd = [
@@ -87,7 +114,14 @@ def convert_movie(src: Path, out_dir: Path, bitrate: str = "4500k", maxrate: str
         "-f", "s16be",
         str(out_pcm),
     ]
-    subprocess.run(aud_cmd, check=True)
+    subprocess.run(
+        aud_cmd,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
 
     # Verify Annex-B start code & ffprobe stream parameters
     head = out_h264.read_bytes()[:16]

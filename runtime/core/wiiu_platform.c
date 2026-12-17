@@ -1445,11 +1445,15 @@ bool wiiu_platform_init(void) {
     wiiu_platform_set_foreground(true);
     FSInit();
     (void)wiiu_mem1_reinit();
+#ifndef ACNH_NO_LOG
     // Synchronously mount SD card before spawning AcnhLogWriter or returning to main()
     init_sd_sync();
+#endif
     init_crash_handlers();
     init_cond_timer_thread();
+#ifndef ACNH_NO_LOG
     init_logger_thread();
+#endif
     g_platform_inited = true;
     wiiu_log("[platform] Wii U Cafe OS initialized (core=%d, timer=%u Hz, tb_fast=%u, sd=%d, hbl=%d, home_menu=%d, crash_handlers=DSI/ISI/ALIGN/PROG)\n",
              (int)OSGetCoreId(), (unsigned)OSTimerClockSpeed, (unsigned)g_tb_calibrated,
@@ -1601,7 +1605,25 @@ static inline uint32_t wiiu_atomic_inc32_relaxed(volatile uint32_t *ptr) {
     return old;
 }
 
+void wiiu_log_fatal(const char *fmt, ...) {
+    if (!fmt) return;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int mn = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (mn <= 0) return;
+    record_last_fatal_msg(msg);
+#ifndef ACNH_NO_LOG
+    wiiu_log("%s\n", msg);
+#endif
+}
+
 void wiiu_log(const char *fmt, ...) {
+#ifdef ACNH_NO_LOG
+    (void)fmt;
+    return;
+#else
     if (!fmt) return;
     char msg[512];
     va_list ap;
@@ -1647,13 +1669,21 @@ void wiiu_log(const char *fmt, ...) {
         wiiu_atomic_inc32_relaxed(&g_ring_dropped);
     }
     OSFastMutex_Unlock(&g_log_mtx);
+#endif
 }
 
 void wiiu_log_flush(void) {
+#ifdef ACNH_NO_LOG
+    return;
+#else
     g_log_flush_req = 1;
+#endif
 }
 
 void wiiu_log_flush_sync(void) {
+#ifdef ACNH_NO_LOG
+    return;
+#else
     // If invoked directly on Core 0 AcnhLogWriter, drain synchronously on the owner client.
     if (g_log_inited && OSGetCurrentThread() == &g_log_thread) {
         drain_ring_to_sd(true);
@@ -1700,6 +1730,7 @@ void wiiu_log_flush_sync(void) {
             rem -= chunk;
         }
     }
+#endif
 }
 
 void wiiu_log_get_stats(uint32_t *out_dropped, const char **out_path) {
@@ -3658,6 +3689,21 @@ void wiiu_platform_flush_log_for_exit(uint64_t timeout_ns) {
 void wiiu_platform_exit_wiiu(void) {
     fflush(stderr);
     _Exit(0);
+}
+
+void wiiu_log_fatal(const char *fmt, ...) {
+    if (!fmt) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    record_last_fatal_msg(buf);
+    pthread_mutex_lock(&g_host_log_mtx);
+    fputs(buf, stderr);
+    fputc('\n', stderr);
+    pthread_mutex_unlock(&g_host_log_mtx);
 }
 
 void wiiu_log(const char *fmt, ...) {

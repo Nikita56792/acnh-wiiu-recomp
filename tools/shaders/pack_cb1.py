@@ -16,8 +16,10 @@ Format (Big-Endian header & sorted index for zero-swap PPC32 binary search, raw 
 """
 import argparse
 import json
-import shutil
+import os
 import struct
+import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +30,31 @@ WCB1_MAGIC = 0x57434231  # "WCB1"
 WCB1_VERSION = 1
 
 
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                _retry_win_io(tmp.unlink)
+        except OSError:
+            pass
+        raise
+
+
 def pack_cb1(build_dir: Path, out_path: Path, mirror_path: Path | None = None) -> dict:
     idx_path = build_dir / "extracted_index.jsonl"
     blobs_dir = build_dir / "blobs"
@@ -35,7 +62,7 @@ def pack_cb1(build_dir: Path, out_path: Path, mirror_path: Path | None = None) -
         raise FileNotFoundError(f"Missing extracted shader index: {idx_path}")
 
     cb1_by_hash: dict[int, bytes] = {}
-    for line in idx_path.read_text().splitlines():
+    for line in idx_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         e = json.loads(line)
@@ -70,11 +97,9 @@ def pack_cb1(build_dir: Path, out_path: Path, mirror_path: Path | None = None) -
     hdr = struct.pack(">IIII", WCB1_MAGIC, WCB1_VERSION, len(sorted_items), len(payload_buf))
     out_bytes = hdr + bytes(index_buf) + bytes(payload_buf)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(out_bytes)
+    _atomic_write_bytes(out_path, out_bytes)
     if mirror_path is not None and mirror_path.resolve() != out_path.resolve():
-        mirror_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(out_path, mirror_path)
+        _atomic_write_bytes(mirror_path, out_bytes)
 
     return {
         "count": len(sorted_items),

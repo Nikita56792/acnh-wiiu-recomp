@@ -15,6 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "astc.h"
 #include "bc_soft.h"
@@ -367,6 +371,10 @@ static bool write_exact(FILE *f, const void *buf, size_t n) {
  *   Response: 2 x int32_le:  [status (0=ok), out_len] + out_bytes
  */
 static int run_batch(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     uint32_t hdr[7];
     while (read_exact(stdin, hdr, sizeof(hdr))) {
         uint32_t op        = hdr[0];

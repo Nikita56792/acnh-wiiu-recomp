@@ -6,8 +6,42 @@ Eliminates 66,792-file recursive FSA directory scanning on Wii U / Cemu startup 
 import argparse
 import os
 import struct
+import sys
 import time
 from pathlib import Path
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists() or path.is_symlink():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def _atomic_write_chunks(path: Path, chunks) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        _safe_unlink(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as fp:
+            for ch in chunks:
+                fp.write(ch)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
 
 ROMFS_EMPTY = 0xFFFFFFFF
 ROMFS_DATA_START = 0x200
@@ -280,8 +314,7 @@ def generate_bars_sidecar(pak_dir: Path, idx_path: Path | None = None, out_path:
         struct.pack_into(">IIIB3xQ", out_buf, 32 + i * 24,
                          file_idx, orig_sz, virt_sz, mode, sz_rel)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(out_buf)
+    _atomic_write_chunks(out_path, (out_buf,))
     print(f"[bars-sidecar] wrote {out_path}: {len(entries)} banks, "
           f"{tot_orig / 1048576:.2f} MiB -> {tot_virt / 1048576:.2f} MiB "
           f"(-{(tot_orig - tot_virt) / 1048576:.2f} MiB), "
@@ -486,40 +519,52 @@ def main():
 
     if args.pack_dir is not None:
         args.pack_dir.mkdir(parents=True, exist_ok=True)
-        for old in args.pack_dir.glob('romfs_*.pak'):
-            old.unlink()
+        for old in list(args.pack_dir.glob('romfs_*.pak')) + list(args.pack_dir.glob('romfs_*.pak.*.tmp')):
+            _safe_unlink(old)
         max_pak_bytes = int(args.max_pak_mb) * 1024 * 1024
         assert 64 * 1024 * 1024 <= max_pak_bytes < (2040 * 1024 * 1024)
 
         pak_id = 0
         pak_off = 0
-        pak_f = open(args.pack_dir / f'romfs_{pak_id}.pak', 'wb')
+        cur_pak_tmp = args.pack_dir / f'romfs_{pak_id}.pak.{os.getpid()}.tmp'
+        pak_f = open(cur_pak_tmp, 'wb')
         recs = bytearray(len(files) * 24)
         total_disk = 0
-        for i, f in enumerate(files):
-            src_path = args.romfs / f.rel
-            raw = src_path.read_bytes()
-            disk_sz = len(raw)
-            # Align each entry to 16 bytes inside .pak for fast DMA/cache reads
-            pad = (-pak_off) & 15
-            if pak_off > 0 and pak_off + pad + disk_sz > max_pak_bytes:
+        try:
+            for i, f in enumerate(files):
+                src_path = args.romfs / f.rel
+                raw = src_path.read_bytes()
+                disk_sz = len(raw)
+                # Align each entry to 16 bytes inside .pak for fast DMA/cache reads
+                pad = (-pak_off) & 15
+                if pak_off > 0 and pak_off + pad + disk_sz > max_pak_bytes:
+                    pak_f.close()
+                    _retry_win_io(os.replace, cur_pak_tmp, args.pack_dir / f'romfs_{pak_id}.pak')
+                    cur_pak_tmp = None
+                    pak_id += 1
+                    assert pak_id < 16, 'Too many romfs .pak splits (>16)'
+                    pak_off = 0
+                    pad = 0
+                    cur_pak_tmp = args.pack_dir / f'romfs_{pak_id}.pak.{os.getpid()}.tmp'
+                    pak_f = open(cur_pak_tmp, 'wb')
+                if pad:
+                    pak_f.write(b'\x00' * pad)
+                    pak_off += pad
+                entry_off = pak_off
+                pak_f.write(raw)
+                pak_off += disk_sz
+                total_disk += disk_sz
+                struct.pack_into('>QIIIBBH', recs, i * 24,
+                                 ROMFS_DATA_START + f.data_off,
+                                 f.size, entry_off, disk_sz, pak_id, f.enc, 0)
+            pak_f.close()
+            _retry_win_io(os.replace, cur_pak_tmp, args.pack_dir / f'romfs_{pak_id}.pak')
+            cur_pak_tmp = None
+        finally:
+            if not pak_f.closed:
                 pak_f.close()
-                pak_id += 1
-                assert pak_id < 16, 'Too many romfs .pak splits (>16)'
-                pak_off = 0
-                pad = 0
-                pak_f = open(args.pack_dir / f'romfs_{pak_id}.pak', 'wb')
-            if pad:
-                pak_f.write(b'\x00' * pad)
-                pak_off += pad
-            entry_off = pak_off
-            pak_f.write(raw)
-            pak_off += disk_sz
-            total_disk += disk_sz
-            struct.pack_into('>QIIIBBH', recs, i * 24,
-                             ROMFS_DATA_START + f.data_off,
-                             f.size, entry_off, disk_sz, pak_id, f.enc, 0)
-        pak_f.close()
+            if cur_pak_tmp is not None:
+                _safe_unlink(cur_pak_tmp)
         npaks = pak_id + 1
 
         # WRFX v2 48-byte header:
@@ -530,12 +575,7 @@ def main():
                                npaks, 0)
         assert len(wrfx_hdr) == 48
 
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.out, 'wb') as out:
-            out.write(wrfx_hdr)
-            out.write(rom_hdr)
-            out.write(tables)
-            out.write(recs)
+        _atomic_write_chunks(args.out, (wrfx_hdr, rom_hdr, tables, recs))
 
         print(f'[wrfx-v2] wrote {args.out} + {npaks} pak files in {args.pack_dir}: '
               f'{len(dirs)} dirs, {len(files)} files ({wlz4_cnt} WLZ4), '
@@ -561,13 +601,7 @@ def main():
                            len(str_buf), 0)
     assert len(wrfx_hdr) == 48
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out, 'wb') as out:
-        out.write(wrfx_hdr)
-        out.write(rom_hdr)
-        out.write(tables)
-        out.write(recs)
-        out.write(str_buf)
+    _atomic_write_chunks(args.out, (wrfx_hdr, rom_hdr, tables, recs, str_buf))
 
     print(f'[wrfx] wrote {args.out}: {len(dirs)} dirs, {len(files)} files ({wlz4_cnt} WLZ4), '
           f'index={args.out.stat().st_size / 1048576:.2f} MiB, virtual={total_size >> 20} MiB in {time.time() - t0:.2f}s')

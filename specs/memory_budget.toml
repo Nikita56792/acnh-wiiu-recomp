@@ -102,11 +102,11 @@ cOthers = 348127232                   # 332.00 MiB (+20.00M -> ResUnitMgr 34.25M
 
 [partitions.cemu]
 cSys = 122683392                      # 117.00 MiB
-cGfx = 106692608                      # 101.75 MiB (-2.25M -> cSnd; fits non-trimmed agl::lyr::Renderer + VfxDynamicHeap in Cemu 838M mode)
+cGfx = 81526784                       # 77.75 MiB (-24.00M -> cOthers for Cemu default boot AppStaticHeap headroom; still +43.25M above retail 34.50M)
 cRes = 71303168                       # 68.00 MiB
 cSnd = 32768000                       # 31.25 MiB (+2.25M -> ForXLinkAsset 27.25M + 4.00M SoundResource headroom)
 cScene = 127926272                    # 122.00 MiB
-cOthers = 354418688                   # 338.00 MiB
+cOthers = 379584512                   # 362.00 MiB (+24.00M from cGfx -> AppStaticHeap 358.00 MiB, prevents NetHeapRoot OOM on default Cemu boot across all 14 languages)
 
 # ============================================================================
 # 5. ResUnitMgr / StaticResUnitMgr / UIIconResMgr Table (loader.c:655-714)
