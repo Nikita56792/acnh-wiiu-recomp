@@ -526,7 +526,9 @@ jobs:
           mkdir -p work/devkitpro work/devkitpro-host-libs
           CID="$(docker create devkitpro/devkitppc:latest)"
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-          docker cp "${CID}:/opt/devkitpro/." work/devkitpro/
+          docker cp "${CID}:/opt/devkitpro/devkitPPC" work/devkitpro/devkitPPC
+          docker cp "${CID}:/opt/devkitpro/tools" work/devkitpro/tools
+          docker cp "${CID}:/opt/devkitpro/wut" work/devkitpro/wut
 
           docker run --rm --entrypoint bash -v "${PWD}/work/devkitpro-host-libs:/out" devkitpro/devkitppc:latest -c '
             set -euo pipefail
@@ -588,8 +590,7 @@ jobs:
 
             for attempt in 1 2 3; do
               if pacman -U --noconfirm \
-                https://pkg.devkitpro.org/devkitpro-keyring.pkg.tar.xz \
-                https://pkg.devkitpro.org/devkitpro-mirrorlist.pkg.tar.xz; then
+                https://pkg.devkitpro.org/devkitpro-keyring.pkg.tar.xz; then
                 break
               fi
               [[ "$attempt" -eq 3 ]] && exit 1
