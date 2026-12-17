@@ -38,7 +38,7 @@ on:
       runtime_version:
         description: "Runtime pack version tag (ACNH_WiiU_Runtime_<runtime_version>.zip)"
         required: true
-        default: "W.10.3-safe-nolog"
+        default: "w10.3-safe"
         type: string
       mirror_base_url:
         description: "Base mirror URL written into acnh-builder-kit-manifest.json"
@@ -46,9 +46,9 @@ on:
         default: "https://dl.parhelio.ru/releases"
         type: string
       nx_main_repo:
-        description: "Optional GitHub repo (owner/name) providing runtime/nvn/{tegra,astc,bc_soft,maxwell/translate}.c"
+        description: "Optional GitHub repo (owner/name) overriding vendored tools/host_nvn/ sources"
         required: false
-        default: "Nikita56792/switch-wiiu-recomp"
+        default: ""
         type: string
       nx_main_ref:
         description: "Git ref (branch/tag/SHA) to checkout for nx_main_repo"
@@ -617,7 +617,7 @@ jobs:
           CC_BIN="clang"
 
           NX_MAIN=""
-          for cand in external/nx-main ../nx-main; do
+          for cand in tools/host_nvn external/nx-main ../nx-main; do
             if [[ -f "${cand}/runtime/nvn/maxwell/translate.c" ]]; then
               NX_MAIN="$cand"
               break
@@ -667,7 +667,7 @@ jobs:
           mkdir -p work/host-bin
 
           NX_MAIN=""
-          for cand in external/nx-main ../nx-main; do
+          for cand in tools/host_nvn external/nx-main ../nx-main; do
             if [[ -f "${cand}/runtime/nvn/maxwell/translate.c" ]]; then
               NX_MAIN="$cand"
               break
@@ -718,7 +718,7 @@ jobs:
           mkdir -p work/host-bin
 
           NX_MAIN=""
-          for cand in external/nx-main ../nx-main; do
+          for cand in tools/host_nvn external/nx-main ../nx-main; do
             if [[ -f "${cand}/runtime/nvn/maxwell/translate.c" ]]; then
               NX_MAIN="$cand"
               break

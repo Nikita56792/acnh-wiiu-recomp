@@ -567,7 +567,7 @@ static void drain_ring_to_sd(bool force_flush) {
     }
 }
 
-static int log_writer_main(int argc, const char **argv) {
+static int log_writer_main(int argc, void *argv) {
     (void)argc;
     (void)argv;
     if (!g_sd_tried) init_sd_sync();
@@ -1068,7 +1068,7 @@ static void init_logger_thread(void) {
     __atomic_store_n(&g_log_exited, 0u, __ATOMIC_RELEASE);
     OSFastMutex_Init(&g_log_mtx, "acnh_log");
     // Pin low-priority writer to Core 0 (priority 29): below background workers (20..26) & ACNHSaveC2 (22).
-    if (OSCreateThread(&g_log_thread, log_writer_main, 0, NULL,
+    if (OSCreateThread(&g_log_thread, (OSThreadEntryPointFn)(void *)log_writer_main, 0, NULL,
                        g_log_stack + LOG_WRITER_STACK, LOG_WRITER_STACK,
                        29, OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
         OSSetThreadName(&g_log_thread, "AcnhLogWriter");
@@ -3267,7 +3267,7 @@ static void cond_timer_detach_cond(OSCondition *cv) {
     OSFastMutex_Unlock(&g_ctimer_mtx);
 }
 
-static int cond_timer_main(int argc, const char **argv) {
+static int cond_timer_main(int argc, void *argv) {
     (void)argc;
     (void)argv;
     const uint64_t min_sleep_ns = 1000000ull; // 1 ms floor when busy/deferred
@@ -3346,7 +3346,7 @@ static void init_cond_timer_thread(void) {
     g_ctimer_stop = 0;
     g_ctimer_inited = 1;
     // Prio 13 on CPU0: below AcnhGx2Owner (10) and Audio/Vsync (11-12), above AcnhMain (14) and workers (17-23).
-    if (OSCreateThread(&g_ctimer_thread, cond_timer_main, 0, NULL,
+    if (OSCreateThread(&g_ctimer_thread, (OSThreadEntryPointFn)(void *)cond_timer_main, 0, NULL,
                        g_ctimer_stack + sizeof(g_ctimer_stack), sizeof(g_ctimer_stack),
                        13, OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
         OSSetThreadName(&g_ctimer_thread, "AcnhCondTimer");
@@ -3513,9 +3513,9 @@ static bool thr_obj_pool_push(WiiuThread *t) {
     return pushed;
 }
 
-static int wiiu_thread_trampoline(int argc, const char **argv) {
+static int wiiu_thread_trampoline(int argc, void *argv) {
     (void)argc;
-    WiiuThread *t = (WiiuThread *)(void *)argv;
+    WiiuThread *t = (WiiuThread *)argv;
     if (t && t->fn) t->fn(t->arg);
     return 0;
 }
@@ -3558,7 +3558,7 @@ WiiuThread *wiiu_thread_create(const char *name, WiiuThreadFn fn, void *arg,
     default:             attrib = OS_THREAD_ATTRIB_AFFINITY_ANY;  break;
     }
 
-    if (!OSCreateThread(&t->thread, wiiu_thread_trampoline, 0, (char *)t,
+    if (!OSCreateThread(&t->thread, (OSThreadEntryPointFn)(void *)wiiu_thread_trampoline, 0, (char *)t,
                         (uint8_t *)t->stack + stack_size, (uint32_t)stack_size,
                         priority, attrib)) {
         if (!thr_stack_pool_push(t->stack, t->stack_size)) wiiu_mem2_free(t->stack);
