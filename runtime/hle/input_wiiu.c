@@ -451,9 +451,13 @@ void wiiu_input_poll(void) {
         }
 
         // GamePad 6-axis sensor (accelerometer + gyro + integrated angle)
-        vp.accel_x = vpad.accelorometer.acc.x;
-        vp.accel_y = vpad.accelorometer.acc.y;
-        vp.accel_z = vpad.accelorometer.acc.z;
+        // wut renamed VPADStatus::accelorometer -> accelerometer at fixed Cafe OS ABI offset 0x1C.
+        VPADAccStatus acc_status;
+        _Static_assert(offsetof(VPADStatus, gyro) == 0x1C + sizeof(VPADAccStatus), "VPADStatus acc ABI offset");
+        memcpy(&acc_status, (const uint8_t *)&vpad + 0x1C, sizeof(acc_status));
+        vp.accel_x = acc_status.acc.x;
+        vp.accel_y = acc_status.acc.y;
+        vp.accel_z = acc_status.acc.z;
         vp.gyro_x  = vpad.gyro.x;
         vp.gyro_y  = vpad.gyro.y;
         vp.gyro_z  = vpad.gyro.z;
