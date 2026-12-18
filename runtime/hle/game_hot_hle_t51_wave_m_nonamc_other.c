@@ -295,6 +295,7 @@ __attribute__((weak)) bool t12_c0_mainscene_submit_bg(
 }
 __attribute__((weak)) void t12_c0_mainscene_join(void) {}
 __attribute__((weak)) void game_hot_hle_t14_sync_deferred_sound(Cpu *c) { (void)c; }
+__attribute__((weak)) void game_hot_hle_t14_sync_deferred_doubutsugo(Cpu *c) { (void)c; }
 
 static inline bool t51_in_event_cutscene(const uint8_t *m) {
     uint32_t slot = le_ld32(m + 0x042d3d98u);
@@ -3527,8 +3528,9 @@ ACNH_HOT void hle_game_01096ba0(Cpu *c) {
         uint16_t prev_stage = s_t51_pc_last_stage_id;
         s_t51_pc_last_stage_id = cur_stage;
 
-        // Drain deferred SoundUpdate on Core 1 before checking AppJobMgr load/spawn state.
+        // Drain deferred SoundUpdate & DoubutsugoBlend on Core 1 before offloading XLink/AAL to Core 2.
         game_hot_hle_t14_sync_deferred_sound(c);
+        game_hot_hle_t14_sync_deferred_doubutsugo(c);
 
         // Wave Q13: Decouple AAL (0x02c4f800) from AppJobMgr actor-spawn activity!
         // Keep XLink (0x0265dd50) strictly guarded by !t51_appjobmgr_busy(m), while allowing
@@ -3646,9 +3648,10 @@ ACNH_HOT void hle_game_01096da0(Cpu *c) {
         uint16_t prev_stage = s_t51_sm_last_stage_id;
         s_t51_sm_last_stage_id = cur_stage;
 
-        // Drain deferred SoundUpdate on Core 1 before checking AppJobMgr & submitting Phase 2
-        // so Core 2's hle_perf_sound_mgr_calc sees s_deferred_sound_pool == 0 and never races!
+        // Drain deferred SoundUpdate & DoubutsugoBlend on Core 1 before checking AppJobMgr & submitting Phase 2
+        // so Core 2's hle_perf_sound_mgr_calc never races Doubutsugo/aal or s_deferred_sound_pool!
         game_hot_hle_t14_sync_deferred_sound(c);
+        game_hot_hle_t14_sync_deferred_doubutsugo(c);
 
         // Wave Q9 Eng 6 (Cut Q9-5A): Relax Flyover steady-state guard!
         // On Flyover, w9==0 / (w0&1)==0 / smgr+0x221bc==0xffff (because 0x02055e70 skips

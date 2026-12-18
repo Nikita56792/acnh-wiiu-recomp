@@ -1058,6 +1058,9 @@ static void patch_acnh_v100_heap_budgets(const Module *main_mod) {
         budgets[4] = ACNH_MEM_RETAIL_CSCENE;                 // cScene 120.75 MiB (+7.00M + ~13.73M 0xa1 GPU vpool + 2.2M 4K actor compaction -> 5-star zero-OOM!)
         const uint64_t fixed5 = budgets[0] + budgets[1] + budgets[2] + budgets[3] + budgets[4]; // 368.00 MiB
         budgets[5] = (max_total > fixed5) ? (max_total - fixed5) : ACNH_MEM_RETAIL_COTHERS;
+        if (budgets[5] < ACNH_MEM_COTHERS_FLOOR_RETAIL) {
+            budgets[5] = ACNH_MEM_COTHERS_FLOOR_RETAIL;
+        }
     } else {
         // Generous Cemu / 2 GiB devkit defaults (sum = 778 MiB inside 786 MiB heap_max):
         budgets[0] = ACNH_MEM_CEMU_CSYS;                     // cSys   117.00 MiB
@@ -3581,10 +3584,19 @@ static void hle_rwlwrap_ctor_expand(Cpu *c) {
 static uint64_t s_save_main_ptr = 0;
 static uint64_t s_save_arch_ptr = 0;
 static uint64_t s_save_pers_ptr = 0;
+static uint32_t s_save_alias_done = 0u;
 
 static void hle_op_new_save_alias(Cpu *c) {
     static GuestFn s_orig = NULL;
-    if (!s_orig) s_orig = dispatch_lookup(0x02967710ull);
+    GuestFn orig = __atomic_load_n(&s_orig, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!orig, 0)) {
+        orig = dispatch_lookup(0x02967710ull);
+        __atomic_store_n(&s_orig, orig, __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(__atomic_load_n(&s_save_alias_done, __ATOMIC_ACQUIRE) != 0u, 1)) {
+        orig(c);
+        return;
+    }
     uint64_t lr = c->x[30];
     if (lr == 0x01f30290ull && s_save_main_ptr) {
         LOG("[heap] SaveMgr: aliasing main.dat shadow copy (-10.75 MiB) -> 0x%08llx\n", (unsigned long long)s_save_main_ptr);
@@ -3595,13 +3607,14 @@ static void hle_op_new_save_alias(Cpu *c) {
         LOG("[heap] SaveMgr: aliasing archive shadow copy (-11.27 MiB) -> 0x%08llx\n",
             (unsigned long long)s_save_arch_ptr);
         c->x[0] = s_save_arch_ptr;
+        // Never mutate g_override_ht / live worker dcache across cores via hle_unoverride():
+        // flipping s_save_alias_done is lock-free and avoids ISI/NULL dcache poisoning!
         if (!acnh_bot_enabled()) {
-            hle_unoverride(0x02967710ull);
-            hle_unoverride(0x02967940ull);
+            __atomic_store_n(&s_save_alias_done, 1u, __ATOMIC_RELEASE);
         }
         return;
     }
-    s_orig(c);
+    orig(c);
     if (lr == 0x01f30274ull) {
         s_save_main_ptr = c->x[0];
         if (acnh_bot_enabled()) acnh_bot_set_save_ptrs(s_save_main_ptr, s_save_pers_ptr);
@@ -3610,7 +3623,16 @@ static void hle_op_new_save_alias(Cpu *c) {
 
 static void hle_op_new_arr_save_alias(Cpu *c) {
     static GuestFn s_orig = NULL;
-    if (!s_orig) s_orig = dispatch_lookup(0x02967940ull);
+    GuestFn orig = __atomic_load_n(&s_orig, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!orig, 0)) {
+        orig = dispatch_lookup(0x02967940ull);
+        __atomic_store_n(&s_orig, orig, __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(__atomic_load_n(&s_save_alias_done, __ATOMIC_ACQUIRE) != 0u &&
+                         !s_retail_shrink_ares_workbuf, 1)) {
+        orig(c);
+        return;
+    }
     uint64_t lr = c->x[30];
     if (lr == 0x0109ada0ull && s_retail_shrink_ares_workbuf && c->x[0] == 0x1400000ull) {
         c->x[0] = 2ull << 20;
@@ -3620,7 +3642,7 @@ static void hle_op_new_arr_save_alias(Cpu *c) {
         c->x[0] = s_save_pers_ptr;
         return;
     }
-    s_orig(c);
+    orig(c);
     if (lr == 0x01f302b4ull) {
         s_save_pers_ptr = c->x[0];
         if (acnh_bot_enabled()) acnh_bot_set_save_ptrs(s_save_main_ptr, s_save_pers_ptr);
@@ -5921,7 +5943,10 @@ static void hle_exp_heap_destroy_wrap(Cpu *c) {
 #ifdef __WIIU__
     // Wave W.10.3-safe UI Teardown Join Guard: ensure no in-flight async eui::Calc
     // can race UIStageHeap / Scene / UIStageHeap-child / c* / PageHolder_* teardown.
-    if (wiiu_current_core() == WIIU_CORE_MAIN &&
+    // Check AcnhMain thread identity (NOT core id!) so another worker on Core 1 never
+    // clobbers AcnhMain's live Cpu struct inside t12_eui_calc_join_if_pending().
+    // Must use ACNH_C1_IS_MAIN_CPU(c) (always-on g_acnh_c1_tel.main_cpu, NOT T12_PHASE_TIMERS!).
+    if (ACNH_C1_IS_MAIN_CPU(c) &&
         (is_ui_destroy || is_stage_ui_destroy || is_scene_destroy ||
          is_ui_child_heap || exp_heap_is_ui_name(owner))) {
         if (t12_eui_calc_join_if_pending) {
@@ -6121,7 +6146,10 @@ static void exp_heap_dtor_wrap_common(Cpu *c, GuestFn s_orig) {
 #ifdef __WIIU__
     // Wave W.10.3-safe UI Teardown Join Guard: ensure no in-flight async eui::Calc
     // can race direct ~ExpHeap D2/D0 teardown of UIStageHeap / Scene / UI child / c* / PageHolder_*.
-    if (wiiu_current_core() == WIIU_CORE_MAIN &&
+    // Check AcnhMain thread identity (NOT core id!) so another worker on Core 1 never
+    // clobbers AcnhMain's live Cpu struct inside t12_eui_calc_join_if_pending().
+    // Must use ACNH_C1_IS_MAIN_CPU(c) (always-on g_acnh_c1_tel.main_cpu, NOT T12_PHASE_TIMERS!).
+    if (ACNH_C1_IS_MAIN_CPU(c) &&
         (is_ui_destroy || is_stage_ui_destroy || is_scene_destroy ||
          is_ui_child_heap || exp_heap_is_ui_name(owner))) {
         if (t12_eui_calc_join_if_pending) {

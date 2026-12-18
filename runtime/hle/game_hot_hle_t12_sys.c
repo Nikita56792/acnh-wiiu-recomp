@@ -2287,7 +2287,7 @@ ACNH_HOT void hle_game_02da7150(Cpu *c) {
 
 void t12_eui_calc_join_if_pending(void) {
 #ifndef GAME_HOT_HLE_STANDALONE
-    if (__builtin_expect(t12_host_load_acq32(&s_eui_async.pending) == 0u, 1)) {
+    if (__builtin_expect(__atomic_exchange_n(&s_eui_async.pending, 0u, __ATOMIC_ACQ_REL) == 0u, 1)) {
         return;
     }
 #if T12_PHASE_TIMERS
@@ -2298,7 +2298,6 @@ void t12_eui_calc_join_if_pending(void) {
     uint32_t mgr  = s_eui_async.mgr_va;
     uint32_t x21  = s_eui_async.x21_va;
     int      ph_m = s_eui_async.ph_main;
-    t12_host_store_rel32(&s_eui_async.pending, 0u);
     if (__builtin_expect(c == NULL || c->mem == NULL, 0)) {
         return;
     }
@@ -2406,6 +2405,7 @@ ACNH_HOT void hle_game_02dd43b0(Cpu *c) {
     {
         uint32_t mgr = m_ldp32(m, self + 0x420u);
         if (__builtin_expect(mgr != 0u &&
+                             c1_ui_m &&
                              wiiu_current_core() == 1 &&
                              g_nvn_last_frame_draws >= 180u &&
                              !acnh_perf_is_cam_cut_cooldown() &&

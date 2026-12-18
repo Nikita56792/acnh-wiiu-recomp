@@ -1428,6 +1428,10 @@ void rt_fatal_trace(void) {
     wiiu_log_flush_sync();
 #ifdef __WIIU__
     {
+        extern void audio_wiiu_emergency_mute(void) __attribute__((weak));
+        if (audio_wiiu_emergency_mute) {
+            audio_wiiu_emergency_mute();
+        }
         extern const char *wiiu_log_last_fatal(void);
         static char fatal_buf[256];
         const char *reason = wiiu_log_last_fatal();

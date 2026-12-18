@@ -2558,8 +2558,19 @@ ACNH_HOT void hle_game_02056e00(Cpu *c) {
 #endif
 }
 
+#ifndef GAME_HOT_HLE_STANDALONE
+__attribute__((weak)) void t51_join_audbg_c2_if_pending(void) {}
+#endif
+
 // 26. 0x01096e40 (11i, main_p0): AppSys::PostCalc job wait + tail 0x02056e00
 ACNH_HOT void hle_game_01096e40(Cpu *c) {
+#ifndef GAME_HOT_HLE_STANDALONE
+    // Ensure Core 2 AcnhAudBgC2 (XLink/AAL + SoundMgr::calc) finished before Core 1 enters
+    // AppSys::PostGSys -> 0x010d1f20 (deferred SoundUpdate) & 0x02056e00 (DoubutsugoMgr::sync).
+    // On heavy island scenes (25-30ms) Core 2 is already done (single atomic load); on light
+    // opening scenes (~79 draws, 2-3ms) this prevents concurrent Doubutsugo/mc::JobPool corruption.
+    t51_join_audbg_c2_if_pending();
+#endif
     const uint8_t *m = c->mem;
     c->x[0] = t55_ld64(m, t55_ldp32(m, 0x042d3c90u));
     t55_call_hle(c, hle_game_010d1f20, 0x010d1f20ull, 0x01096e58ull);

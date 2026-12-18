@@ -3790,12 +3790,14 @@ static void update_voice_be(AudioRenderer *r, Voice *v, const uint8_t *p, uint8_
     }
 }
 
-static void update_splitters_be(AudioRenderer *r, const uint8_t *p) {
+static void update_splitters_be_bounded(AudioRenderer *r, const uint8_t *p, const uint8_t *in_end) {
+    if (in_end && p + 0x20 > in_end) return;
     uint32_t nsplit = le_ld32(p + 4);
     uint32_t ndest  = le_ld32(p + 8);
     const uint8_t *q = p + 0x20;
     static int s_sp_diag = 0;
     for (uint32_t i = 0; i < nsplit; i++) {
+        if (in_end && q + 0x1Cu > in_end) break;
         uint32_t magic = le_ld32(q);
         if (magic != 0x49444E53u) { // "SNDI"
             if (s_sp_diag < 4) {
@@ -3806,7 +3808,7 @@ static void update_splitters_be(AudioRenderer *r, const uint8_t *p) {
         }
         uint32_t id = le_ld32(q + 4);
         uint32_t n  = le_ld32(q + 12);
-        if (n > 4096u) break;
+        if (n > 4096u || (in_end && q + 0x1Cu + (size_t)n * 4u > in_end)) break;
         if (id < r->splitters) {
             Splitter *sp = &r->split[id];
             uint32_t new_ndest = n < SPLIT_DESTS_MAX ? n : SPLIT_DESTS_MAX;
@@ -3826,6 +3828,7 @@ static void update_splitters_be(AudioRenderer *r, const uint8_t *p) {
         q += 0x1Cu + n * 4u;
     }
     for (uint32_t i = 0; i < ndest; i++, q += 0x70) {
+        if (in_end && q + 0x70 > in_end) break;
         uint32_t magic = le_ld32(q);
         if (magic != 0x44444E53u) { // "SNDD"
             if (s_sp_diag < 4) {
@@ -3901,6 +3904,10 @@ static void update_splitters_be(AudioRenderer *r, const uint8_t *p) {
     r->prev_sync_tracked = 1u;
 }
 
+static void update_splitters_be(AudioRenderer *r, const uint8_t *p) {
+    update_splitters_be_bounded(r, p, NULL);
+}
+
 static void update_mix_be(AudioRenderer *r, const uint8_t *p, int id) {
     if (id < 0 || (uint32_t)id >= r->nmix) return;
     Mix *m = &r->mix[id];
@@ -3963,8 +3970,10 @@ static void audren_request_update(AudioRenderer *r, HleIpcReq *req) {
     HleIpcBuf *in = ipc_in_buf(req, 0);
     HleIpcBuf *out = ipc_out_buf(req, 0);
     if (!in || !out || !in->addr || !out->addr || in->size < 0x40 || out->size < 0x40) return;
+    if (!audio_guest_range_ok(in->addr, in->size) || !audio_guest_range_ok(out->addr, out->size)) return;
 
     const uint8_t *ip = (const uint8_t *)g_cptr(in->addr);
+    const uint8_t *in_end = ip + in->size;
     uint8_t *op = (uint8_t *)g_ptr(out->addr);
     uint32_t rev         = le_ld32(ip + 0);
     uint32_t behavior_sz = le_ld32(ip + 4);
@@ -3976,6 +3985,10 @@ static void audren_request_update(AudioRenderer *r, HleIpcReq *req) {
     uint32_t sinks_sz    = le_ld32(ip + 28);
     uint32_t perf_sz     = le_ld32(ip + 32);
     uint32_t total_in    = le_ld32(ip + 60);
+
+    uint64_t core_end = 0x40ull + (uint64_t)behavior_sz + (uint64_t)pools_sz +
+                        (uint64_t)chans_sz + (uint64_t)voices_sz + (uint64_t)effects_sz;
+    if (core_end > in->size) return;
 
     uint32_t npools   = pools_sz / 0x20u;
     uint32_t nvoices  = voices_sz / 0x170u;
@@ -4130,9 +4143,9 @@ static void audren_request_update(AudioRenderer *r, HleIpcReq *req) {
     // Splitters
     const uint8_t *min = ein + effects_sz;
     static int s_hdr_diag = 0;
-    if (r->splitters && le_ld32(min) == 0x48444E53u) { // "SNDH"
-        update_splitters_be(r, min);
-    } else if (s_hdr_diag < 2 && r->splitters) {
+    if (r->splitters && min + 4 <= in_end && le_ld32(min) == 0x48444E53u) { // "SNDH"
+        update_splitters_be_bounded(r, min, in_end);
+    } else if (s_hdr_diag < 2 && r->splitters && min + 4 <= in_end) {
         s_hdr_diag++;
         LOG("[audio-diag] at ein+effects_sz: magic=0x%08x (want SNDH) splitters=%u dests=%u effects_sz=%u mixes_sz=%u\n",
             le_ld32(min), r->splitters, r->split_dests, effects_sz, mixes_sz);
@@ -4142,8 +4155,11 @@ static void audren_request_update(AudioRenderer *r, HleIpcReq *req) {
     if (total_in <= in->size && total_in >= perf_sz + sinks_sz + mixes_sz) {
         const uint8_t *sin = ip + total_in - perf_sz - sinks_sz;
         min = sin - mixes_sz;
-        if ((((r->revision >> 24) & 0xFFu) - '0') >= 7u && le_ld32(min) == 0xCAFEBABEu) {
+        if ((((r->revision >> 24) & 0xFFu) - '0') >= 7u &&
+            min + 0x20u <= sin && le_ld32(min) == 0xCAFEBABEu) {
             uint32_t n = le_ld32(min + 4);
+            uint32_t max_n = (uint32_t)((size_t)(sin - (min + 0x20u)) / 0x930u);
+            if (n > max_n) n = max_n;
             for (uint32_t i = 0; i < n; i++) {
                 const uint8_t *m = min + 0x20u + i * 0x930u;
                 update_mix_be(r, m, (int32_t)le_ld32(m + 16));
@@ -4779,6 +4795,25 @@ static void audio_wiiu_wake_audout_nonblocking(AudioOut *ao) {
         }
     } else {
         wiiu_cond_broadcast(ao->cv);
+    }
+}
+
+void audio_wiiu_emergency_mute(void) {
+    // Strictly lock-free, allocation-free emergency silence for CPU exceptions & FATAL crashes:
+    // zeroes looping AX PCM rings + signals audio worker threads to stop so AX DSP never plays
+    // garbled looping noise before OSFatal().
+    __atomic_store_n(&g_movie_pcm_active_flag, 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < 4; i++) {
+        AudioRenderer *r = __atomic_load_n(&g_active_renderers[i], __ATOMIC_ACQUIRE);
+        if (r) {
+            __atomic_store_n(&r->quit, true, __ATOMIC_RELEASE);
+            ax_ring_zero_range(&r->ax, 0u, AX_RING_SAMPLES);
+        }
+        AudioOut *ao = __atomic_load_n(&g_active_audouts[i], __ATOMIC_ACQUIRE);
+        if (ao) {
+            __atomic_store_n(&ao->quit, true, __ATOMIC_RELEASE);
+            ax_ring_zero_range(&ao->ax, 0u, AX_RING_SAMPLES);
+        }
     }
 }
 

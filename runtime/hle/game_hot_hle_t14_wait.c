@@ -1285,7 +1285,7 @@ ACNH_HOT void hle_game_031fe930(Cpu *c) {
         m_ld32(m, pool + 0x68u) == 2u) {
 
         int defer_sound = (caller_lr == 0x01096e58ull ||
-                           (s_deferred_sound_pool == pool &&
+                           (__atomic_load_n(&s_deferred_sound_pool, __ATOMIC_ACQUIRE) == pool &&
                             (caller_lr == 0x01096724ull || caller_lr == 0x01096808ull))) ? 1 : 0;
 
     recheck_app_pool:
@@ -1366,9 +1366,9 @@ ACNH_HOT void hle_game_031fe930(Cpu *c) {
         }
         uint32_t stolen_busy = t14_pool_has_stolen(pool);
         if (queued == 0u && busy == 0u && stolen_busy == 0u) {
-            if (s_deferred_sound_pool == pool) {
-                s_deferred_sound_pool = 0u;
-                s_deferred_sound_job  = 0u;
+            if (__atomic_load_n(&s_deferred_sound_pool, __ATOMIC_ACQUIRE) == pool) {
+                __atomic_store_n(&s_deferred_sound_job, 0u, __ATOMIC_RELAXED);
+                __atomic_store_n(&s_deferred_sound_pool, 0u, __ATOMIC_RELEASE);
             }
             t14_pool_unlock(c, pool, 0x031fe9ecull);
             return;
@@ -1385,11 +1385,11 @@ ACNH_HOT void hle_game_031fe930(Cpu *c) {
             if (non_sound_busy == 0u && has_non_sound == 0 && stolen_busy == 0u) {
                 uint64_t sj = (sound_job != 0ull) ? sound_job : queued_sound_job;
                 if (sj != 0ull) {
-                    s_deferred_sound_pool = pool;
-                    s_deferred_sound_job  = (uint32_t)sj;
-                } else if (s_deferred_sound_pool == pool) {
-                    s_deferred_sound_pool = 0u;
-                    s_deferred_sound_job  = 0u;
+                    __atomic_store_n(&s_deferred_sound_job, (uint32_t)sj, __ATOMIC_RELAXED);
+                    __atomic_store_n(&s_deferred_sound_pool, pool, __ATOMIC_RELEASE);
+                } else if (__atomic_load_n(&s_deferred_sound_pool, __ATOMIC_ACQUIRE) == pool) {
+                    __atomic_store_n(&s_deferred_sound_job, 0u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&s_deferred_sound_pool, 0u, __ATOMIC_RELEASE);
                 }
                 t14_pool_unlock(c, pool, 0x031fe9ecull);
                 return;
@@ -1432,24 +1432,23 @@ ACNH_HOT void hle_game_031fe930(Cpu *c) {
     // Wait on pool's completion sead::Event at pool+0x38 (LightEvent at pool+0x58).
     t14_sead_event_wait(c, (uint64_t)pool + 0x38ull, c->x[30]);
 #ifndef GAME_HOT_HLE_STANDALONE
-    if (s_deferred_sound_pool == pool) {
-        s_deferred_sound_pool = 0u;
-        s_deferred_sound_job  = 0u;
+    if (__atomic_load_n(&s_deferred_sound_pool, __ATOMIC_ACQUIRE) == pool) {
+        __atomic_store_n(&s_deferred_sound_job, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_deferred_sound_pool, 0u, __ATOMIC_RELEASE);
     }
 #endif
 }
 
 void game_hot_hle_t14_sync_deferred_sound(Cpu *c) {
 #ifndef GAME_HOT_HLE_STANDALONE
-    uint32_t pool = s_deferred_sound_pool;
-    uint32_t job  = s_deferred_sound_job;
-    if (!t14_va_in_arena((uint64_t)pool, 0x90ull) || !t14_va_in_arena((uint64_t)job, 0x80ull)) {
-        s_deferred_sound_pool = 0u;
-        s_deferred_sound_job  = 0u;
+    uint32_t pool = __atomic_exchange_n(&s_deferred_sound_pool, 0u, __ATOMIC_ACQ_REL);
+    if (pool == 0u) {
         return;
     }
-    s_deferred_sound_pool = 0u;
-    s_deferred_sound_job  = 0u;
+    uint32_t job = __atomic_exchange_n(&s_deferred_sound_job, 0u, __ATOMIC_ACQ_REL);
+    if (!t14_va_in_arena((uint64_t)pool, 0x90ull) || !t14_va_in_arena((uint64_t)job, 0x80ull)) {
+        return;
+    }
 
     uint64_t saved_x[8];
     for (int i = 0; i < 8; i++) {

@@ -832,6 +832,14 @@ static int crash_append_fmt(int off, int cap, const char *fmt, ...) {
 
 static void __attribute__((noreturn, noinline)) crash_recovery_landing(void) {
     uint64_t now = wiiu_time_ns();
+    // Silence hardware AX ring immediately so crash teardown / OSFatal never plays garbled looping audio.
+    {
+        extern void audio_wiiu_emergency_mute(void) __attribute__((weak));
+        if (audio_wiiu_emergency_mute) {
+            audio_wiiu_emergency_mute();
+        }
+    }
+
     uint64_t up_ms = (g_boot_time_ns && now > g_boot_time_ns)
                    ? ((now - g_boot_time_ns) / 1000000ull) : 0ull;
 
@@ -902,7 +910,27 @@ static void __attribute__((noreturn, noinline)) crash_recovery_landing(void) {
                     g_crash_info.srr0, g_crash_info.core, (uint64_t)g_crash_info.dar);
     acnh_fdr_dump_tail(24);
 
-    // Synchronously flush ring buffer tail + crash dump using dedicated pre-registered FSClient
+    // Synchronously flush ring buffer tail + crash dump using dedicated pre-registered FSClient.
+    // Under ACNH_NO_LOG=1, SD wasn't mounted at boot — mount lazily ONLY on an actual crash so
+    // SD:/acnh_wiiu_crash.log is still written cleanly with zero boot/runtime overhead!
+#ifdef ACNH_NO_LOG
+    if (g_crash_fs_inited && !g_sd_ready) {
+        static FSMountSource __attribute__((aligned(64))) crash_src;
+        static char          __attribute__((aligned(64))) crash_mnt[128];
+        memset(&crash_src, 0, sizeof(crash_src));
+        memset(crash_mnt, 0, sizeof(crash_mnt));
+        if (FSGetMountSource(&g_crash_fs_client, &g_crash_fs_cmd, FS_MOUNT_SOURCE_SD,
+                             &crash_src, FS_ERROR_FLAG_ALL) == FS_STATUS_OK &&
+            FSMount(&g_crash_fs_client, &g_crash_fs_cmd, &crash_src, crash_mnt,
+                    sizeof(crash_mnt), FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+            set_crash_path_from_dir(crash_mnt);
+            g_sd_ready = 1;
+        } else {
+            set_crash_path_from_dir("/vol/external01");
+            g_sd_ready = 1;
+        }
+    }
+#endif
     if (g_crash_fs_inited && g_sd_ready) {
         // Lock-free snapshot of unwritten ring bytes so we never deadlock on g_log_mtx
         uint32_t h = g_ring_head;
@@ -2655,6 +2683,7 @@ void wiiu_mem2_movie_set_h264_reserved(bool reserved) {
     uint32_t v = reserved ? 1u : 0u;
     uint32_t prev = __atomic_exchange_n(&g_mem2_movie_reserved_for_h264, v, __ATOMIC_ACQ_REL);
     if (prev != v) {
+        wiiu_mem2_free_cache_invalidate();
         wiiu_log("[mem2-movie] h264_reserved=%u (slab=%zu KiB, free=%zu KiB)\n",
                  (unsigned)v,
                  wiiu_mem2_movie_total_bytes() >> 10,
