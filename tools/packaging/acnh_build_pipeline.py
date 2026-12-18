@@ -54,7 +54,7 @@ REQUIRED_PYTHON_MODULES: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Frozen ACNH v1.0.0 & Wii U Cafe OS Constants
 # ---------------------------------------------------------------------------
-PIPELINE_VERSION = "w10.3"
+PIPELINE_VERSION = "w10.4"
 CHECKPOINT_SCHEMA_VERSION = 1
 
 EXPECTED_MAIN_SHA256 = "f8d248109ff72999b4600ae3749f8c7397fb960f7ad3ab8dee3018ae9e14e900"
@@ -2849,17 +2849,39 @@ def stage_3_build_shaders(
     jobs: int,
     ckpt: CheckpointStore,
     reporter: ProgressReporter,
+    shader_variants: Path | None = None,
 ) -> None:
     stage = "build_shaders"
     shaders_dir = work_dir / "shaders"
     shaders_dir.mkdir(parents=True, exist_ok=True)
 
-    if ckpt.is_stage_done(stage) and _shaders_valid(shaders_dir):
+    if shader_variants is not None:
+        _require(shader_variants.is_file(), stage, f"Missing --shader-variants manifest: {shader_variants}")
+        variants_path = shader_variants
+        variants_source = f"cli:{shader_variants.name}"
+    elif (kit.data_dir / "shader_variants.txt").is_file():
+        variants_path = kit.data_dir / "shader_variants.txt"
+        variants_source = "kit:data/shader_variants.txt"
+    else:
+        variants_path = shaders_dir / "empty_variants.txt"
+        _atomic_write_text(variants_path, "")
+        variants_source = "empty"
+
+    empty_sha256 = hashlib.sha256(b"").hexdigest()
+    variants_sha256 = sha256_file(variants_path)
+    st = ckpt.stage_state(stage)
+    prev_variants_sha = st.get("variants_sha256") or empty_sha256
+
+    if ckpt.is_stage_done(stage) and _shaders_valid(shaders_dir) and prev_variants_sha == variants_sha256:
         reporter.progress(stage, 62, 4, 4, "Resuming: wiiu_shaders.pak & wiiu_shader_cb1.bin already cached")
         return
 
-    st = ckpt.stage_state(stage)
+    if prev_variants_sha != variants_sha256:
+        reporter.warn(stage, f"Shader variants manifest changed ({variants_source}) -- rebuilding Stage 3 shaders")
+        st["substeps"] = {}
     subs: dict = st.setdefault("substeps", {})
+    st["variants_source"] = variants_source
+    st["variants_sha256"] = variants_sha256
     ckpt.mark_stage_in_progress(stage)
 
     env = kit.base_env(include_devkitpro=False)
@@ -2869,22 +2891,19 @@ def stage_3_build_shaders(
     glslcompiler = kit.native_bin("glslcompiler", required=True)
     assert maxwell_cli_src is not None and glslcompiler is not None
 
-    empty_variants = shaders_dir / "empty_variants.txt"
-    _atomic_write_text(empty_variants, "")
-
     def _blobs_non_empty() -> bool:
         blobs_dir = shaders_dir / "blobs"
         return blobs_dir.is_dir() and any(blobs_dir.iterdir())
 
     # 3.1 extract_and_audit.py
     if not (subs.get("extract_and_audit") and (shaders_dir / "extracted_index.jsonl").is_file() and _blobs_non_empty()):
-        reporter.progress(stage, 46, 1, 4, "Extracting Maxwell shaders from RomFS + ExeFS")
+        reporter.progress(stage, 46, 1, 4, f"Extracting Maxwell shaders from RomFS + ExeFS ({variants_source})")
         run_step_cmd(
             [
                 sys.executable, str(kit.tool_script("shaders/extract_and_audit.py")),
                 "--romfs", str(romfs_dir),
                 "--exefs", str(exefs_dir),
-                "--variants", str(empty_variants),
+                "--variants", str(variants_path),
                 "--cli", str(maxwell_cli_src),
                 "--out", str(shaders_dir),
             ],
@@ -2928,7 +2947,7 @@ def stage_3_build_shaders(
             [
                 sys.executable, str(kit.tool_script("shaders/maxwell_to_latte.py")),
                 "--compiler", str(glslcompiler),
-                "--variants", str(empty_variants),
+                "--variants", str(variants_path),
                 "--romfs", str(romfs_dir),
                 "--build-dir", str(shaders_dir),
                 "--cli", str(maxwell_cli_src),
@@ -2981,6 +3000,8 @@ def stage_3_build_shaders(
         pak_sha256=sha256_file(pak_out),
         cb1_sha256=sha256_file(cb1_out),
         shader_entries=audit_rep.get("total", 0),
+        variants_source=variants_source,
+        variants_sha256=variants_sha256,
     )
 
     # Clean intermediate shader extraction/GLSL caches now that wiiu_shaders.pak is verified
@@ -3589,6 +3610,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional Switch Control NCA icon_*.dat JPEG for clean-room Wii U icon/banner generation",
     )
     ap.add_argument(
+        "--shader-variants",
+        type=Path,
+        default=None,
+        help=(
+            "Optional clean-room shader_variants.txt hash/state manifest; "
+            "defaults to <kit-dir>/data/shader_variants.txt if present or an empty manifest with --extra-bnsh-scope all"
+        ),
+    )
+    ap.add_argument(
         "--work-dir",
         type=Path,
         default=None,
@@ -3715,6 +3745,7 @@ def main(argv: list[str] | None = None) -> int:
         exefs_dir = _resolve_win_short_path(args.exefs_dir.resolve())
         romfs_dir = _resolve_win_short_path(args.romfs_dir.resolve())
         control_icon = _resolve_win_short_path(args.control_icon.resolve()) if args.control_icon else None
+        shader_variants = _resolve_win_short_path(args.shader_variants.resolve()) if args.shader_variants else None
         jobs = max(1, args.jobs) if args.jobs is not None else default_adaptive_jobs()
         if sys.platform == "win32":
             jobs = min(jobs, 60)
@@ -3729,7 +3760,9 @@ def main(argv: list[str] | None = None) -> int:
         stage_0_verify_inputs(kit, exefs_dir, romfs_dir, work_dir, ckpt, reporter)
         stage_1_lift_code(kit, exefs_dir, work_dir, ckpt, reporter)
         stage_2_compile_rpls(kit, work_dir, gcc_jobs, ckpt, reporter)
-        stage_3_build_shaders(kit, exefs_dir, romfs_dir, work_dir, shader_jobs, ckpt, reporter)
+        stage_3_build_shaders(
+            kit, exefs_dir, romfs_dir, work_dir, shader_jobs, ckpt, reporter, shader_variants=shader_variants
+        )
         stage_4_convert_romfs(kit, romfs_dir, work_dir, romfs_jobs, ckpt, reporter)
         summary = stage_5_stage_title(
             kit=kit,
