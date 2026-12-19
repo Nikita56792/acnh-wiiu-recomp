@@ -753,6 +753,15 @@ class KitLayout:
             "hle_symbols_wiiu.txt",
         )
 
+    @property
+    def shader_variants(self) -> Path:
+        return self._first_file(
+            [
+                self.data_dir / "shader_variants.txt",
+            ],
+            "shader_variants.txt",
+        )
+
     def tool_script(self, rel_path: str) -> Path:
         p = self.tools_dir / rel_path
         if not p.is_file():
@@ -770,9 +779,11 @@ class KitLayout:
         return found
 
     def ffmpeg_bin(self) -> Path | None:
+        """Locate ffmpeg, checking kit's bin/ directory FIRST before system PATH."""
         return find_executable_in_dirs("ffmpeg", [self.bin_dir], allow_system_path=True)
 
     def ffprobe_bin(self) -> Path | None:
+        """Locate ffprobe, checking kit's bin/ directory FIRST before system PATH."""
         return find_executable_in_dirs("ffprobe", [self.bin_dir], allow_system_path=True)
 
     def base_env(self, include_devkitpro: bool = False) -> dict[str, str]:
@@ -1311,13 +1322,25 @@ def _extract_acnh_title_crest(romfs_dir: Path | None, texdecode_bin: Path | None
         return None
 
 
-def _extract_opening_beach_frame(opening_movie: Path | None, ffmpeg_bin: Path | None):
+def _extract_opening_beach_frame(
+    opening_movie: Path | None,
+    ffmpeg_bin: Path | None,
+    *,
+    require: bool = False,
+):
     """Extract the clean full-bleed 1920x1080 tropical beach & sky frame at t=58.0s from OpeningMovie.webm."""
+    if not opening_movie or not opening_movie.is_file():
+        return None
+    if not ffmpeg_bin:
+        if require:
+            raise PipelineError(
+                "stage_title",
+                f"Missing required ffmpeg binary to extract beach splash frame from {opening_movie}",
+            )
+        return None
     try:
         from PIL import Image
 
-        if not ffmpeg_bin or not opening_movie or not opening_movie.is_file():
-            return None
         with tempfile.TemporaryDirectory(prefix="acnh-splash-frame-", **_TMPDIR_KWARGS) as td:
             frame_p = Path(td) / "beach_t58.png"
             proc = subprocess.run(
@@ -1339,7 +1362,22 @@ def _extract_opening_beach_frame(opening_movie: Path | None, ffmpeg_bin: Path | 
             if proc.returncode == 0 and frame_p.is_file() and frame_p.stat().st_size > 10000:
                 with Image.open(frame_p) as im:
                     return im.convert("RGBA").copy()
-    except Exception:
+            if require:
+                err_tail = (proc.stderr or proc.stdout or "").strip()
+                sz = frame_p.stat().st_size if frame_p.is_file() else 0
+                raise PipelineError(
+                    "stage_title",
+                    f"ffmpeg failed to extract beach splash frame at t=58.0s from {opening_movie} "
+                    f"(exit={proc.returncode}, output_bytes={sz}): {err_tail}",
+                )
+    except PipelineError:
+        raise
+    except Exception as exc:
+        if require:
+            raise PipelineError(
+                "stage_title",
+                f"Failed to extract beach splash frame from {opening_movie}: {exc}",
+            ) from exc
         return None
     return None
 
@@ -1859,42 +1897,65 @@ def build_cleanroom_boot_movie(
     out_path: Path,
     opening_movie: Path | None,
     ffmpeg_bin: Path | None,
+    *,
+    require_opening: bool = False,
 ) -> None:
     """Generate clean-room bootMovie.h264 from user's OpeningMovie.webm or minimal clean fallback."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mov = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
 
-    if ffmpeg_bin and opening_movie and opening_movie.is_file():
-        try:
-            _unlink_with_retry(tmp_mov)
-            proc = subprocess.run(
-                [
-                    str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(opening_movie),
-                    "-t", "3.0", "-an",
-                    "-vf", "scale=1280:720:flags=lanczos", "-r", "30",
-                    "-c:v", "libx264", "-profile:v", "main", "-level:v", "4.0",
-                    "-pix_fmt", "yuv420p", "-bf", "0", "-g", "30",
-                    "-b:v", "2500k", "-maxrate", "4000k", "-bufsize", "4000k",
-                    "-x264-params", "repeat-headers=1:aud=1:annexb=1",
-                    "-bsf:v", "h264_mp4toannexb", "-f", "h264",
-                    str(tmp_mov),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                creationflags=_SUBPROCESS_FLAGS,
-            )
-            if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 1000):
-                retry_win_io(os.replace, tmp_mov, out_path)
-                return
-        except Exception:
-            pass
-        finally:
-            _unlink_with_retry(tmp_mov)
+    if opening_movie and opening_movie.is_file():
+        if not ffmpeg_bin:
+            if require_opening:
+                raise PipelineError(
+                    "stage_title",
+                    f"Missing required ffmpeg binary to build bootMovie.h264 from {opening_movie}",
+                )
+        else:
+            try:
+                _unlink_with_retry(tmp_mov)
+                proc = subprocess.run(
+                    [
+                        str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(opening_movie),
+                        "-t", "3.0", "-an",
+                        "-vf", "scale=1280:720:flags=lanczos", "-r", "30",
+                        "-c:v", "libx264", "-profile:v", "main", "-level:v", "4.0",
+                        "-pix_fmt", "yuv420p", "-bf", "0", "-g", "30",
+                        "-b:v", "2500k", "-maxrate", "4000k", "-bufsize", "4000k",
+                        "-x264-params", "repeat-headers=1:aud=1:annexb=1",
+                        "-bsf:v", "h264_mp4toannexb", "-f", "h264",
+                        str(tmp_mov),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    creationflags=_SUBPROCESS_FLAGS,
+                )
+                if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 1000):
+                    retry_win_io(os.replace, tmp_mov, out_path)
+                    return
+                if require_opening:
+                    err_tail = (proc.stderr or proc.stdout or "").strip()
+                    sz = tmp_mov.stat().st_size if tmp_mov.is_file() else 0
+                    raise PipelineError(
+                        "stage_title",
+                        f"ffmpeg failed to encode bootMovie.h264 from {opening_movie} "
+                        f"(exit={proc.returncode}, output_bytes={sz}): {err_tail}",
+                    )
+            except PipelineError:
+                raise
+            except Exception as exc:
+                if require_opening:
+                    raise PipelineError(
+                        "stage_title",
+                        f"Failed to encode bootMovie.h264 from {opening_movie}: {exc}",
+                    ) from exc
+            finally:
+                _unlink_with_retry(tmp_mov)
 
     if ffmpeg_bin:
         try:
@@ -1924,7 +1985,7 @@ def build_cleanroom_boot_movie(
         finally:
             _unlink_with_retry(tmp_mov)
 
-    # Pure-Python clean-room Annex-B H.264 IDR fallback (works with zero ffmpeg!)
+    # Pure-Python clean-room Annex-B H.264 IDR fallback (used only when OpeningMovie.webm is absent)
     _atomic_write_bytes(out_path, synthesize_minimal_h264_annexb())
 
 
@@ -1936,13 +1997,23 @@ def generate_cleanroom_meta_binaries(
     romfs_dir: Path | None = None,
     texdecode_bin: Path | None = None,
     reporter: ProgressReporter | None = None,
-) -> None:
-    """Generate all 6 clean-room Wii U meta binaries with total fault isolation."""
+) -> dict[str, bool]:
+    """Generate all 6 clean-room Wii U meta binaries (requiring ffmpeg when OpeningMovie.webm exists)."""
     meta_cache_dir.mkdir(parents=True, exist_ok=True)
+    has_opening_movie = bool(opening_movie is not None and opening_movie.is_file())
 
     def _warn(msg: str) -> None:
         if reporter is not None:
             reporter.warn("stage_title", msg)
+
+    if has_opening_movie:
+        if ffmpeg_bin is None:
+            raise PipelineError(
+                "stage_title",
+                f"Missing required ffmpeg binary for meta beach splash & bootMovie.h264 "
+                f"(OpeningMovie.webm exists at {opening_movie})",
+            )
+        _verify_posix_executable(ffmpeg_bin, "stage_title", "ffmpeg")
 
     icon_src = None
     has_control_icon = False
@@ -1970,10 +2041,13 @@ def generate_cleanroom_meta_binaries(
         resampling = None
 
     beach_frame = None
-    try:
-        beach_frame = _extract_opening_beach_frame(opening_movie, ffmpeg_bin)
-    except Exception as exc:
-        _warn(f"OpeningMovie splash frame extraction failed, continuing with fallback: {exc}")
+    if has_opening_movie:
+        beach_frame = _extract_opening_beach_frame(opening_movie, ffmpeg_bin, require=True)
+    else:
+        try:
+            beach_frame = _extract_opening_beach_frame(opening_movie, ffmpeg_bin, require=False)
+        except Exception as exc:
+            _warn(f"OpeningMovie splash frame extraction failed, continuing with fallback: {exc}")
 
     title_crest = None
     try:
@@ -2052,12 +2126,31 @@ def generate_cleanroom_meta_binaries(
         _warn(f"bootSound.btsnd generation failed ({exc}); writing procedural chime fallback")
         build_cleanroom_boot_sound(meta_cache_dir / "bootSound.btsnd", None, None, romfs_dir=None)
 
-    # 6. bootMovie.h264 (fault-isolated internally with pure-Python Annex-B IDR fallback)
-    try:
-        build_cleanroom_boot_movie(meta_cache_dir / "bootMovie.h264", opening_movie, ffmpeg_bin)
-    except Exception as exc:
-        _warn(f"bootMovie.h264 generation failed ({exc}); writing pure-Python Annex-B IDR fallback")
-        _atomic_write_bytes(meta_cache_dir / "bootMovie.h264", synthesize_minimal_h264_annexb())
+    # 6. bootMovie.h264 (REQUIRED via ffmpeg when OpeningMovie.webm exists; safe fallback only if absent)
+    if has_opening_movie:
+        build_cleanroom_boot_movie(
+            meta_cache_dir / "bootMovie.h264",
+            opening_movie,
+            ffmpeg_bin,
+            require_opening=True,
+        )
+    else:
+        try:
+            build_cleanroom_boot_movie(
+                meta_cache_dir / "bootMovie.h264",
+                opening_movie,
+                ffmpeg_bin,
+                require_opening=False,
+            )
+        except Exception as exc:
+            _warn(f"bootMovie.h264 generation failed ({exc}); writing pure-Python Annex-B IDR fallback")
+            _atomic_write_bytes(meta_cache_dir / "bootMovie.h264", synthesize_minimal_h264_annexb())
+
+    return {
+        "ffmpeg_present": bool(ffmpeg_bin is not None),
+        "beach_frame_used": bool(beach_frame is not None),
+        "boot_movie_from_opening": has_opening_movie,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2401,6 +2494,8 @@ def stage_0_verify_inputs(
     work_dir: Path,
     ckpt: CheckpointStore,
     reporter: ProgressReporter,
+    shader_variants: Path | None = None,
+    allow_empty_variants: bool = False,
 ) -> None:
     stage = "verify_inputs"
     reporter.progress(stage, 0, 0, 4, "Verifying Python modules, Switch v1.0.0 ExeFS, RomFS, and build kit")
@@ -2472,6 +2567,21 @@ def stage_0_verify_inputs(
         _ = kit.hot_main_addrs
         _ = kit.sdk_reachable_addrs
         _ = kit.hle_symbols
+        if shader_variants is not None:
+            _require(
+                shader_variants.is_file() and shader_variants.stat().st_size > 0,
+                stage,
+                f"Missing or empty --shader-variants manifest: {shader_variants}",
+            )
+        elif not allow_empty_variants:
+            kit_variants = kit.data_dir / "shader_variants.txt"
+            _require(
+                kit_variants.is_file() and kit_variants.stat().st_size > 0,
+                stage,
+                f"Missing required shader variants manifest: {kit_variants}. "
+                "Provide a full v1.5.0+ builder kit containing data/shader_variants.txt, "
+                "pass --shader-variants <path>, or pass --allow-empty-variants for dev/partial builds.",
+            )
         for rel_script in (
             "recomp/gen.py",
             "recomp/rpl_pack.py",
@@ -2503,6 +2613,19 @@ def stage_0_verify_inputs(
     ):
         assert bin_p is not None
         _verify_posix_executable(bin_p, stage, label)
+
+    if (romfs_dir / "Movie" / "OpeningMovie.webm").is_file():
+        ffmpeg_p = kit.ffmpeg_bin()
+        ffprobe_p = kit.ffprobe_bin()
+        if ffmpeg_p is None or ffprobe_p is None:
+            missing_ff = [n for n, p in (("ffmpeg", ffmpeg_p), ("ffprobe", ffprobe_p)) if p is None]
+            raise PipelineError(
+                stage,
+                f"Missing required movie transcoding binary(ies): {', '.join(missing_ff)} "
+                f"(checked {kit.bin_dir} and system PATH; required because RomFS contains Movie/OpeningMovie.webm)",
+            )
+        _verify_posix_executable(ffmpeg_p, stage, "ffmpeg")
+        _verify_posix_executable(ffprobe_p, stage, "ffprobe")
 
     if kit.devkitpro_dir is None:
         raise PipelineError(
@@ -2850,22 +2973,44 @@ def stage_3_build_shaders(
     ckpt: CheckpointStore,
     reporter: ProgressReporter,
     shader_variants: Path | None = None,
+    allow_empty_variants: bool = False,
 ) -> None:
     stage = "build_shaders"
     shaders_dir = work_dir / "shaders"
     shaders_dir.mkdir(parents=True, exist_ok=True)
 
+    kit_variants = kit.data_dir / "shader_variants.txt"
     if shader_variants is not None:
-        _require(shader_variants.is_file(), stage, f"Missing --shader-variants manifest: {shader_variants}")
+        _require(
+            shader_variants.is_file() and shader_variants.stat().st_size > 0,
+            stage,
+            f"Missing or empty --shader-variants manifest: {shader_variants}",
+        )
         variants_path = shader_variants
         variants_source = f"cli:{shader_variants.name}"
-    elif (kit.data_dir / "shader_variants.txt").is_file():
-        variants_path = kit.data_dir / "shader_variants.txt"
+    elif kit_variants.is_file():
+        _require(
+            kit_variants.stat().st_size > 0,
+            stage,
+            f"Kit shader variants manifest is empty (0 bytes): {kit_variants}",
+        )
+        variants_path = kit_variants
         variants_source = "kit:data/shader_variants.txt"
-    else:
+    elif allow_empty_variants:
         variants_path = shaders_dir / "empty_variants.txt"
         _atomic_write_text(variants_path, "")
-        variants_source = "empty"
+        variants_source = "empty(--allow-empty-variants)"
+        reporter.warn(
+            stage,
+            f"Missing {kit_variants}; proceeding with empty shader_variants manifest due to --allow-empty-variants",
+        )
+    else:
+        raise PipelineError(
+            stage,
+            f"Missing required shader variants manifest: {kit_variants}. "
+            "Provide a full v1.5.0+ builder kit containing data/shader_variants.txt, "
+            "pass --shader-variants <path>, or pass --allow-empty-variants for dev/partial builds.",
+        )
 
     empty_sha256 = hashlib.sha256(b"").hexdigest()
     variants_sha256 = sha256_file(variants_path)
@@ -3071,15 +3216,34 @@ def stage_4_convert_romfs(
     romfs_wiiu_dir = work_dir / "romfs_wiiu"
     romfs_pak_raw_dir = work_dir / "romfs_pak_raw"
     scratch_dir = work_dir / "scratch"
+    opening_webm = romfs_dir / "Movie" / "OpeningMovie.webm"
 
-    if ckpt.is_stage_done(stage) and _romfs_pak_valid(romfs_pak_dir):
+    st = ckpt.stage_state(stage)
+    if (
+        ckpt.is_stage_done(stage)
+        and _romfs_pak_valid(romfs_pak_dir)
+        and (not opening_webm.is_file() or st.get("movie_transcoded") is True)
+    ):
         reporter.progress(stage, 95, 7, 7, "Resuming: repacked WRFX v2 romfs_pak/ already cached")
         return
 
-    st = ckpt.stage_state(stage)
     subs: dict = st.setdefault("substeps", {})
     ckpt.mark_stage_in_progress(stage)
     scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    # Invalidate older pre-1.5.0 checkpoints that skipped OpeningMovie.webm transcoding
+    if opening_webm.is_file() and st.get("movie_transcoded") is not True and subs.get("convert_movie"):
+        reporter.warn(
+            stage,
+            "Previous Stage 4 checkpoint lacked OpeningMovie transcode -- re-running Stage 4 with ffmpeg",
+        )
+        if romfs_wiiu_dir.is_dir():
+            subs["convert_movie"] = False
+            subs["build_romfs_index"] = False
+            subs["repack_fast_romfs"] = False
+        else:
+            subs.clear()
+        ckpt.save()
 
     # If resuming mid-Stage-4 and romfs_wiiu was removed before build_romfs_index finished, reset early substeps
     if not subs.get("build_romfs_index") and subs.get("convert_romfs") and not romfs_wiiu_dir.is_dir():
@@ -3127,36 +3291,70 @@ def stage_4_convert_romfs(
         ckpt.save()
     reporter.progress(stage, 80, 1, 7, "Converted RomFS textures & WLZ4 archives")
 
-    # 4.2 convert_movie.py (gracefully handles missing ffmpeg/ffprobe or uses kit's binaries)
-    if not subs.get("convert_movie"):
-        opening_webm = romfs_dir / "Movie" / "OpeningMovie.webm"
-        ffmpeg_bin = kit.ffmpeg_bin()
-        ffprobe_bin = kit.ffprobe_bin()
-        if opening_webm.is_file() and ffmpeg_bin is not None and ffprobe_bin is not None:
+    # 4.2 convert_movie.py (REQUIRED whenever OpeningMovie.webm exists for 100% parity)
+    movie_dir = romfs_wiiu_dir / "Movie"
+    movie_outputs = (
+        movie_dir / "OpeningMovie.h264",
+        movie_dir / "OpeningMovie.s16be.pcm",
+        movie_dir / "OpeningMovie.json",
+    )
+    movie_outputs_ok = all(p.is_file() and p.stat().st_size > 0 for p in movie_outputs)
+    need_convert_movie = not subs.get("convert_movie")
+    if opening_webm.is_file():
+        if st.get("movie_transcoded") is not True:
+            need_convert_movie = True
+        elif not subs.get("build_romfs_index") and not movie_outputs_ok:
+            need_convert_movie = True
+
+    if need_convert_movie:
+        if opening_webm.is_file():
+            ffmpeg_bin = kit.ffmpeg_bin()
+            ffprobe_bin = kit.ffprobe_bin()
+            if ffmpeg_bin is None or ffprobe_bin is None:
+                missing_ff = [n for n, p in (("ffmpeg", ffmpeg_bin), ("ffprobe", ffprobe_bin)) if p is None]
+                raise PipelineError(
+                    stage,
+                    f"Missing required movie transcoding tool(s): {', '.join(missing_ff)} "
+                    f"(checked {kit.bin_dir} and system PATH). "
+                    "OpeningMovie.webm is present in RomFS, so ffmpeg and ffprobe are required "
+                    "to produce OpeningMovie.h264, OpeningMovie.s16be.pcm, and OpeningMovie.json.",
+                )
+            _verify_posix_executable(ffmpeg_bin, stage, "ffmpeg")
+            _verify_posix_executable(ffprobe_bin, stage, "ffprobe")
+
             reporter.progress(stage, 80, 2, 7, "Transcoding OpeningMovie.webm -> Wii U H.264 + s16be PCM")
             movie_env = env.copy()
-            movie_bins = [str(ffmpeg_bin.parent), str(ffprobe_bin.parent)]
-            movie_env["PATH"] = os.pathsep.join(movie_bins + [movie_env.get("PATH", "")])
-            try:
-                run_step_cmd(
-                    [
-                        sys.executable, str(kit.tool_script("assets/convert_movie.py")),
-                        "--input", str(opening_webm),
-                        "--out-dir", str(romfs_wiiu_dir / "Movie"),
-                    ],
+            movie_bins: list[str] = []
+            for d in (str(ffmpeg_bin.parent), str(ffprobe_bin.parent)):
+                if d not in movie_bins:
+                    movie_bins.append(d)
+            old_path = movie_env.get("PATH", "")
+            movie_env["PATH"] = os.pathsep.join(movie_bins + ([old_path] if old_path else []))
+            run_step_cmd(
+                [
+                    sys.executable, str(kit.tool_script("assets/convert_movie.py")),
+                    "--input", str(opening_webm),
+                    "--out-dir", str(movie_dir),
+                ],
+                stage,
+                "convert_movie.py",
+                movie_env,
+                reporter,
+                log_path=log_path,
+            )
+            for out_p in movie_outputs:
+                _require(
+                    out_p.is_file() and out_p.stat().st_size > 0,
                     stage,
-                    "convert_movie.py",
-                    movie_env,
-                    reporter,
-                    log_path=log_path,
+                    f"convert_movie.py completed but required movie output is missing or empty: {out_p}",
                 )
-            except PipelineError as exc:
-                reporter.warn(stage, f"Movie transcode skipped (ffmpeg error): {exc}")
+            st["movie_transcoded"] = True
         else:
             reporter.warn(
                 stage,
-                "Skipping OpeningMovie.webm transcode (ffmpeg/ffprobe or OpeningMovie.webm unavailable)",
+                f"OpeningMovie.webm not present in {romfs_dir / 'Movie'}; skipping movie transcode",
             )
+            st["movie_transcoded"] = False
         subs["convert_movie"] = True
         ckpt.save()
     reporter.progress(stage, 82, 2, 7, "Opening movie step complete")
@@ -3298,7 +3496,12 @@ def stage_4_convert_romfs(
     # Read final pak count & mark Stage 4 complete BEFORE cleaning intermediates
     with (romfs_pak_dir / "romfs_index.bin").open("rb") as f:
         _, _, w_nfiles, _, _, _, w_npaks, _ = struct.unpack_from(">4sIIQQQIQ", f.read(48), 0)
-    ckpt.mark_stage_done(stage, nfiles=w_nfiles, npaks=w_npaks)
+    ckpt.mark_stage_done(
+        stage,
+        nfiles=w_nfiles,
+        npaks=w_npaks,
+        movie_transcoded=bool(st.get("movie_transcoded")),
+    )
 
     # Clean up ~7 GB of intermediates (romfs_wiiu/, romfs_pak_raw/, scratch/)
     reporter.progress(stage, 94, 7, 7, "Cleaning intermediate romfs_wiiu/ & romfs_pak_raw/ (~7 GB reclaimed)")
@@ -3378,6 +3581,11 @@ def stage_5_stage_title(
             reporter.warn(stage, f"Could not read control icon {icon_p} ({exc}); falling back to procedural art")
         return None, "procedural"
 
+    opening_webm = (romfs_dir / "Movie" / "OpeningMovie.webm") if romfs_dir else None
+    has_opening_webm = bool(opening_webm is not None and opening_webm.is_file())
+    ffmpeg_bin = kit.ffmpeg_bin()
+    ffmpeg_present = ffmpeg_bin is not None
+
     if runtime_only:
         reporter.progress(stage, 15, 1, 4, "Validating cached work-dir rpls/, shaders/, romfs_pak/ & meta/")
         if control_icon is not None:
@@ -3386,15 +3594,18 @@ def stage_5_stage_title(
                 not _cached_meta_valid(meta_cache_dir)
                 or st.get("control_icon_sha256") != icon_sha
                 or st.get("meta_art_version") != META_ART_VERSION
+                or (
+                    has_opening_webm
+                    and (st.get("ffmpeg_present") != ffmpeg_present or st.get("beach_frame_used") is not True)
+                )
             )
             if need_meta:
                 reporter.progress(stage, 20, 1, 4, "Regenerating clean-room Wii U meta artwork with updated icon")
-                opening_webm = (romfs_dir / "Movie" / "OpeningMovie.webm") if romfs_dir else None
-                generate_cleanroom_meta_binaries(
+                meta_info = generate_cleanroom_meta_binaries(
                     meta_cache_dir=meta_cache_dir,
                     control_icon=eff_icon,
                     opening_movie=opening_webm,
-                    ffmpeg_bin=kit.ffmpeg_bin(),
+                    ffmpeg_bin=ffmpeg_bin,
                     romfs_dir=romfs_dir,
                     texdecode_bin=texdecode_bin,
                     reporter=reporter,
@@ -3402,46 +3613,58 @@ def stage_5_stage_title(
                 validate_meta_binaries(meta_cache_dir, stage=stage)
                 st["control_icon_sha256"] = icon_sha
                 st["meta_art_version"] = META_ART_VERSION
+                st["ffmpeg_present"] = meta_info["ffmpeg_present"]
+                st["beach_frame_used"] = meta_info["beach_frame_used"]
+                st["boot_movie_from_opening"] = meta_info["boot_movie_from_opening"]
                 st["meta_cached"] = True
                 ckpt.save()
-        elif not _cached_meta_valid(meta_cache_dir):
-            if _cached_meta_valid(existing_out_meta):
-                reporter.info(stage, f"Restoring verified meta/ cache from {existing_out_meta}")
-                meta_cache_dir.mkdir(parents=True, exist_ok=True)
-                for name in REQUIRED_META_BINARIES:
-                    stage_file(existing_out_meta / name, meta_cache_dir / name)
-            else:
-                reporter.progress(stage, 20, 1, 4, "Regenerating missing clean-room Wii U meta binaries")
-                opening_webm = (romfs_dir / "Movie" / "OpeningMovie.webm") if romfs_dir else None
-                generate_cleanroom_meta_binaries(
-                    meta_cache_dir=meta_cache_dir,
-                    control_icon=None,
-                    opening_movie=opening_webm,
-                    ffmpeg_bin=kit.ffmpeg_bin(),
-                    romfs_dir=romfs_dir,
-                    texdecode_bin=texdecode_bin,
-                    reporter=reporter,
-                )
-                validate_meta_binaries(meta_cache_dir, stage=stage)
-                st["control_icon_sha256"] = "procedural"
-                st["meta_art_version"] = META_ART_VERSION
-                st["meta_cached"] = True
-                ckpt.save()
+        else:
+            needs_opening_upgrade = (
+                has_opening_webm
+                and st.get("control_icon_sha256") in (None, "procedural")
+                and (st.get("ffmpeg_present") != ffmpeg_present or st.get("beach_frame_used") is not True)
+            )
+            if not _cached_meta_valid(meta_cache_dir) or needs_opening_upgrade:
+                if not needs_opening_upgrade and _cached_meta_valid(existing_out_meta):
+                    reporter.info(stage, f"Restoring verified meta/ cache from {existing_out_meta}")
+                    meta_cache_dir.mkdir(parents=True, exist_ok=True)
+                    for name in REQUIRED_META_BINARIES:
+                        stage_file(existing_out_meta / name, meta_cache_dir / name)
+                else:
+                    reporter.progress(stage, 20, 1, 4, "Regenerating clean-room Wii U meta binaries")
+                    meta_info = generate_cleanroom_meta_binaries(
+                        meta_cache_dir=meta_cache_dir,
+                        control_icon=None,
+                        opening_movie=opening_webm,
+                        ffmpeg_bin=ffmpeg_bin,
+                        romfs_dir=romfs_dir,
+                        texdecode_bin=texdecode_bin,
+                        reporter=reporter,
+                    )
+                    validate_meta_binaries(meta_cache_dir, stage=stage)
+                    st["control_icon_sha256"] = "procedural"
+                    st["meta_art_version"] = META_ART_VERSION
+                    st["ffmpeg_present"] = meta_info["ffmpeg_present"]
+                    st["beach_frame_used"] = meta_info["beach_frame_used"]
+                    st["boot_movie_from_opening"] = meta_info["boot_movie_from_opening"]
+                    st["meta_cached"] = True
+                    ckpt.save()
     else:
         eff_icon, icon_sha = _safe_control_icon_sha(control_icon)
         need_meta = (
             not _cached_meta_valid(meta_cache_dir)
             or st.get("control_icon_sha256") != icon_sha
             or st.get("meta_art_version") != META_ART_VERSION
+            or st.get("ffmpeg_present") != ffmpeg_present
+            or (has_opening_webm and st.get("beach_frame_used") is not True)
         )
         if need_meta:
             reporter.progress(stage, pct_base, 1, 4, "Generating authentic clean-room Wii U meta artwork, bootSound & bootMovie")
-            opening_webm = (romfs_dir / "Movie" / "OpeningMovie.webm") if romfs_dir else None
-            generate_cleanroom_meta_binaries(
+            meta_info = generate_cleanroom_meta_binaries(
                 meta_cache_dir=meta_cache_dir,
                 control_icon=eff_icon,
                 opening_movie=opening_webm,
-                ffmpeg_bin=kit.ffmpeg_bin(),
+                ffmpeg_bin=ffmpeg_bin,
                 romfs_dir=romfs_dir,
                 texdecode_bin=texdecode_bin,
                 reporter=reporter,
@@ -3449,6 +3672,9 @@ def stage_5_stage_title(
             validate_meta_binaries(meta_cache_dir, stage=stage)
             st["control_icon_sha256"] = icon_sha
             st["meta_art_version"] = META_ART_VERSION
+            st["ffmpeg_present"] = meta_info["ffmpeg_present"]
+            st["beach_frame_used"] = meta_info["beach_frame_used"]
+            st["boot_movie_from_opening"] = meta_info["boot_movie_from_opening"]
             st["meta_cached"] = True
             ckpt.save()
 
@@ -3614,8 +3840,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Optional clean-room shader_variants.txt hash/state manifest; "
-            "defaults to <kit-dir>/data/shader_variants.txt if present or an empty manifest with --extra-bnsh-scope all"
+            "Override path to clean-room shader_variants.txt hash/state manifest; "
+            "defaults to required <kit-dir>/data/shader_variants.txt"
+        ),
+    )
+    ap.add_argument(
+        "--allow-empty-variants",
+        action="store_true",
+        help=(
+            "Explicitly permit falling back to an empty shader_variants manifest if "
+            "<kit-dir>/data/shader_variants.txt is missing (dev/partial builds only)"
         ),
     )
     ap.add_argument(
@@ -3757,11 +3991,28 @@ def main(argv: list[str] | None = None) -> int:
             f"RAM avail={usable_gb:.1f}/{detect_total_ram_gb():.1f} GiB, CPUs={os.cpu_count()})",
         )
 
-        stage_0_verify_inputs(kit, exefs_dir, romfs_dir, work_dir, ckpt, reporter)
+        stage_0_verify_inputs(
+            kit,
+            exefs_dir,
+            romfs_dir,
+            work_dir,
+            ckpt,
+            reporter,
+            shader_variants=shader_variants,
+            allow_empty_variants=args.allow_empty_variants,
+        )
         stage_1_lift_code(kit, exefs_dir, work_dir, ckpt, reporter)
         stage_2_compile_rpls(kit, work_dir, gcc_jobs, ckpt, reporter)
         stage_3_build_shaders(
-            kit, exefs_dir, romfs_dir, work_dir, shader_jobs, ckpt, reporter, shader_variants=shader_variants
+            kit,
+            exefs_dir,
+            romfs_dir,
+            work_dir,
+            shader_jobs,
+            ckpt,
+            reporter,
+            shader_variants=shader_variants,
+            allow_empty_variants=args.allow_empty_variants,
         )
         stage_4_convert_romfs(kit, romfs_dir, work_dir, romfs_jobs, ckpt, reporter)
         summary = stage_5_stage_title(

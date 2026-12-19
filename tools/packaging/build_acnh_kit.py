@@ -20,9 +20,9 @@ game assets, encryption keys, or personal developer paths:
                     optimize_romfs_ram.py, downscale_wiiu_textures.py,
                     build_romfs_index.py, repack_fast_romfs.py}
     - tools/packaging/acnh_build_pipeline.py
-    - data/{hot_main_addrs.txt, sdk_reachable_addrs.txt} (validated hex-only address lists)
+    - data/{hot_main_addrs.txt, sdk_reachable_addrs.txt, shader_variants.txt} (validated clean-room address & shader variant lists)
     - runtime_pack/ (byte-identical copy of Artifact A)
-    - bin/{texdecode_cli, bars_ima_baker, maxwell_cli, glslcompiler} (+ optional ffmpeg/ffprobe)
+    - bin/{texdecode_cli, bars_ima_baker, maxwell_cli, glslcompiler, ffmpeg, ffprobe}
     - devkitpro/ (optional --include-devkitpro: minimal relocatable devkitPPC C + WUT tools)
     - python/ (optional --python-standalone / --pip-wheels)
     - kit_info.json (kitVersion, os, arch, runtimeVersion, SHA-256 table)
@@ -64,7 +64,7 @@ PROJECT_ROOT = SCRIPT_DIR.parents[1]
 EXPECTED_TITLE_ID = "0005000021AC0001"
 EXPECTED_PRODUCT_CODE = "WUP-P-ACNH"
 MANIFEST_SCHEMA_VERSION = 1
-DEFAULT_KIT_VERSION = "1.4.1"
+DEFAULT_KIT_VERSION = "1.5.0"
 DEFAULT_MACOS_MAX_MINOS = "12.0"
 DEFAULT_LINUX_MAX_GLIBC = "2.36"
 DEFAULT_MIRROR_BASE_URL = "https://dl.parhelio.ru/releases"
@@ -126,6 +126,9 @@ KIT_DATA_ADDR_FILES: tuple[str, ...] = (
     "hot_main_addrs.txt",
     "sdk_reachable_addrs.txt",
 )
+
+KIT_SHADER_VARIANTS_FILE = "shader_variants.txt"
+MIN_SHADER_VARIANTS_COUNT = 100
 
 # Exact minimal devkitPro tools required by tools/recomp/rpl_pack.py.
 DEVKITPRO_TOOLS_BIN: tuple[str, ...] = (
@@ -306,6 +309,7 @@ PERSONAL_BINARY_NEEDLES: tuple[bytes, ...] = (
 )
 
 HEX_ADDR_LINE_RE = re.compile(r"^\s*0[xX][0-9a-fA-F]{4,16}\s*(?:#.*)?$")
+SHADER_VARIANT_LINE_RE = re.compile(r"^[GC](?:\s+[a-zA-Z]+=[0-9a-fA-F,:/]*)+$")
 PERSONAL_STRING_RE = re.compile(
     r"(?:/Users/[A-Za-z0-9._-]+/|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+[\\/]|"
     + re.escape(_PERSONAL_USER)
@@ -558,6 +562,42 @@ def validate_address_list_file(path: Path) -> int:
     return addr_count
 
 
+def _validate_shader_variants_bytes(raw: bytes, label: str) -> int:
+    """Validate clean-room shader_variants.txt raw bytes and return variant count."""
+    if b"\x00" in raw:
+        raise CleanRoomAuditError(f"Shader variants file contains NUL bytes (binary content): {label}")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise CleanRoomAuditError(f"Shader variants file is not pure ASCII: {label} ({exc})") from exc
+
+    variant_count = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if PERSONAL_STRING_RE.search(line):
+            raise CleanRoomAuditError(f"Shader variants file contains personal string at {label}:{lineno}")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not SHADER_VARIANT_LINE_RE.match(stripped):
+            raise CleanRoomAuditError(
+                f"Invalid shader variant line in {label}:{lineno}: {line[:80]!r}"
+            )
+        variant_count += 1
+
+    if variant_count < MIN_SHADER_VARIANTS_COUNT:
+        raise CleanRoomAuditError(
+            f"Shader variants file has too few entries ({variant_count} < {MIN_SHADER_VARIANTS_COUNT}): {label}"
+        )
+    return variant_count
+
+
+def validate_shader_variants_file(path: Path) -> int:
+    """Validate that shader_variants.txt is pure ASCII, clean-room, and strictly matches variant syntax."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Shader variants file not found: {path}")
+    return _validate_shader_variants_bytes(path.read_bytes(), str(path))
+
+
 def validate_template_xmls(templates_dir: Path) -> str:
     """Verify templates/{app.xml, cos.xml, meta.xml} are valid XML with expected Title ID."""
     found_title_id = ""
@@ -660,14 +700,7 @@ _MACOS_DYLIB_LOAD_CMDS: frozenset[str] = frozenset({
 })
 
 
-def _is_macho_file(path: Path) -> bool:
-    if not path.is_file() or path.is_symlink():
-        return False
-    try:
-        with path.open("rb") as f:
-            hdr = f.read(8)
-    except OSError:
-        return False
+def _is_macho_bytes(hdr: bytes) -> bool:
     if len(hdr) < 4:
         return False
     magic = hdr[:4]
@@ -682,6 +715,129 @@ def _is_macho_file(path: Path) -> bool:
             nfat = struct.unpack_from("<I", hdr, 4)[0]
             return 1 <= nfat <= 16
     return False
+
+
+def _is_macho_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(8)
+    except OSError:
+        return False
+    return _is_macho_bytes(hdr)
+
+
+def _decode_macho_packed_version(packed: int) -> tuple[int, ...]:
+    major = (packed >> 16) & 0xFFFF
+    minor = (packed >> 8) & 0xFF
+    patch = packed & 0xFF
+    return (major, minor, patch) if patch else (major, minor)
+
+
+def _macos_parse_macho_bytes(data: bytes) -> dict[str, object]:
+    """Pure-Python Mach-O load-command parser (thin 32/64-bit & fat/universal).
+
+    Extracts install_id, dylib deps, LC_RPATHs, and LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX minos
+    identically across macOS, Linux, and Windows hosts without external tools.
+    """
+    install_id: str | None = None
+    deps: list[str] = []
+    rpaths: list[str] = []
+    minos_versions: list[tuple[int, ...]] = []
+
+    def _parse_slice(buf: bytes) -> None:
+        nonlocal install_id
+        n = len(buf)
+        if n < 28:
+            return
+        magic = buf[:4]
+        if magic == b"\xcf\xfa\xed\xfe":  # MH_MAGIC_64 (LE)
+            endian, hdr_sz = "<", 32
+        elif magic == b"\xfe\xed\xfa\xcf":  # MH_CIGAM_64 (BE)
+            endian, hdr_sz = ">", 32
+        elif magic == b"\xce\xfa\xed\xfe":  # MH_MAGIC (LE)
+            endian, hdr_sz = "<", 28
+        elif magic == b"\xfe\xed\xfa\xce":  # MH_CIGAM (BE)
+            endian, hdr_sz = ">", 28
+        else:
+            return
+        if n < hdr_sz:
+            return
+
+        ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", buf, 16)
+        off = hdr_sz
+        end_cmds = min(n, hdr_sz + sizeofcmds)
+        for _ in range(ncmds):
+            if off + 8 > end_cmds:
+                break
+            cmd, cmdsize = struct.unpack_from(f"{endian}II", buf, off)
+            if cmdsize < 8 or off + cmdsize > end_cmds:
+                break
+
+            if cmd in (0x0C, 0x0D, 0x80000018, 0x8000001F, 0x20):
+                # LC_LOAD_DYLIB, LC_ID_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB
+                if cmdsize >= 24:
+                    str_off = struct.unpack_from(f"{endian}I", buf, off + 8)[0]
+                    if str_off < cmdsize:
+                        raw_s = buf[off + str_off : off + cmdsize]
+                        nul = raw_s.find(b"\x00")
+                        name = (raw_s[:nul] if nul >= 0 else raw_s).decode("utf-8", errors="replace")
+                        if name:
+                            if cmd == 0x0D:
+                                install_id = name
+                            else:
+                                deps.append(name)
+            elif cmd == 0x8000001C:  # LC_RPATH
+                if cmdsize >= 12:
+                    str_off = struct.unpack_from(f"{endian}I", buf, off + 8)[0]
+                    if str_off < cmdsize:
+                        raw_s = buf[off + str_off : off + cmdsize]
+                        nul = raw_s.find(b"\x00")
+                        rp = (raw_s[:nul] if nul >= 0 else raw_s).decode("utf-8", errors="replace")
+                        if rp:
+                            rpaths.append(rp)
+            elif cmd == 0x32:  # LC_BUILD_VERSION
+                if cmdsize >= 20:
+                    _platform, minos, _sdk = struct.unpack_from(f"{endian}III", buf, off + 8)
+                    if minos:
+                        minos_versions.append(_decode_macho_packed_version(minos))
+            elif cmd == 0x24:  # LC_VERSION_MIN_MACOSX
+                if cmdsize >= 16:
+                    ver, _sdk = struct.unpack_from(f"{endian}II", buf, off + 8)
+                    if ver:
+                        minos_versions.append(_decode_macho_packed_version(ver))
+
+            off += cmdsize
+
+    if len(data) < 8:
+        return {"install_id": None, "deps": [], "rpaths": [], "minos_versions": []}
+
+    magic = data[:4]
+    if magic in _MACHO_THIN_MAGICS:
+        _parse_slice(data)
+    elif magic in _MACHO_FAT_MAGICS_BE or magic in _MACHO_FAT_MAGICS_LE:
+        endian = ">" if magic in _MACHO_FAT_MAGICS_BE else "<"
+        is_fat64 = magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+        nfat = struct.unpack_from(f"{endian}I", data, 4)[0]
+        entry_sz = 32 if is_fat64 else 20
+        for i in range(min(nfat, 16)):
+            eoff = 8 + i * entry_sz
+            if eoff + entry_sz > len(data):
+                break
+            if is_fat64:
+                _ct, _cst, s_off, s_sz, _al, _res = struct.unpack_from(f"{endian}IIQQII", data, eoff)
+            else:
+                _ct, _cst, s_off, s_sz, _al = struct.unpack_from(f"{endian}IIIII", data, eoff)
+            if 0 < s_off < len(data) and s_sz > 0 and s_off + s_sz <= len(data):
+                _parse_slice(data[s_off : s_off + s_sz])
+
+    return {
+        "install_id": install_id,
+        "deps": deps,
+        "rpaths": rpaths,
+        "minos_versions": minos_versions,
+    }
 
 
 def _macos_parse_otool_l(path: Path) -> dict[str, object]:
@@ -1209,19 +1365,18 @@ def _is_windows_system_dll(dll_name: str) -> bool:
     return low.startswith(("api-ms-win-", "ext-ms-win-"))
 
 
-def _pe_imported_dlls_pure_python(pe_path: Path) -> list[str]:
-    """Parse PE32 / PE32+ Import Directory Table in pure Python (no objdump/llvm-objdump needed).
+def _pe_imported_dlls_from_bytes(data: bytes, label: str = "<memory>") -> list[str]:
+    """Parse PE32 / PE32+ Import Directory Table from raw bytes in pure Python.
 
     Works identically on Windows, macOS, and Linux.
     """
-    data = pe_path.read_bytes()
     n = len(data)
     if n < 0x40 or data[:2] != b"MZ":
-        raise ValueError(f"Not a valid PE/MZ binary: {pe_path}")
+        raise ValueError(f"Not a valid PE/MZ binary: {label}")
 
     pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
     if pe_offset + 24 > n or data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
-        raise ValueError(f"Invalid PE signature in {pe_path}")
+        raise ValueError(f"Invalid PE signature in {label}")
 
     _machine, num_sections, _ts, _sym, _nsym, opt_hdr_size, _chars = struct.unpack_from(
         "<HHIIIHH", data, pe_offset + 4
@@ -1229,7 +1384,7 @@ def _pe_imported_dlls_pure_python(pe_path: Path) -> list[str]:
     opt_offset = pe_offset + 24
     sec_offset = opt_offset + opt_hdr_size
     if opt_offset + 2 > n or sec_offset > n:
-        raise ValueError(f"Truncated PE optional header in {pe_path}")
+        raise ValueError(f"Truncated PE optional header in {label}")
 
     opt_magic = struct.unpack_from("<H", data, opt_offset)[0]
     if opt_magic == 0x10B:  # PE32
@@ -1239,7 +1394,7 @@ def _pe_imported_dlls_pure_python(pe_path: Path) -> list[str]:
         rva_count_off = opt_offset + 108
         dd_offset = opt_offset + 112
     else:
-        raise ValueError(f"Unsupported PE optional header magic 0x{opt_magic:04x} in {pe_path}")
+        raise ValueError(f"Unsupported PE optional header magic 0x{opt_magic:04x} in {label}")
 
     if rva_count_off + 4 > n:
         return []
@@ -1296,6 +1451,14 @@ def _pe_imported_dlls_pure_python(pe_path: Path) -> list[str]:
         desc_off += 20
 
     return dlls
+
+
+def _pe_imported_dlls_pure_python(pe_path: Path) -> list[str]:
+    """Parse PE32 / PE32+ Import Directory Table in pure Python (no objdump/llvm-objdump needed).
+
+    Works identically on Windows, macOS, and Linux.
+    """
+    return _pe_imported_dlls_from_bytes(pe_path.read_bytes(), str(pe_path))
 
 
 def _pe_imported_dlls(pe_path: Path, objdump_bin: Path | None = None) -> list[str]:
@@ -1602,6 +1765,18 @@ _ELF_HOST_MACHINES: frozenset[int] = frozenset({
 })
 
 
+def _is_host_elf_bytes(hdr: bytes) -> bool:
+    """Return True if raw ELF header bytes are an x86_64/aarch64 executable or shared object."""
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        return False
+    ei_data = hdr[5]
+    endian = "<" if ei_data == 1 else ">" if ei_data == 2 else ""
+    if not endian:
+        return False
+    e_type, e_machine = struct.unpack_from(f"{endian}HH", hdr, 16)
+    return e_type in (2, 3) and e_machine in _ELF_HOST_MACHINES
+
+
 def _is_host_elf_file(path: Path) -> bool:
     """Return True for x86_64/aarch64 ELF executables and shared objects (excludes PPC Cafe OS ELFs)."""
     if not path.is_file() or path.is_symlink():
@@ -1611,14 +1786,7 @@ def _is_host_elf_file(path: Path) -> bool:
             hdr = f.read(20)
     except OSError:
         return False
-    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
-        return False
-    ei_data = hdr[5]
-    endian = "<" if ei_data == 1 else ">" if ei_data == 2 else ""
-    if not endian:
-        return False
-    e_type, e_machine = struct.unpack_from(f"{endian}HH", hdr, 16)
-    return e_type in (2, 3) and e_machine in _ELF_HOST_MACHINES
+    return _is_host_elf_bytes(hdr)
 
 
 def _linux_elf_needed_and_rpath(elf_path: Path, readelf_bin: str) -> tuple[bool, list[str], list[str]]:
@@ -1802,7 +1970,7 @@ def bundle_and_verify_linux_elf_deps(
             is_dyn, needed, rpaths = _linux_elf_needed_and_rpath(elf, readelf_bin)
             max_ver, max_syms = _linux_elf_max_glibc(elf, readelf_bin)
 
-            if not is_dyn and max_ver is None:
+            if (not is_dyn or (not needed and not rpaths)) and max_ver is None:
                 static_count += 1
                 continue
 
@@ -2324,7 +2492,7 @@ def _audit_file_content(rel_posix: str, data: bytes, report: AuditReport) -> Non
                 AuditFinding("ERROR", rel_posix, "forbidden-magic", f"Starts with {desc} magic {magic!r}")
             )
 
-    # 2. Address list strict hex-only check under data/*.txt
+    # 2. Address list strict hex-only check & clean-room shader_variants.txt check under data/
     parts = Path(rel_posix).parts
     if len(parts) >= 2 and parts[-2] == "data" and parts[-1] in KIT_DATA_ADDR_FILES:
         if b"\x00" in data:
@@ -2347,6 +2515,11 @@ def _audit_file_content(rel_posix: str, data: bytes, report: AuditReport) -> Non
                         )
                     )
                     break
+    elif len(parts) >= 2 and parts[-2] == "data" and parts[-1] == KIT_SHADER_VARIANTS_FILE:
+        try:
+            _validate_shader_variants_bytes(data, rel_posix)
+        except CleanRoomAuditError as exc:
+            report.findings.append(AuditFinding("ERROR", rel_posix, "shader-variants-invalid", str(exc)))
 
     # 3. Text files: strict personal path / identifier scan
     # Always enforce STRICT_PERSONAL_TEXT_PATTERNS everywhere; skip generic /Users/<u/> and
@@ -2383,10 +2556,246 @@ def _audit_file_content(rel_posix: str, data: bytes, report: AuditReport) -> Non
                 )
 
 
-def audit_directory(root: Path, allow_internal_symlinks: bool = True) -> AuditReport:
+def _audit_kit_structure_and_bins(
+    kit_info_bytes: bytes,
+    all_file_sizes: dict[str, int],
+    bin_files: dict[str, bytes],
+    report: AuditReport,
+    *,
+    bin_disk_paths: dict[str, Path] | None = None,
+    macos_max_minos: str = DEFAULT_MACOS_MAX_MINOS,
+    linux_max_glibc: str = DEFAULT_LINUX_MAX_GLIBC,
+) -> None:
+    """Validate Builder Kit structural requirements (data/shader_variants.txt, includes.ffmpeg)
+    and native portability of all binaries under bin/ (macOS minos/dylibs, Linux GLIBC/RPATH/static,
+    Windows PE DLL imports).
+    """
+    try:
+        kit_info = json.loads(kit_info_bytes.decode("utf-8"))
+        if not isinstance(kit_info, dict):
+            raise ValueError("kit_info.json root is not a JSON object")
+    except Exception as exc:
+        report.findings.append(
+            AuditFinding("ERROR", "kit_info.json", "invalid-kit-info", f"Malformed kit_info.json: {exc}")
+        )
+        return
+
+    target_os = str(kit_info.get("os", "")).strip().lower()
+    includes = kit_info.get("includes") if isinstance(kit_info.get("includes"), dict) else {}
+
+    # 1. Require clean-room data/shader_variants.txt in every Builder Kit
+    sv_rel = f"data/{KIT_SHADER_VARIANTS_FILE}"
+    if all_file_sizes.get(sv_rel, 0) <= 0:
+        report.findings.append(
+            AuditFinding(
+                "ERROR",
+                sv_rel,
+                "missing-shader-variants",
+                f"Builder kit is missing required clean-room {sv_rel}",
+            )
+        )
+
+    # 2. When includes.ffmpeg == true, require bin/ffmpeg(.exe) and bin/ffprobe(.exe)
+    if includes.get("ffmpeg") is True:
+        for tool_name in ("ffmpeg", "ffprobe"):
+            ff_rel = f"bin/{exe_name(tool_name, target_os)}"
+            ff_data = bin_files.get(ff_rel)
+            if not ff_data:
+                report.findings.append(
+                    AuditFinding(
+                        "ERROR",
+                        ff_rel,
+                        "missing-ffmpeg",
+                        f"kit_info.json sets includes.ffmpeg=true, but {ff_rel} is missing or empty",
+                    )
+                )
+                continue
+            if target_os == "macos" and not _is_macho_bytes(ff_data):
+                report.findings.append(
+                    AuditFinding(
+                        "ERROR",
+                        ff_rel,
+                        "invalid-ffmpeg-binary",
+                        f"{ff_rel} is not a valid macOS Mach-O binary",
+                    )
+                )
+            elif target_os == "linux" and not _is_host_elf_bytes(ff_data):
+                report.findings.append(
+                    AuditFinding(
+                        "ERROR",
+                        ff_rel,
+                        "invalid-ffmpeg-binary",
+                        f"{ff_rel} is not a valid Linux x86_64/aarch64 ELF binary",
+                    )
+                )
+            elif target_os == "windows" and ff_data[:2] != b"MZ":
+                report.findings.append(
+                    AuditFinding(
+                        "ERROR",
+                        ff_rel,
+                        "invalid-ffmpeg-binary",
+                        f"{ff_rel} is not a valid Windows PE executable",
+                    )
+                )
+
+    # 3. Native portability checks across all staged binaries in bin/
+    bin_names_exact = {Path(rel).name for rel in bin_files}
+    bin_names_lower = {name.lower() for name in bin_names_exact}
+
+    if target_os == "macos":
+        max_minos_tuple = _parse_version_tuple(macos_max_minos)
+        for rel, data in sorted(bin_files.items()):
+            if not _is_macho_bytes(data):
+                continue
+            disk_p = bin_disk_paths.get(rel) if bin_disk_paths else None
+            if sys.platform == "darwin" and shutil.which("otool") and disk_p is not None and disk_p.is_file():
+                info = _macos_parse_otool_l(disk_p)
+            else:
+                info = _macos_parse_macho_bytes(data)
+
+            install_id: str | None = info["install_id"]  # type: ignore[assignment]
+            deps: list[str] = list(info["deps"])  # type: ignore[arg-type]
+            rpaths: list[str] = list(info["rpaths"])  # type: ignore[arg-type]
+            minos_list: list[tuple[int, ...]] = list(info["minos_versions"])  # type: ignore[arg-type]
+
+            if install_id and install_id.startswith(_MACOS_FORBIDDEN_PREFIXES):
+                report.findings.append(
+                    AuditFinding("ERROR", rel, "macos-dylib", f"Forbidden LC_ID_DYLIB '{install_id}'")
+                )
+            for dep in deps:
+                if dep.startswith(_MACOS_FORBIDDEN_PREFIXES):
+                    report.findings.append(
+                        AuditFinding("ERROR", rel, "macos-dylib", f"Forbidden non-portable dylib dep '{dep}'")
+                    )
+                elif not dep.startswith(("/usr/lib/", "/System/Library/", "@loader_path/", "@executable_path/")):
+                    report.findings.append(
+                        AuditFinding("ERROR", rel, "macos-dylib", f"Unrelocated dylib dep '{dep}'")
+                    )
+                elif dep.startswith(("@loader_path/", "@executable_path/")):
+                    dep_rel = dep.split("/", 1)[1]
+                    if Path(dep_rel).name not in bin_names_exact:
+                        report.findings.append(
+                            AuditFinding(
+                                "ERROR",
+                                rel,
+                                "macos-missing-dylib",
+                                f"Relative dylib dep '{dep}' not bundled in bin/",
+                            )
+                        )
+            for rp in rpaths:
+                if rp.startswith(_MACOS_FORBIDDEN_PREFIXES) or not rp.startswith(("@loader_path", "@executable_path")):
+                    report.findings.append(
+                        AuditFinding("ERROR", rel, "macos-rpath", f"Non-portable LC_RPATH '{rp}'")
+                    )
+            for mv in minos_list:
+                if _version_gt(mv, max_minos_tuple):
+                    report.findings.append(
+                        AuditFinding(
+                            "ERROR",
+                            rel,
+                            "macos-minos",
+                            f"Mach-O minos {_format_version_tuple(mv)} > {macos_max_minos}",
+                        )
+                    )
+
+    elif target_os == "windows":
+        for rel, data in sorted(bin_files.items()):
+            if Path(rel).suffix.lower() not in WINDOWS_PE_SUFFIXES:
+                continue
+            try:
+                imports = _pe_imported_dlls_from_bytes(data, rel)
+            except ValueError as exc:
+                report.findings.append(AuditFinding("ERROR", rel, "windows-invalid-pe", str(exc)))
+                continue
+            for dll_name in imports:
+                if _is_windows_system_dll(dll_name):
+                    continue
+                if dll_name.lower() not in bin_names_lower:
+                    report.findings.append(
+                        AuditFinding(
+                            "ERROR",
+                            rel,
+                            "windows-missing-dll",
+                            f"Unresolved non-system Windows DLL import: {dll_name}",
+                        )
+                    )
+
+    elif target_os == "linux":
+        readelf_bin = shutil.which("readelf")
+        if readelf_bin:
+            max_glibc_tuple = _parse_version_tuple(linux_max_glibc)
+            elf_items = [(rel, data) for rel, data in sorted(bin_files.items()) if _is_host_elf_bytes(data)]
+            if elf_items:
+                with tempfile.TemporaryDirectory(prefix="acnh_audit_elf_") as td:
+                    td_p = Path(td)
+                    for idx, (rel, data) in enumerate(elf_items):
+                        disk_p = bin_disk_paths.get(rel) if bin_disk_paths else None
+                        if disk_p is not None and disk_p.is_file():
+                            elf_p = disk_p
+                        else:
+                            elf_p = td_p / f"bin_{idx}_{Path(rel).name}"
+                            elf_p.write_bytes(data)
+                        is_dyn, needed, rpaths = _linux_elf_needed_and_rpath(elf_p, readelf_bin)
+                        max_ver, max_syms = _linux_elf_max_glibc(elf_p, readelf_bin)
+                        if (not is_dyn or (not needed and not rpaths)) and max_ver is None:
+                            continue
+                        for soname in needed:
+                            if soname in LINUX_BASE_SOS:
+                                continue
+                            if soname not in bin_names_exact:
+                                report.findings.append(
+                                    AuditFinding(
+                                        "ERROR",
+                                        rel,
+                                        "linux-missing-so",
+                                        f"Missing bundled non-base Linux shared library: {soname}",
+                                    )
+                                )
+                            elif "$ORIGIN" not in rpaths:
+                                report.findings.append(
+                                    AuditFinding(
+                                        "ERROR",
+                                        rel,
+                                        "linux-rpath",
+                                        f"Links {soname} without '$ORIGIN' RPATH/RUNPATH (got {rpaths})",
+                                    )
+                                )
+                        for rp in rpaths:
+                            if rp != "$ORIGIN" and not rp.startswith("$ORIGIN/"):
+                                report.findings.append(
+                                    AuditFinding(
+                                        "ERROR",
+                                        rel,
+                                        "linux-rpath",
+                                        f"Non-portable Linux ELF RPATH/RUNPATH '{rp}'",
+                                    )
+                                )
+                        if max_ver is not None and _version_gt(max_ver, max_glibc_tuple):
+                            sym_note = f" ({', '.join(max_syms[:3])})" if max_syms else ""
+                            report.findings.append(
+                                AuditFinding(
+                                    "ERROR",
+                                    rel,
+                                    "linux-glibc",
+                                    f"ELF requires GLIBC_{_format_version_tuple(max_ver)} > {linux_max_glibc}{sym_note}",
+                                )
+                            )
+
+
+def audit_directory(
+    root: Path,
+    allow_internal_symlinks: bool = True,
+    *,
+    macos_max_minos: str = DEFAULT_MACOS_MAX_MINOS,
+    linux_max_glibc: str = DEFAULT_LINUX_MAX_GLIBC,
+) -> AuditReport:
     """Audit every file and symlink inside a staged directory tree."""
     root_resolved = root.resolve()
     report = AuditReport(target=str(root))
+    kit_info_bytes: bytes | None = None
+    all_file_sizes: dict[str, int] = {}
+    bin_files: dict[str, bytes] = {}
+    bin_disk_paths: dict[str, Path] = {}
 
     for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
         rel = p.relative_to(root).as_posix()
@@ -2418,32 +2827,62 @@ def audit_directory(root: Path, allow_internal_symlinks: bool = True) -> AuditRe
         report.files_scanned += 1
         data = p.read_bytes()
         report.bytes_scanned += len(data)
+        all_file_sizes[rel] = len(data)
+        if rel == "kit_info.json":
+            kit_info_bytes = data
+        elif rel.startswith("bin/"):
+            bin_files[rel] = data
+            bin_disk_paths[rel] = p
         _check_forbidden_filename(rel, report)
         _audit_file_content(rel, data, report)
+
+    if kit_info_bytes is not None:
+        _audit_kit_structure_and_bins(
+            kit_info_bytes,
+            all_file_sizes,
+            bin_files,
+            report,
+            bin_disk_paths=bin_disk_paths,
+            macos_max_minos=macos_max_minos,
+            linux_max_glibc=linux_max_glibc,
+        )
 
     return report
 
 
-def audit_archive(archive_path: Path) -> AuditReport:
+def audit_archive(
+    archive_path: Path,
+    *,
+    macos_max_minos: str = DEFAULT_MACOS_MAX_MINOS,
+    linux_max_glibc: str = DEFAULT_LINUX_MAX_GLIBC,
+) -> AuditReport:
     """Audit a finalized .zip or .tar.gz/.tgz release archive without leaving temp files."""
     report = AuditReport(target=str(archive_path))
     lower = archive_path.name.lower()
+    kit_info_bytes: bytes | None = None
+    all_file_sizes: dict[str, int] = {}
+    bin_files: dict[str, bytes] = {}
 
     if lower.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                rel = info.filename
+                rel = info.filename.replace("\\", "/").lstrip("./")
                 report.files_scanned += 1
                 data = zf.read(info.filename)
                 report.bytes_scanned += len(data)
+                all_file_sizes[rel] = len(data)
+                if rel == "kit_info.json":
+                    kit_info_bytes = data
+                elif rel.startswith("bin/"):
+                    bin_files[rel] = data
                 _check_forbidden_filename(rel, report)
                 _audit_file_content(rel, data, report)
     elif lower.endswith((".tar.gz", ".tgz", ".tar")):
         with tarfile.open(archive_path, "r:*") as tf:
             for member in tf.getmembers():
-                rel = member.name.lstrip("./")
+                rel = member.name.replace("\\", "/").lstrip("./")
                 # Audit tar header metadata so personal usernames never leak!
                 for hdr_field, hdr_val in (("uname", member.uname), ("gname", member.gname)):
                     if hdr_val and _PERSONAL_USER.lower() in hdr_val.lower():
@@ -2480,10 +2919,25 @@ def audit_archive(archive_path: Path) -> AuditReport:
                     continue
                 data = fobj.read()
                 report.bytes_scanned += len(data)
+                all_file_sizes[rel] = len(data)
+                if rel == "kit_info.json":
+                    kit_info_bytes = data
+                elif rel.startswith("bin/"):
+                    bin_files[rel] = data
                 _check_forbidden_filename(rel, report)
                 _audit_file_content(rel, data, report)
     else:
         raise ValueError(f"Unsupported archive format for --audit: {archive_path}")
+
+    if kit_info_bytes is not None:
+        _audit_kit_structure_and_bins(
+            kit_info_bytes,
+            all_file_sizes,
+            bin_files,
+            report,
+            macos_max_minos=macos_max_minos,
+            linux_max_glibc=linux_max_glibc,
+        )
 
     return report
 
@@ -2626,6 +3080,57 @@ def resolve_addr_list(name: str, explicit: Path | None) -> Path:
     raise FileNotFoundError(f"Could not locate {name} in data/ or build/.")
 
 
+def resolve_shader_variants(explicit: Path | None) -> Path:
+    if explicit is not None:
+        if not explicit.is_file():
+            raise FileNotFoundError(f"Shader variants file not found: {explicit}")
+        return explicit.resolve()
+    candidates = (
+        PROJECT_ROOT / "data" / KIT_SHADER_VARIANTS_FILE,
+        PROJECT_ROOT.parent / "nx-main" / "games" / "acnh" / KIT_SHADER_VARIANTS_FILE,
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    tried = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f"Could not locate required {KIT_SHADER_VARIANTS_FILE} (checked: {tried}). Pass --shader-variants."
+    )
+
+
+def resolve_ffmpeg_binary(
+    tool_name: str,
+    target_os: str,
+    explicit: Path | None,
+    bin_dir: Path | None,
+) -> Path:
+    binary_name = exe_name(tool_name, target_os)
+    if explicit is not None:
+        if not explicit.is_file():
+            raise FileNotFoundError(f"Explicit --{tool_name} binary not found: {explicit}")
+        return explicit.resolve()
+    if bin_dir is not None:
+        cand = bin_dir / binary_name
+        if cand.is_file():
+            return cand.resolve()
+
+    host_os, _ = detect_host_os_arch()
+    if target_os == host_os:
+        found = shutil.which(binary_name) or shutil.which(tool_name)
+        if found and Path(found).is_file():
+            return Path(found).resolve()
+        if target_os == "macos":
+            for fallback in (Path(f"/opt/homebrew/bin/{tool_name}"), Path(f"/usr/local/bin/{tool_name}")):
+                if fallback.is_file():
+                    return fallback.resolve()
+
+    raise FileNotFoundError(
+        f"Could not locate required {binary_name!r} for {target_os} kit "
+        f"(pass --{tool_name} <path>, place {binary_name} in --bin-dir, "
+        f"or pass --allow-no-ffmpeg for local dev dry-runs)."
+    )
+
+
 def resolve_host_helper(
     name: str,
     target_os: str,
@@ -2741,13 +3246,15 @@ def stage_builder_kit(
     hot_addrs_path: Path,
     sdk_addrs_path: Path,
     helper_paths: dict[str, Path],
-    include_ffmpeg: bool,
-    ffmpeg_path: Path | None,
-    ffprobe_path: Path | None,
-    include_devkitpro: bool,
-    devkitpro_dir: Path,
-    python_standalone_dir: Path | None,
-    pip_wheels_dir: Path | None,
+    include_ffmpeg: bool = True,
+    ffmpeg_path: Path | None = None,
+    ffprobe_path: Path | None = None,
+    include_devkitpro: bool = False,
+    devkitpro_dir: Path = Path("/opt/devkitpro"),
+    python_standalone_dir: Path | None = None,
+    pip_wheels_dir: Path | None = None,
+    shader_variants_path: Path | None = None,
+    bin_dir: Path | None = None,
     macos_max_minos: str = DEFAULT_MACOS_MAX_MINOS,
     linux_max_glibc: str = DEFAULT_LINUX_MAX_GLIBC,
     linux_lib_dirs: list[Path] | None = None,
@@ -2794,7 +3301,7 @@ def stage_builder_kit(
     # Ensure kit's tools/recomp/acnh_rt.def matches the runtime pack's acnh_rt.def
     copy_file_clean(runtime_stage_dir / "acnh_rt.def", kit_stage_dir / "tools/recomp/acnh_rt.def")
 
-    # 2. Stage validated hex-only address lists under data/
+    # 2. Stage validated clean-room address lists & shader_variants.txt under data/
     for dst_name, src_path in (
         ("hot_main_addrs.txt", hot_addrs_path),
         ("sdk_reachable_addrs.txt", sdk_addrs_path),
@@ -2802,6 +3309,11 @@ def stage_builder_kit(
         count = validate_address_list_file(src_path)
         copy_file_clean(src_path, kit_stage_dir / "data" / dst_name)
         print(f"  [data] {dst_name}: validated {count:,} hex addresses")
+
+    resolved_variants = shader_variants_path if shader_variants_path is not None else resolve_shader_variants(None)
+    variants_count = validate_shader_variants_file(resolved_variants)
+    copy_file_clean(resolved_variants, kit_stage_dir / "data" / KIT_SHADER_VARIANTS_FILE)
+    print(f"  [data] {KIT_SHADER_VARIANTS_FILE}: validated {variants_count:,} shader variants")
 
     # 3. Embed byte-identical copy of Artifact A under runtime_pack/
     shutil.copytree(runtime_stage_dir, kit_stage_dir / "runtime_pack", symlinks=False)
@@ -2832,15 +3344,10 @@ def stage_builder_kit(
     ffmpeg_bundled = False
     if include_ffmpeg:
         for tool_name, explicit_p in (("ffmpeg", ffmpeg_path), ("ffprobe", ffprobe_path)):
-            cand_str = str(explicit_p) if explicit_p else (
-                shutil.which(tool_name)
-                or next((c for c in (f"/opt/homebrew/bin/{tool_name}", f"/usr/local/bin/{tool_name}") if Path(c).is_file()), None)
-            )
-            if not cand_str or not Path(cand_str).is_file():
-                raise FileNotFoundError(f"--include-ffmpeg requested, but {tool_name} not found. Pass --{tool_name}.")
-            ff_src = Path(cand_str).resolve()
+            ff_src = resolve_ffmpeg_binary(tool_name, target_os, explicit_p, bin_dir)
             dst_ff = bin_stage / exe_name(tool_name, target_os)
             copy_file_clean(ff_src, dst_ff, executable=True)
+            print(f"  [bin] {tool_name}: {ff_src} ({ff_src.stat().st_size:,} B)")
             if target_os == "macos":
                 bundle_macos_non_system_dylibs(
                     dst_ff,
@@ -3145,9 +3652,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     grp_kit.add_argument("--glslcompiler", type=Path, help="Override path to CafeGLSL glslcompiler binary")
     grp_kit.add_argument("--hot-addrs", type=Path, help="Override path to hot_main_addrs.txt")
     grp_kit.add_argument("--sdk-addrs", type=Path, help="Override path to sdk_reachable_addrs.txt")
-    grp_kit.add_argument("--include-ffmpeg", action="store_true", help="Bundle ffmpeg and ffprobe into bin/")
-    grp_kit.add_argument("--ffmpeg", type=Path, help="Explicit path to ffmpeg binary (with --include-ffmpeg)")
-    grp_kit.add_argument("--ffprobe", type=Path, help="Explicit path to ffprobe binary (with --include-ffmpeg)")
+    grp_kit.add_argument(
+        "--shader-variants",
+        type=Path,
+        help="Override path to clean-room shader_variants.txt (default: data/shader_variants.txt)",
+    )
+    grp_kit.add_argument(
+        "--include-ffmpeg",
+        action="store_true",
+        default=True,
+        help="Bundle ffmpeg and ffprobe into bin/ (enabled by default for 100%% parity; use --allow-no-ffmpeg to opt out)",
+    )
+    grp_kit.add_argument(
+        "--allow-no-ffmpeg",
+        action="store_true",
+        help="Explicitly permit building a dev/partial Artifact B kit without bundled ffmpeg/ffprobe",
+    )
+    grp_kit.add_argument("--ffmpeg", type=Path, help="Explicit path to ffmpeg binary (checked before --bin-dir / PATH)")
+    grp_kit.add_argument("--ffprobe", type=Path, help="Explicit path to ffprobe binary (checked before --bin-dir / PATH)")
     grp_kit.add_argument(
         "--include-devkitpro",
         action="store_true",
@@ -3264,9 +3786,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: Audit target does not exist: {target}", file=sys.stderr)
             return 2
         if target.is_dir():
-            report = audit_directory(target, allow_internal_symlinks=True)
+            report = audit_directory(
+                target,
+                allow_internal_symlinks=True,
+                macos_max_minos=args.macos_max_minos,
+                linux_max_glibc=args.linux_max_glibc,
+            )
         else:
-            report = audit_archive(target)
+            report = audit_archive(
+                target,
+                macos_max_minos=args.macos_max_minos,
+                linux_max_glibc=args.linux_max_glibc,
+            )
         try:
             enforce_audit(report, target.name)
         except CleanRoomAuditError as exc:
@@ -3356,6 +3887,8 @@ def main(argv: list[str] | None = None) -> int:
 
             hot_addrs = resolve_addr_list("hot_main_addrs.txt", args.hot_addrs)
             sdk_addrs = resolve_addr_list("sdk_reachable_addrs.txt", args.sdk_addrs)
+            shader_variants = resolve_shader_variants(args.shader_variants)
+            include_ffmpeg = bool(args.include_ffmpeg and not args.allow_no_ffmpeg)
 
             bin_dir = args.bin_dir.resolve() if args.bin_dir else None
             helper_paths = {
@@ -3419,13 +3952,15 @@ def main(argv: list[str] | None = None) -> int:
                 hot_addrs_path=hot_addrs,
                 sdk_addrs_path=sdk_addrs,
                 helper_paths=helper_paths,
-                include_ffmpeg=args.include_ffmpeg,
+                include_ffmpeg=include_ffmpeg,
                 ffmpeg_path=args.ffmpeg,
                 ffprobe_path=args.ffprobe,
                 include_devkitpro=args.include_devkitpro,
                 devkitpro_dir=args.devkitpro_dir.resolve(),
                 python_standalone_dir=args.python_standalone.resolve() if args.python_standalone else None,
                 pip_wheels_dir=args.pip_wheels.resolve() if args.pip_wheels else None,
+                shader_variants_path=shader_variants,
+                bin_dir=bin_dir,
                 macos_max_minos=args.macos_max_minos,
                 linux_max_glibc=args.linux_max_glibc,
                 linux_lib_dirs=args.linux_lib_dir,
@@ -3438,7 +3973,12 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"    - {rel}: {len(pairs)} replacement(s)")
 
             # Mandatory clean-room audit BEFORE archiving Artifact B
-            kit_audit = audit_directory(kit_stage, allow_internal_symlinks=use_symlinks)
+            kit_audit = audit_directory(
+                kit_stage,
+                allow_internal_symlinks=use_symlinks,
+                macos_max_minos=args.macos_max_minos,
+                linux_max_glibc=args.linux_max_glibc,
+            )
             enforce_audit(kit_audit, f"Artifact B staging ({kit_stage.name})")
 
             kit_archive_path = out_dir / kit_archive_name
@@ -3448,7 +3988,11 @@ def main(argv: list[str] | None = None) -> int:
                 write_clean_tar_gz(kit_stage, kit_archive_path)
 
             # Re-audit the finalized archive (including tar metadata headers!)
-            kit_arc_audit = audit_archive(kit_archive_path)
+            kit_arc_audit = audit_archive(
+                kit_archive_path,
+                macos_max_minos=args.macos_max_minos,
+                linux_max_glibc=args.linux_max_glibc,
+            )
             enforce_audit(kit_arc_audit, kit_archive_path.name)
 
             kit_includes = dict(kit_info["includes"])  # type: ignore[arg-type]
