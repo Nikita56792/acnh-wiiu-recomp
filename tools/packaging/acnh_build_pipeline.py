@@ -92,6 +92,7 @@ MAX_STAGED_FILES = 256
 MIN_SHADER_COUNT = 7000
 LIMIT_32BIT_PAK_BYTES = 2047 * 1024 * 1024
 META_ART_VERSION = 2
+BOOT_MOVIE_MAX_BYTES = 256 * 1024
 
 TGA_FOOTER = b"\x00" * 8 + b"TRUEVISION-XFILE.\x00"
 TGA_SPECS: dict[str, tuple[int, int, int]] = {
@@ -1885,8 +1886,13 @@ def synthesize_minimal_h264_annexb() -> bytes:
     return aud + sps_nal + pps_nal + idr_nal
 
 
-def _is_valid_h264_annexb(path: Path, min_bytes: int) -> bool:
-    if not path.is_file() or path.stat().st_size <= min_bytes:
+def _is_valid_h264_annexb(path: Path, min_bytes: int, max_bytes: int | None = None) -> bool:
+    if not path.is_file():
+        return False
+    sz = path.stat().st_size
+    if sz <= min_bytes:
+        return False
+    if max_bytes is not None and sz > max_bytes:
         return False
     with path.open("rb") as f:
         head = f.read(16)
@@ -1900,7 +1906,7 @@ def build_cleanroom_boot_movie(
     *,
     require_opening: bool = False,
 ) -> None:
-    """Generate clean-room bootMovie.h264 from user's OpeningMovie.webm or minimal clean fallback."""
+    """Generate Wii U Cafe OS bootMovie.h264 (256x128@30fps Main Level 2.0 Annex-B, ~80 KiB)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mov = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
 
@@ -1918,11 +1924,11 @@ def build_cleanroom_boot_movie(
                     [
                         str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
                         "-i", str(opening_movie),
-                        "-t", "3.0", "-an",
-                        "-vf", "scale=1280:720:flags=lanczos", "-r", "30",
-                        "-c:v", "libx264", "-profile:v", "main", "-level:v", "4.0",
-                        "-pix_fmt", "yuv420p", "-bf", "0", "-g", "30",
-                        "-b:v", "2500k", "-maxrate", "4000k", "-bufsize", "4000k",
+                        "-t", "2.5", "-an",
+                        "-vf", "scale=256:128:flags=lanczos,format=yuv420p", "-r", "30",
+                        "-c:v", "libx264", "-profile:v", "main", "-level:v", "2.0",
+                        "-pix_fmt", "yuv420p", "-bf", "0", "-refs", "2",
+                        "-b:v", "250k", "-maxrate", "350k", "-bufsize", "500k",
                         "-x264-params", "repeat-headers=1:aud=1:annexb=1",
                         "-bsf:v", "h264_mp4toannexb", "-f", "h264",
                         str(tmp_mov),
@@ -1935,7 +1941,7 @@ def build_cleanroom_boot_movie(
                     timeout=60,
                     creationflags=_SUBPROCESS_FLAGS,
                 )
-                if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 1000):
+                if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 1000, max_bytes=BOOT_MOVIE_MAX_BYTES):
                     retry_win_io(os.replace, tmp_mov, out_path)
                     return
                 if require_opening:
@@ -1943,8 +1949,8 @@ def build_cleanroom_boot_movie(
                     sz = tmp_mov.stat().st_size if tmp_mov.is_file() else 0
                     raise PipelineError(
                         "stage_title",
-                        f"ffmpeg failed to encode bootMovie.h264 from {opening_movie} "
-                        f"(exit={proc.returncode}, output_bytes={sz}): {err_tail}",
+                        f"ffmpeg failed to encode 256x128 L2.0 bootMovie.h264 from {opening_movie} "
+                        f"(exit={proc.returncode}, output_bytes={sz}, max_bytes={BOOT_MOVIE_MAX_BYTES}): {err_tail}",
                     )
             except PipelineError:
                 raise
@@ -1963,11 +1969,14 @@ def build_cleanroom_boot_movie(
             proc = subprocess.run(
                 [
                     str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=#7cd0da:s=1280x720:r=30:d=1",
-                    "-c:v", "libx264", "-profile:v", "main", "-level:v", "4.0",
-                    "-pix_fmt", "yuv420p", "-bf", "0",
+                    "-f", "lavfi", "-i", "color=c=#7cd0da:s=256x128:r=30:d=2.5",
+                    "-r", "30", "-t", "2.5",
+                    "-c:v", "libx264", "-profile:v", "main", "-level:v", "2.0",
+                    "-pix_fmt", "yuv420p", "-bf", "0", "-refs", "2",
+                    "-b:v", "250k", "-maxrate", "350k", "-bufsize", "500k",
                     "-x264-params", "repeat-headers=1:aud=1:annexb=1",
-                    "-f", "h264", str(tmp_mov),
+                    "-bsf:v", "h264_mp4toannexb", "-f", "h264",
+                    str(tmp_mov),
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -1977,7 +1986,7 @@ def build_cleanroom_boot_movie(
                 timeout=60,
                 creationflags=_SUBPROCESS_FLAGS,
             )
-            if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 200):
+            if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 200, max_bytes=BOOT_MOVIE_MAX_BYTES):
                 retry_win_io(os.replace, tmp_mov, out_path)
                 return
         except Exception:
@@ -1987,6 +1996,9 @@ def build_cleanroom_boot_movie(
 
     # Pure-Python clean-room Annex-B H.264 IDR fallback (used only when OpeningMovie.webm is absent)
     _atomic_write_bytes(out_path, synthesize_minimal_h264_annexb())
+
+
+generate_boot_movie = build_cleanroom_boot_movie
 
 
 def generate_cleanroom_meta_binaries(
@@ -2150,6 +2162,7 @@ def generate_cleanroom_meta_binaries(
         "ffmpeg_present": bool(ffmpeg_bin is not None),
         "beach_frame_used": bool(beach_frame is not None),
         "boot_movie_from_opening": has_opening_movie,
+        "boot_movie_256x128": True,
     }
 
 
@@ -2188,7 +2201,14 @@ def validate_meta_binaries(meta_dir: Path, stage: str = "verify") -> None:
     )
 
     mov_p = meta_dir / "bootMovie.h264"
-    _require(mov_p.is_file() and not mov_p.is_symlink() and mov_p.stat().st_size > 0, stage, "Missing or empty bootMovie.h264")
+    _require(mov_p.is_file() and not mov_p.is_symlink(), stage, "Missing bootMovie.h264")
+    mov_sz = mov_p.stat().st_size
+    _require(
+        0 < mov_sz <= BOOT_MOVIE_MAX_BYTES,
+        stage,
+        f"bootMovie.h264 size {mov_sz:,} B outside valid Wii U Cafe OS range (1..{BOOT_MOVIE_MAX_BYTES:,} B); "
+        "expected 256x128 Level 2.0 stream (not 720p)",
+    )
     head = mov_p.read_bytes()[:16]
     _require(
         head.startswith(b"\x00\x00\x00\x01") or head.startswith(b"\x00\x00\x01"),
@@ -2428,8 +2448,12 @@ def _compute_kit_identity(kit: KitLayout) -> tuple[str, str]:
         kit_ver = PIPELINE_VERSION
         try:
             info = json.loads(kit_info_p.read_text(encoding="utf-8"))
-            if isinstance(info, dict) and info.get("kitVersion"):
-                kit_ver = str(info["kitVersion"])
+            if isinstance(info, dict):
+                raw_ver = info.get("kitVersion") or info.get("kit_version")
+                if isinstance(raw_ver, str):
+                    raw_ver = raw_ver.strip()
+                if raw_ver:
+                    kit_ver = str(raw_ver)
         except Exception:
             pass
         return kit_ver, sha256_file(kit_info_p)
@@ -3335,6 +3359,8 @@ def stage_4_convert_romfs(
                     sys.executable, str(kit.tool_script("assets/convert_movie.py")),
                     "--input", str(opening_webm),
                     "--out-dir", str(movie_dir),
+                    "--ffmpeg", str(ffmpeg_bin),
+                    "--ffprobe", str(ffprobe_bin),
                 ],
                 stage,
                 "convert_movie.py",
@@ -3594,6 +3620,8 @@ def stage_5_stage_title(
                 not _cached_meta_valid(meta_cache_dir)
                 or st.get("control_icon_sha256") != icon_sha
                 or st.get("meta_art_version") != META_ART_VERSION
+                or st.get("boot_movie_256x128") is not True
+                or (romfs_dir is not None and st.get("boot_movie_from_opening") != bool(has_opening_webm))
                 or (
                     has_opening_webm
                     and (st.get("ffmpeg_present") != ffmpeg_present or st.get("beach_frame_used") is not True)
@@ -3616,13 +3644,22 @@ def stage_5_stage_title(
                 st["ffmpeg_present"] = meta_info["ffmpeg_present"]
                 st["beach_frame_used"] = meta_info["beach_frame_used"]
                 st["boot_movie_from_opening"] = meta_info["boot_movie_from_opening"]
+                st["boot_movie_256x128"] = True
                 st["meta_cached"] = True
                 ckpt.save()
         else:
             needs_opening_upgrade = (
-                has_opening_webm
-                and st.get("control_icon_sha256") in (None, "procedural")
-                and (st.get("ffmpeg_present") != ffmpeg_present or st.get("beach_frame_used") is not True)
+                st.get("boot_movie_256x128") is not True
+                or (
+                    has_opening_webm
+                    and (
+                        st.get("boot_movie_from_opening") != bool(has_opening_webm)
+                        or (
+                            st.get("control_icon_sha256") in (None, "procedural")
+                            and (st.get("ffmpeg_present") != ffmpeg_present or st.get("beach_frame_used") is not True)
+                        )
+                    )
+                )
             )
             if not _cached_meta_valid(meta_cache_dir) or needs_opening_upgrade:
                 if not needs_opening_upgrade and _cached_meta_valid(existing_out_meta):
@@ -3647,6 +3684,7 @@ def stage_5_stage_title(
                     st["ffmpeg_present"] = meta_info["ffmpeg_present"]
                     st["beach_frame_used"] = meta_info["beach_frame_used"]
                     st["boot_movie_from_opening"] = meta_info["boot_movie_from_opening"]
+                    st["boot_movie_256x128"] = True
                     st["meta_cached"] = True
                     ckpt.save()
     else:
@@ -3656,6 +3694,8 @@ def stage_5_stage_title(
             or st.get("control_icon_sha256") != icon_sha
             or st.get("meta_art_version") != META_ART_VERSION
             or st.get("ffmpeg_present") != ffmpeg_present
+            or st.get("boot_movie_256x128") is not True
+            or st.get("boot_movie_from_opening") != bool(has_opening_webm)
             or (has_opening_webm and st.get("beach_frame_used") is not True)
         )
         if need_meta:
@@ -3675,6 +3715,7 @@ def stage_5_stage_title(
             st["ffmpeg_present"] = meta_info["ffmpeg_present"]
             st["beach_frame_used"] = meta_info["beach_frame_used"]
             st["boot_movie_from_opening"] = meta_info["boot_movie_from_opening"]
+            st["boot_movie_256x128"] = True
             st["meta_cached"] = True
             ckpt.save()
 
@@ -3792,6 +3833,83 @@ def stage_5_stage_title(
     )
     ckpt.mark_stage_done(stage, max_codesize=f"{max_codesize:08X}", out_title_dir=str(out_title_dir))
     return summary
+
+
+def _validate_runtime_only_cache(
+    kit: KitLayout,
+    work_dir: Path,
+    out_title_dir: Path,
+    ckpt: CheckpointStore,
+    *,
+    shader_variants: Path | None = None,
+    allow_empty_variants: bool = False,
+) -> None:
+    """Strictly verify cached build outputs & checkpoint.json before --runtime-only refresh.
+
+    Rejects stale pre-1.5.1 caches (e.g. from Kit 1.4.1/1.5.0) lacking the current kit's
+    shader_variants.txt build, OpeningMovie transcode, or 256x128 Level 2.0 bootMovie.h264.
+    """
+    reasons: list[str] = []
+    stages = ckpt.data.get("stages", {}) if isinstance(ckpt.data, dict) else {}
+
+    if not ckpt.path.is_file():
+        reasons.append(f"missing {ckpt.path}")
+
+    # 1. Cached shaders must be valid AND built with the current kit's data/shader_variants.txt
+    if not _shaders_valid(work_dir / "shaders"):
+        reasons.append(f"missing or invalid cached shaders in {work_dir / 'shaders'}")
+
+    variants_path = shader_variants if shader_variants is not None else (kit.data_dir / "shader_variants.txt")
+    if variants_path.is_file() and variants_path.stat().st_size > 0:
+        expected_variants_sha = sha256_file(variants_path)
+        sh_st = stages.get("build_shaders", {}) if isinstance(stages, dict) else {}
+        cached_variants_sha = sh_st.get("variants_sha256") if isinstance(sh_st, dict) else None
+        if cached_variants_sha != expected_variants_sha:
+            reasons.append(
+                "cached shaders are stale "
+                f"(build_shaders.variants_sha256={str(cached_variants_sha or 'missing')[:12]} "
+                f"!= current kit {expected_variants_sha[:12]})"
+            )
+    elif not allow_empty_variants:
+        reasons.append(f"current kit is missing required shader variants manifest ({variants_path})")
+
+    # 2. Cached RomFS must be valid AND include the transcoded OpeningMovie
+    if not _romfs_pak_valid(work_dir / "romfs_pak"):
+        reasons.append(f"missing or invalid cached romfs_pak in {work_dir / 'romfs_pak'}")
+
+    romfs_st = stages.get("convert_romfs", {}) if isinstance(stages, dict) else {}
+    if not isinstance(romfs_st, dict) or romfs_st.get("movie_transcoded") is not True:
+        reasons.append(
+            "cached RomFS lacks transcoded OpeningMovie "
+            f"(convert_romfs.movie_transcoded={romfs_st.get('movie_transcoded') if isinstance(romfs_st, dict) else None!r})"
+        )
+
+    # 3. Cached meta/ must be verified 256x128 Level 2.0 bootMovie.h264 (<= 256 KiB)
+    title_st = stages.get("stage_title", {}) if isinstance(stages, dict) else {}
+    if not isinstance(title_st, dict) or title_st.get("boot_movie_256x128") is not True:
+        reasons.append(
+            "cached meta bootMovie.h264 is not verified 256x128 Level 2.0 "
+            f"(stage_title.boot_movie_256x128={title_st.get('boot_movie_256x128') if isinstance(title_st, dict) else None!r})"
+        )
+
+    work_bm = work_dir / "meta" / "bootMovie.h264"
+    out_bm = out_title_dir / "meta" / "bootMovie.h264"
+    bm_check = work_bm if work_bm.is_file() else (out_bm if out_bm.is_file() else None)
+    if bm_check is not None:
+        bm_sz = bm_check.stat().st_size
+        if bm_sz == 0 or bm_sz > BOOT_MOVIE_MAX_BYTES:
+            reasons.append(
+                f"{bm_check} has invalid/oversized bootMovie.h264 ({bm_sz:,} B > {BOOT_MOVIE_MAX_BYTES:,} B max for 256x128 L2.0)"
+            )
+
+    if reasons:
+        raise PipelineError(
+            "runtime_only",
+            "Refusing --runtime-only refresh against a stale or incomplete build cache: "
+            + "; ".join(reasons)
+            + ". Run a full rebuild (without --runtime-only) to apply the Kit 1.5.1 "
+            "shaders, OpeningMovie transcode, and 256x128 Level 2.0 bootMovie.h264 fixes.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3954,6 +4072,15 @@ def main(argv: list[str] | None = None) -> int:
             exefs_opt = _resolve_win_short_path(args.exefs_dir.resolve()) if args.exefs_dir else None
             romfs_opt = _resolve_win_short_path(args.romfs_dir.resolve()) if args.romfs_dir else None
             icon_opt = _resolve_win_short_path(args.control_icon.resolve()) if args.control_icon else None
+            shader_variants_opt = _resolve_win_short_path(args.shader_variants.resolve()) if args.shader_variants else None
+            _validate_runtime_only_cache(
+                kit=kit,
+                work_dir=work_dir,
+                out_title_dir=out_title_dir,
+                ckpt=ckpt,
+                shader_variants=shader_variants_opt,
+                allow_empty_variants=args.allow_empty_variants,
+            )
             summary = stage_5_stage_title(
                 kit=kit,
                 exefs_dir=exefs_opt,

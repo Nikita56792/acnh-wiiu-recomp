@@ -33,7 +33,7 @@ on:
       kit_version:
         description: "Builder kit version tag (kitVersion in acnh-builder-kit-manifest.json)"
         required: true
-        default: "1.5.0"
+        default: "1.5.1"
         type: string
       runtime_version:
         description: "Runtime pack version tag (ACNH_WiiU_Runtime_<runtime_version>.zip)"
@@ -769,11 +769,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          WORK="${PWD}/work/ffbuild"
-          mkdir -p "$WORK/prefix" work/host-bin
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkgconf
+          fi
+          REPO_ROOT="${PWD}"
+          WORK="${REPO_ROOT}/work/ffbuild"
+          mkdir -p "$WORK/prefix" "${REPO_ROOT}/work/host-bin"
           cd "$WORK"
-          curl -fsSL "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2" -o x264.tar.bz2
-          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" -o ffmpeg.tar.xz
+          curl -fsSL --retry 3 "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2" -o x264.tar.bz2
+          curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" -o ffmpeg.tar.xz
           tar -xjf x264.tar.bz2
           tar -xJf ffmpeg.tar.xz
 
@@ -807,7 +811,10 @@ jobs:
               --enable-indev=lavfi
           make -j"$(sysctl -n hw.ncpu)" ffmpeg ffprobe
           strip -x ffmpeg ffprobe
-          cp ffmpeg ffprobe "${GITHUB_WORKSPACE}/work/host-bin/"
+          codesign -f -s - ffmpeg ffprobe
+          codesign --verify --strict ffmpeg ffprobe
+          cp ffmpeg ffprobe "${REPO_ROOT}/work/host-bin/"
+          cd "$REPO_ROOT"
           rm -rf "$WORK"
 
       - name: Build minimal 100%-static musl x264 + FFmpeg 7.1.1 (Linux x64)
@@ -815,12 +822,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          WORK="${PWD}/work/ffbuild"
-          mkdir -p "$WORK/prefix" work/host-bin
+          REPO_ROOT="${PWD}"
+          WORK="${REPO_ROOT}/work/ffbuild"
+          mkdir -p "$WORK/prefix" "${REPO_ROOT}/work/host-bin"
           cd "$WORK"
-          curl -fsSL "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o zlib.tar.gz
-          curl -fsSL "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2" -o x264.tar.bz2
-          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" -o ffmpeg.tar.xz
+          curl -fsSL --retry 3 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o zlib.tar.gz
+          curl -fsSL --retry 3 "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2" -o x264.tar.bz2
+          curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" -o ffmpeg.tar.xz
           tar -xzf zlib.tar.gz
           tar -xjf x264.tar.bz2
           tar -xJf ffmpeg.tar.xz
@@ -857,7 +865,8 @@ jobs:
               --enable-indev=lavfi
           make -j"$(nproc)" ffmpeg ffprobe
           strip -s ffmpeg ffprobe
-          cp ffmpeg ffprobe "${GITHUB_WORKSPACE}/work/host-bin/"
+          cp ffmpeg ffprobe "${REPO_ROOT}/work/host-bin/"
+          cd "$REPO_ROOT"
           rm -rf "$WORK"
 
       - name: Build minimal 100%-static MinGW-w64 x264 + FFmpeg 7.1.1 (Windows x64)
@@ -865,11 +874,12 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          WORK="${PWD}/work/ffbuild"
-          mkdir -p "$WORK/prefix" work/host-bin
+          REPO_ROOT="${PWD}"
+          WORK="${REPO_ROOT}/work/ffbuild"
+          mkdir -p "$WORK/prefix" "${REPO_ROOT}/work/host-bin"
           cd "$WORK"
-          curl -fsSL "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2" -o x264.tar.bz2
-          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" -o ffmpeg.tar.xz
+          curl -fsSL --retry 3 "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2" -o x264.tar.bz2
+          curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" -o ffmpeg.tar.xz
           tar -xjf x264.tar.bz2
           tar -xJf ffmpeg.tar.xz
 
@@ -901,7 +911,8 @@ jobs:
               --enable-indev=lavfi
           make -j"$(nproc)" ffmpeg.exe ffprobe.exe
           strip -s ffmpeg.exe ffprobe.exe
-          cp ffmpeg.exe ffprobe.exe ../../work/host-bin/
+          cp ffmpeg.exe ffprobe.exe "${REPO_ROOT}/work/host-bin/"
+          cd "$REPO_ROOT"
           rm -rf "$WORK"
 
       - name: Build OS-specific acnh-builder-kit & run clean-room audit
@@ -1048,6 +1059,20 @@ jobs:
           work\win-smoke\bin\ffprobe.exe -version 2>&1 | C:\Windows\System32\findstr.exe /C:"ffprobe version" >nul
           if errorlevel 1 goto fail_win_bin
 
+          echo === Clean-PATH FFmpeg lavfi + libx264 + ffprobe execution smoke test ===
+          work\win-smoke\bin\ffmpeg.exe -y -hide_banner -loglevel error -f lavfi -i "color=c=#7cd0da:s=256x128:r=30:d=0.5" -r 30 -t 0.5 -c:v libx264 -profile:v main -level:v 2.0 -pix_fmt yuv420p -bf 0 -refs 2 -b:v 250k -maxrate 350k -bufsize 500k -x264-params "repeat-headers=1:aud=1:annexb=1" -bsf:v h264_mp4toannexb -f h264 work\win-smoke\smoke_boot.h264
+          if errorlevel 1 goto fail_win_bin
+          work\win-smoke\bin\ffprobe.exe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,level -of default=nw=1 work\win-smoke\smoke_boot.h264 > work\win-smoke\smoke_probe.txt
+          if errorlevel 1 goto fail_win_bin
+          C:\Windows\System32\findstr.exe /C:"codec_name=h264" work\win-smoke\smoke_probe.txt >nul
+          if errorlevel 1 goto fail_win_bin
+          C:\Windows\System32\findstr.exe /C:"width=256" work\win-smoke\smoke_probe.txt >nul
+          if errorlevel 1 goto fail_win_bin
+          C:\Windows\System32\findstr.exe /C:"height=128" work\win-smoke\smoke_probe.txt >nul
+          if errorlevel 1 goto fail_win_bin
+          C:\Windows\System32\findstr.exe /C:"level=20" work\win-smoke\smoke_probe.txt >nul
+          if errorlevel 1 goto fail_win_bin
+
           echo Windows clean-PATH smoke test PASSED!
           rmdir /s /q work\win-smoke
           exit /b 0
@@ -1095,6 +1120,21 @@ jobs:
                 "/kit/bin/${tool}" -version | awk "NR==1"
               done
 
+              echo "=== Testing FFmpeg lavfi + libx264 + ffprobe under debian:12-slim ==="
+              /kit/bin/ffmpeg -y -hide_banner -loglevel error \
+                -f lavfi -i "color=c=#7cd0da:s=256x128:r=30:d=0.5" \
+                -r 30 -t 0.5 \
+                -c:v libx264 -profile:v main -level:v 2.0 -pix_fmt yuv420p \
+                -bf 0 -refs 2 -b:v 250k -maxrate 350k -bufsize 500k \
+                -x264-params "repeat-headers=1:aud=1:annexb=1" \
+                -bsf:v h264_mp4toannexb -f h264 /tmp/smoke_boot.h264
+              probe_out="$(/kit/bin/ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,level -of default=nw=1 /tmp/smoke_boot.h264)"
+              printf "%s\n" "$probe_out"
+              printf "%s\n" "$probe_out" | grep -q "^codec_name=h264$"
+              printf "%s\n" "$probe_out" | grep -q "^width=256$"
+              printf "%s\n" "$probe_out" | grep -q "^height=128$"
+              printf "%s\n" "$probe_out" | grep -q "^level=20$"
+
               if [[ "$INCLUDE_PYTHON" == "true" ]]; then
                 echo "=== Testing bundled Python 6-package imports under debian:12-slim ==="
                 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
@@ -1111,6 +1151,95 @@ jobs:
               echo "Debian 12 clean-container smoke test PASSED!"
             '
           rm -rf work/linux-smoke
+
+      - name: Clean-environment macOS smoke test (codesign + lavfi/libx264/png/pcm_s16be/ffprobe)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf work/macos-smoke
+          mkdir -p work/macos-smoke
+          tar -xzf "dist/${{ matrix.platform_key }}/acnh-builder-kit-${{ matrix.platform_key }}.${{ matrix.archive_ext }}" -C work/macos-smoke
+
+          echo "=== Verifying macOS codesign --verify --strict across bin/* ==="
+          for bin_f in work/macos-smoke/bin/*; do
+            [[ -f "$bin_f" && ! -L "$bin_f" ]] || continue
+            if file "$bin_f" | grep -q "Mach-O"; then
+              codesign --verify --strict "$bin_f"
+              echo "  codesign OK: $(basename "$bin_f")"
+            fi
+          done
+
+          echo "=== Testing bin/* native helpers under clean PATH (/usr/bin:/bin) ==="
+          for tool in bars_ima_baker texdecode_cli maxwell_cli glslcompiler; do
+            set +e
+            out="$(env -i PATH=/usr/bin:/bin "work/macos-smoke/bin/${tool}" 2>&1)"
+            rc=$?
+            set -e
+            first_line="$(printf "%s\n" "$out" | awk "NR==1")"
+            echo "  ${tool}: rc=${rc} | ${first_line}"
+            if [[ "$rc" -ge 126 ]]; then
+              echo "ERROR: ${tool} failed to execute (rc=${rc}): ${out}" >&2
+              exit 1
+            fi
+            if ! printf "%s\n" "$out" | grep -E "Usage|texdecode_cli" >/dev/null; then
+              echo "ERROR: unexpected output from ${tool}: ${out}" >&2
+              exit 1
+            fi
+          done
+
+          env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffmpeg -version | awk "NR==1"
+          env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffprobe -version | awk "NR==1"
+
+          echo "=== Testing macOS FFmpeg lavfi + libx264 + png + pcm_s16be + ffprobe ==="
+          env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffmpeg -y -hide_banner -loglevel error \
+            -f lavfi -i "color=c=#7cd0da:s=256x128:r=30:d=0.5" \
+            -r 30 -t 0.5 \
+            -c:v libx264 -profile:v main -level:v 2.0 -pix_fmt yuv420p \
+            -bf 0 -refs 2 -b:v 250k -maxrate 350k -bufsize 500k \
+            -x264-params "repeat-headers=1:aud=1:annexb=1" \
+            -bsf:v h264_mp4toannexb -f h264 work/macos-smoke/smoke_boot.h264
+          h264_probe="$(env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,level -of default=nw=1 work/macos-smoke/smoke_boot.h264)"
+          printf "%s\n" "$h264_probe"
+          printf "%s\n" "$h264_probe" | grep -q "^codec_name=h264$"
+          printf "%s\n" "$h264_probe" | grep -q "^width=256$"
+          printf "%s\n" "$h264_probe" | grep -q "^height=128$"
+          printf "%s\n" "$h264_probe" | grep -q "^level=20$"
+
+          env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffmpeg -y -hide_banner -loglevel error \
+            -f lavfi -i "color=c=#7cd0da:s=64x64:r=1:d=1" \
+            -frames:v 1 -c:v png -f image2 work/macos-smoke/smoke_frame.png
+          png_probe="$(env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of default=nw=1 work/macos-smoke/smoke_frame.png)"
+          printf "%s\n" "$png_probe"
+          printf "%s\n" "$png_probe" | grep -q "^codec_name=png$"
+          printf "%s\n" "$png_probe" | grep -q "^width=64$"
+          printf "%s\n" "$png_probe" | grep -q "^height=64$"
+
+          python3 -c 'import pathlib, struct; pathlib.Path("work/macos-smoke/smoke_in.s16le").write_bytes(struct.pack("<hh", 1234, -1234) * 12000)'
+          env -i PATH=/usr/bin:/bin work/macos-smoke/bin/ffmpeg -y -hide_banner -loglevel error \
+            -f s16le -ar 48000 -ac 2 -i work/macos-smoke/smoke_in.s16le \
+            -af "afade=t=in:st=0:d=0.05,volume=0.85" \
+            -ar 48000 -ac 2 -c:a pcm_s16be -f s16be work/macos-smoke/smoke_out.s16be.pcm
+          test -s work/macos-smoke/smoke_out.s16be.pcm
+          pcm_sz="$(stat -f%z work/macos-smoke/smoke_out.s16be.pcm)"
+          echo "  pcm_s16be output bytes: ${pcm_sz}"
+          test "$pcm_sz" -eq 48000
+
+          if [[ "${{ inputs.include_python }}" == "true" ]]; then
+            echo "=== Testing bundled Python 6-package imports under clean PATH ==="
+            env -i PATH=/usr/bin:/bin PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+              work/macos-smoke/python/bin/python3 -s -c "import sys, unicorn, etcpak, lz4.block, numpy, PIL.Image, zstandard; assert sys.version_info >= (3, 10); print('MACOS CLEAN-PATH PYTHON OK:', sys.version.split()[0])"
+          fi
+
+          if [[ "${{ inputs.include_devkitpro }}" == "true" ]]; then
+            echo "=== Testing bundled powerpc-eabi-gcc under clean PATH ==="
+            printf "int acnh_smoke_add(int a, int b) { return a + b; }\n" > work/macos-smoke/smoke.c
+            env -i PATH=/usr/bin:/bin work/macos-smoke/devkitpro/devkitPPC/bin/powerpc-eabi-gcc -O2 -mcpu=750 -meabi -c work/macos-smoke/smoke.c -o work/macos-smoke/smoke.o
+            env -i PATH=/usr/bin:/bin work/macos-smoke/devkitpro/devkitPPC/bin/powerpc-eabi-size work/macos-smoke/smoke.o
+          fi
+
+          echo "macOS clean-environment smoke test PASSED!"
+          rm -rf work/macos-smoke
 
       - name: Upload platform builder kit artifact
         uses: actions/upload-artifact@v4

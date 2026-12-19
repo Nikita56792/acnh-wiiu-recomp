@@ -31,18 +31,26 @@ def clone_file(src: Path, dst: Path):
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() or dst.is_symlink():
         dst.unlink()
-    rc = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True)
-    if rc.returncode != 0:
-        shutil.copy2(src, dst)
+    try:
+        rc = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True)
+        if rc.returncode == 0:
+            return
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
+    shutil.copy2(src, dst)
 
 
 def clone_tree(src: Path, dst: Path):
     if dst.exists() or dst.is_symlink():
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    rc = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True)
-    if rc.returncode != 0:
-        shutil.copytree(src, dst)
+    try:
+        rc = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True)
+        if rc.returncode == 0:
+            return
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
+    shutil.copytree(src, dst)
 
 
 SHT_NOBITS       = 0x00000008

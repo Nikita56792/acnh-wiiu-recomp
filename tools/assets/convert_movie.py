@@ -29,7 +29,7 @@ DEFAULT_OUT_DIR = Path(
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
-def find_bin(name: str) -> str:
+def find_tool(name: str) -> str:
     if sys.platform == "win32" and not name.lower().endswith(".exe"):
         names = (f"{name}.exe", name)
     else:
@@ -43,6 +43,31 @@ def find_bin(name: str) -> str:
             if Path(cand).is_file():
                 return cand
     raise FileNotFoundError(f"Required tool not found on PATH: {name}")
+
+
+find_bin = find_tool
+
+
+def _parse_rate_kbps(rate_str: str) -> int:
+    """Convert an FFmpeg bitrate string (e.g. '6000k', '6M', '6000000') to integer kbps for x264."""
+    s = rate_str.strip().lower()
+    if s.endswith("kbps"):
+        val = float(s[:-4])
+    elif s.endswith("k"):
+        val = float(s[:-1])
+    elif s.endswith("mbps"):
+        val = float(s[:-4]) * 1000.0
+    elif s.endswith("m"):
+        val = float(s[:-1]) * 1000.0
+    elif s.endswith("bps"):
+        val = float(s[:-3]) / 1000.0
+    else:
+        raw = float(s)
+        val = raw / 1000.0 if raw >= 100000.0 else raw
+    kbps = int(round(val))
+    if kbps <= 0:
+        raise ValueError(f"Invalid positive bitrate value: {rate_str!r}")
+    return kbps
 
 
 def ffprobe_json(ffprobe: str, path: Path) -> dict:
@@ -59,12 +84,36 @@ def ffprobe_json(ffprobe: str, path: Path) -> dict:
     return json.loads(proc.stdout)
 
 
-def convert_movie(src: Path, out_dir: Path, bitrate: str = "4500k", maxrate: str = "6000k") -> dict:
+def convert_movie(
+    src: Path,
+    out_dir: Path,
+    bitrate: str = "4500k",
+    maxrate: str = "6000k",
+    ffmpeg_bin: Path | str | None = None,
+    ffprobe_bin: Path | str | None = None,
+) -> dict:
     if not src.is_file():
         raise FileNotFoundError(f"Source movie not found: {src}")
 
-    ffmpeg = find_bin("ffmpeg")
-    ffprobe = find_bin("ffprobe")
+    if ffmpeg_bin is not None:
+        ffmpeg_p = Path(ffmpeg_bin).resolve()
+        if not ffmpeg_p.is_file():
+            raise FileNotFoundError(f"Explicit --ffmpeg binary not found: {ffmpeg_bin}")
+        ffmpeg = str(ffmpeg_p)
+    else:
+        ffmpeg = find_tool("ffmpeg")
+
+    if ffprobe_bin is not None:
+        ffprobe_p = Path(ffprobe_bin).resolve()
+        if not ffprobe_p.is_file():
+            raise FileNotFoundError(f"Explicit --ffprobe binary not found: {ffprobe_bin}")
+        ffprobe = str(ffprobe_p)
+    else:
+        ffprobe = find_tool("ffprobe")
+
+    vbv_maxrate_k = _parse_rate_kbps(maxrate)
+    vbv_bufsize_k = max(8000, vbv_maxrate_k)
+
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stem = src.stem
@@ -89,8 +138,8 @@ def convert_movie(src: Path, out_dir: Path, bitrate: str = "4500k", maxrate: str
         "-keyint_min", "30",
         "-b:v", bitrate,
         "-maxrate", maxrate,
-        "-bufsize", "8000k",
-        "-x264-params", "repeat-headers=1:aud=1:annexb=1:vbv-maxrate=6000:vbv-bufsize=8000",
+        "-bufsize", f"{vbv_bufsize_k}k",
+        "-x264-params", f"repeat-headers=1:aud=1:annexb=1:vbv-maxrate={vbv_maxrate_k}:vbv-bufsize={vbv_bufsize_k}",
         "-bsf:v", "h264_mp4toannexb",
         "-f", "h264",
         str(out_h264),
@@ -178,8 +227,17 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     ap.add_argument("--bitrate", default="4500k")
     ap.add_argument("--maxrate", default="6000k")
+    ap.add_argument("--ffmpeg", type=Path, default=None, help="Path to ffmpeg binary (default: search PATH)")
+    ap.add_argument("--ffprobe", type=Path, default=None, help="Path to ffprobe binary (default: search PATH)")
     args = ap.parse_args()
-    convert_movie(args.input.resolve(), args.out_dir.resolve(), args.bitrate, args.maxrate)
+    convert_movie(
+        args.input.resolve(),
+        args.out_dir.resolve(),
+        args.bitrate,
+        args.maxrate,
+        ffmpeg_bin=args.ffmpeg,
+        ffprobe_bin=args.ffprobe,
+    )
 
 
 if __name__ == "__main__":

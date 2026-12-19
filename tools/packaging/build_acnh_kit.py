@@ -64,7 +64,7 @@ PROJECT_ROOT = SCRIPT_DIR.parents[1]
 EXPECTED_TITLE_ID = "0005000021AC0001"
 EXPECTED_PRODUCT_CODE = "WUP-P-ACNH"
 MANIFEST_SCHEMA_VERSION = 1
-DEFAULT_KIT_VERSION = "1.5.0"
+DEFAULT_KIT_VERSION = "1.5.1"
 DEFAULT_MACOS_MAX_MINOS = "12.0"
 DEFAULT_LINUX_MAX_GLIBC = "2.36"
 DEFAULT_MIRROR_BASE_URL = "https://dl.parhelio.ru/releases"
@@ -1162,6 +1162,18 @@ def bundle_macos_non_system_dylibs(
     return bundled
 
 
+def _macos_verify_codesign(target: Path, codesign_bin: str) -> tuple[bool, str]:
+    r = subprocess.run(
+        [codesign_bin, "--verify", "--strict", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode == 0:
+        return True, ""
+    detail = (r.stderr or r.stdout or f"exit {r.returncode}").strip().splitlines()[0]
+    return False, detail
+
+
 def audit_macos_macho_tree(
     kit_stage_dir: Path,
     *,
@@ -1169,17 +1181,21 @@ def audit_macos_macho_tree(
     verbose: bool = True,
 ) -> dict[str, object]:
     """Read-only macOS Mach-O dylib/rpath audit + LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX minos gate
-    across bin/, devkitpro/, AND python/.
+    + strict `codesign --verify --strict` gate on bin/ across bin/, devkitpro/, AND python/.
     """
     if sys.platform != "darwin":
         return {}
     if not shutil.which("otool"):
         raise FileNotFoundError("macOS `otool` is required for Mach-O audit & minos verification")
+    codesign_bin = shutil.which("codesign")
+    if not codesign_bin:
+        raise FileNotFoundError("macOS `codesign` is required for bin/ signature verification")
 
     max_allowed = _parse_version_tuple(max_minos_str)
     area_stats: dict[str, dict[str, object]] = {}
     dylib_errors: list[str] = []
     minos_errors: list[str] = []
+    codesign_errors: list[str] = []
     python_minos_warnings: list[str] = []
 
     for area in ("bin", "devkitpro", "python"):
@@ -1199,6 +1215,11 @@ def audit_macos_macho_tree(
                 deps: list[str] = list(info["deps"])  # type: ignore[arg-type]
                 rpaths: list[str] = list(info["rpaths"])  # type: ignore[arg-type]
                 minos_list: list[tuple[int, ...]] = list(info["minos_versions"])  # type: ignore[arg-type]
+
+                if area == "bin":
+                    cs_ok, cs_err = _macos_verify_codesign(p, codesign_bin)
+                    if not cs_ok:
+                        codesign_errors.append(f"{rel}: codesign --verify --strict failed ({cs_err})")
 
                 if install_id and install_id.startswith(_MACOS_FORBIDDEN_PREFIXES):
                     dylib_errors.append(f"{rel}: forbidden LC_ID_DYLIB '{install_id}'")
@@ -1264,6 +1285,11 @@ def audit_macos_macho_tree(
             f"macOS Mach-O minos gate failed (max allowed {max_minos_str} for bin/ & devkitpro/, "
             f"{len(minos_errors)} violation(s)):\n  "
             + "\n  ".join(minos_errors[:30])
+        )
+    if codesign_errors:
+        all_errors.append(
+            f"macOS Mach-O codesign --verify --strict gate failed on bin/ ({len(codesign_errors)} violation(s)):\n  "
+            + "\n  ".join(codesign_errors[:30])
         )
     if all_errors:
         raise RuntimeError("\n".join(all_errors))
@@ -2644,59 +2670,78 @@ def _audit_kit_structure_and_bins(
 
     if target_os == "macos":
         max_minos_tuple = _parse_version_tuple(macos_max_minos)
-        for rel, data in sorted(bin_files.items()):
-            if not _is_macho_bytes(data):
-                continue
-            disk_p = bin_disk_paths.get(rel) if bin_disk_paths else None
-            if sys.platform == "darwin" and shutil.which("otool") and disk_p is not None and disk_p.is_file():
-                info = _macos_parse_otool_l(disk_p)
-            else:
-                info = _macos_parse_macho_bytes(data)
+        codesign_bin = shutil.which("codesign") if sys.platform == "darwin" else None
+        macho_items = [(rel, data) for rel, data in sorted(bin_files.items()) if _is_macho_bytes(data)]
+        with tempfile.TemporaryDirectory(prefix="acnh_audit_macho_") as cs_td:
+            cs_td_p = Path(cs_td)
+            for idx, (rel, data) in enumerate(macho_items):
+                disk_p = bin_disk_paths.get(rel) if bin_disk_paths else None
+                if sys.platform == "darwin" and shutil.which("otool") and disk_p is not None and disk_p.is_file():
+                    info = _macos_parse_otool_l(disk_p)
+                else:
+                    info = _macos_parse_macho_bytes(data)
 
-            install_id: str | None = info["install_id"]  # type: ignore[assignment]
-            deps: list[str] = list(info["deps"])  # type: ignore[arg-type]
-            rpaths: list[str] = list(info["rpaths"])  # type: ignore[arg-type]
-            minos_list: list[tuple[int, ...]] = list(info["minos_versions"])  # type: ignore[arg-type]
-
-            if install_id and install_id.startswith(_MACOS_FORBIDDEN_PREFIXES):
-                report.findings.append(
-                    AuditFinding("ERROR", rel, "macos-dylib", f"Forbidden LC_ID_DYLIB '{install_id}'")
-                )
-            for dep in deps:
-                if dep.startswith(_MACOS_FORBIDDEN_PREFIXES):
-                    report.findings.append(
-                        AuditFinding("ERROR", rel, "macos-dylib", f"Forbidden non-portable dylib dep '{dep}'")
-                    )
-                elif not dep.startswith(("/usr/lib/", "/System/Library/", "@loader_path/", "@executable_path/")):
-                    report.findings.append(
-                        AuditFinding("ERROR", rel, "macos-dylib", f"Unrelocated dylib dep '{dep}'")
-                    )
-                elif dep.startswith(("@loader_path/", "@executable_path/")):
-                    dep_rel = dep.split("/", 1)[1]
-                    if Path(dep_rel).name not in bin_names_exact:
+                if codesign_bin:
+                    if disk_p is not None and disk_p.is_file():
+                        cs_target = disk_p
+                    else:
+                        cs_target = cs_td_p / f"bin_{idx}_{Path(rel).name}"
+                        cs_target.write_bytes(data)
+                    cs_ok, cs_err = _macos_verify_codesign(cs_target, codesign_bin)
+                    if not cs_ok:
                         report.findings.append(
                             AuditFinding(
                                 "ERROR",
                                 rel,
-                                "macos-missing-dylib",
-                                f"Relative dylib dep '{dep}' not bundled in bin/",
+                                "macos-codesign",
+                                f"codesign --verify --strict failed: {cs_err}",
                             )
                         )
-            for rp in rpaths:
-                if rp.startswith(_MACOS_FORBIDDEN_PREFIXES) or not rp.startswith(("@loader_path", "@executable_path")):
+
+                install_id: str | None = info["install_id"]  # type: ignore[assignment]
+                deps: list[str] = list(info["deps"])  # type: ignore[arg-type]
+                rpaths: list[str] = list(info["rpaths"])  # type: ignore[arg-type]
+                minos_list: list[tuple[int, ...]] = list(info["minos_versions"])  # type: ignore[arg-type]
+
+                if install_id and install_id.startswith(_MACOS_FORBIDDEN_PREFIXES):
                     report.findings.append(
-                        AuditFinding("ERROR", rel, "macos-rpath", f"Non-portable LC_RPATH '{rp}'")
+                        AuditFinding("ERROR", rel, "macos-dylib", f"Forbidden LC_ID_DYLIB '{install_id}'")
                     )
-            for mv in minos_list:
-                if _version_gt(mv, max_minos_tuple):
-                    report.findings.append(
-                        AuditFinding(
-                            "ERROR",
-                            rel,
-                            "macos-minos",
-                            f"Mach-O minos {_format_version_tuple(mv)} > {macos_max_minos}",
+                for dep in deps:
+                    if dep.startswith(_MACOS_FORBIDDEN_PREFIXES):
+                        report.findings.append(
+                            AuditFinding("ERROR", rel, "macos-dylib", f"Forbidden non-portable dylib dep '{dep}'")
                         )
-                    )
+                    elif not dep.startswith(("/usr/lib/", "/System/Library/", "@loader_path/", "@executable_path/")):
+                        report.findings.append(
+                            AuditFinding("ERROR", rel, "macos-dylib", f"Unrelocated dylib dep '{dep}'")
+                        )
+                    elif dep.startswith(("@loader_path/", "@executable_path/")):
+                        dep_rel = dep.split("/", 1)[1]
+                        if Path(dep_rel).name not in bin_names_exact:
+                            report.findings.append(
+                                AuditFinding(
+                                    "ERROR",
+                                    rel,
+                                    "macos-missing-dylib",
+                                    f"Relative dylib dep '{dep}' not bundled in bin/",
+                                )
+                            )
+                for rp in rpaths:
+                    if rp.startswith(_MACOS_FORBIDDEN_PREFIXES) or not rp.startswith(("@loader_path", "@executable_path")):
+                        report.findings.append(
+                            AuditFinding("ERROR", rel, "macos-rpath", f"Non-portable LC_RPATH '{rp}'")
+                        )
+                for mv in minos_list:
+                    if _version_gt(mv, max_minos_tuple):
+                        report.findings.append(
+                            AuditFinding(
+                                "ERROR",
+                                rel,
+                                "macos-minos",
+                                f"Mach-O minos {_format_version_tuple(mv)} > {macos_max_minos}",
+                            )
+                        )
 
     elif target_os == "windows":
         for rel, data in sorted(bin_files.items()):
@@ -3475,6 +3520,7 @@ def stage_builder_kit(
     kit_info: dict[str, object] = {
         "schemaVersion": MANIFEST_SCHEMA_VERSION,
         "kitVersion": kit_version,
+        "kit_version": kit_version,
         "runtimeVersion": runtime_version,
         "titleId": EXPECTED_TITLE_ID,
         "productCode": EXPECTED_PRODUCT_CODE,

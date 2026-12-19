@@ -4800,19 +4800,19 @@ static void audio_wiiu_wake_audout_nonblocking(AudioOut *ao) {
 
 void audio_wiiu_emergency_mute(void) {
     // Strictly lock-free, allocation-free emergency silence for CPU exceptions & FATAL crashes:
-    // zeroes looping AX PCM rings + signals audio worker threads to stop so AX DSP never plays
-    // garbled looping noise before OSFatal().
+    // zeroes looping AX PCM rings BEFORE signaling audio worker threads to quit so Core 2 cannot
+    // concurrently call ax_stream_close() / free(ring_l/ring_r) while ax_ring_zero_range() runs.
     __atomic_store_n(&g_movie_pcm_active_flag, 0u, __ATOMIC_RELEASE);
     for (int i = 0; i < 4; i++) {
         AudioRenderer *r = __atomic_load_n(&g_active_renderers[i], __ATOMIC_ACQUIRE);
         if (r) {
-            __atomic_store_n(&r->quit, true, __ATOMIC_RELEASE);
             ax_ring_zero_range(&r->ax, 0u, AX_RING_SAMPLES);
+            __atomic_store_n(&r->quit, true, __ATOMIC_RELEASE);
         }
         AudioOut *ao = __atomic_load_n(&g_active_audouts[i], __ATOMIC_ACQUIRE);
         if (ao) {
-            __atomic_store_n(&ao->quit, true, __ATOMIC_RELEASE);
             ax_ring_zero_range(&ao->ax, 0u, AX_RING_SAMPLES);
+            __atomic_store_n(&ao->quit, true, __ATOMIC_RELEASE);
         }
     }
 }
