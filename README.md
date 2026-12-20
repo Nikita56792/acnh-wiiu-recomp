@@ -2,11 +2,20 @@
 
 Static recompilation port of ***Animal Crossing: New Horizons* (Nintendo Switch v1.0.0 → Nintendo Wii U)** — Title ID `0005000021AC0001` (`WUP-P-ACNH`) — targeting retail Cafe OS hardware (Espresso 3-core PowerPC 750CL @ 1.243 GHz + Latte R600/R700 GPU @ 550 MHz, 32 MiB MEM1 eDRAM, 1 GiB MEM2 DDR3).
 
-- **Current Milestone:** **Wave W.10.3-safe** (`2026-12-16`) — W.9 37-minute zero-crash retail core + 4 isolated user fixes + Tent-exit UI Draw / Worker1 concurrency fix
+- **Current Milestone:** **Wave W.10.5-safe** (`2026-12-20`) — builds on W.10.3-safe (W.9 37-minute zero-crash retail core + 4 isolated user fixes + Tent-exit UI Draw / Worker1 concurrency fix) with deferred `SoundUpdate` preCalc synchronization and `audren` `voice_apply_stop` stop→play reset fix
+- **Gameplay Video:** [Animal Crossing: New Horizons Wii U port (YouTube)](https://www.youtube.com/watch?v=qVywyFRl4sI)
 - **Source Target:** *Animal Crossing: New Horizons* v1.0.0 (`01006F8002326000`, AArch64 Little-Endian, NVN)
 - **Companion Framework & Porting Handbook:** [`switch-wiiu-recomp`](https://github.com/Nikita56792/switch-wiiu-recomp) — reusable Switch-to-Wii U static recompilation architecture, toolchain patterns, and hardware porting methodology distilled from this port
 
 > **Source-Only Repository:** This repository contains clean-room recompiler tooling, Cafe OS C runtime, native HLE implementations, shader translators, asset pipelines, and verification suites only. No copyrighted Nintendo ROMs, game assets, shaders, saves, console keys, or compiled game binaries are included.
+
+---
+
+## Gameplay Video
+
+[![Animal Crossing: New Horizons Wii U port](https://img.youtube.com/vi/qVywyFRl4sI/maxresdefault.jpg)](https://www.youtube.com/watch?v=qVywyFRl4sI)
+
+Watch on YouTube: [https://www.youtube.com/watch?v=qVywyFRl4sI](https://www.youtube.com/watch?v=qVywyFRl4sI)
 
 ---
 
@@ -263,8 +272,9 @@ This project is an independent reverse-engineering, static-recompilation, and sy
 ## Parhelio Links & Support
 
 - **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
+- **Gameplay Video:** [YouTube — Animal Crossing: New Horizons Wii U port](https://www.youtube.com/watch?v=qVywyFRl4sI)
 - **Documentation:** [Animal Crossing: New Horizons on Wii U (RU)](https://parhelio.ru/docs/games/animal-crossing/) · [EN](https://parhelio.ru/docs/en/games/animal-crossing/)
-- **Companion Toolkit:** [`switch-wiiu-recomp`](https://github.com/Nikita56792/switch-wiiu-recomp)
+- **Companion Toolkit & Sister Port:** [`switch-wiiu-recomp`](https://github.com/Nikita56792/switch-wiiu-recomp) · [`totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) (WIP)
 - **Parhelio Launcher (All-in-One BYOA):** [parhelio.ru/#launcher](https://parhelio.ru/#launcher) · [GitHub](https://github.com/Nikita56792/parhelio-launcher)
 - **Standalone ACNH Wii U Builder (GUI & CLI):** [Nikita56792/parhelio-builders](https://github.com/Nikita56792/parhelio-builders)
 - **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
