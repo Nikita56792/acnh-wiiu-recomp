@@ -240,6 +240,10 @@ __attribute__((weak)) int t22_try_dispatch_depth_shadow_c2(Cpu *c, uint64_t ds_o
 __attribute__((weak)) bool acnh_perf_depth_shadow_clean_off_active(void) {
     return false;
 }
+// Defensive SoundUpdate sync before AppSys::PreCalc / ActorMgr::calc (strong def in t14_wait.c)
+__attribute__((weak)) void game_hot_hle_t14_sync_deferred_sound(Cpu *c) {
+    (void)c;
+}
 #endif
 
 // ============================================================================
@@ -1885,6 +1889,9 @@ ACNH_HOT void hle_game_010967e0(Cpu *c) {
     c->x[0] = q4_ld64(m, (uint32_t)q4_ld64(m, 0x042d3c90u));
 #ifndef GAME_HOT_HLE_STANDALONE
     t53q_call_hle(c, hle_game_010d1f20, 0x010d1f20ull, 0x01096808ull);
+    // Guarantee Frame N's deferred SoundUpdate is joined before SoundMgr::preCalc /
+    // XLink::preCalc / ActorMgr::calc even if a paused bucket early-returned waitAll.
+    game_hot_hle_t14_sync_deferred_sound(c);
     t53q_call_hle(c, hle_game_0171d000, 0x0171d000ull, 0x0109680cull);
     t53q_call_hle(c, hle_game_021a7f80, 0x021a7f80ull, 0x01096810ull);
 #else

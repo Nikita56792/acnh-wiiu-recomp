@@ -42,8 +42,8 @@ void hle_game_031ff560(Cpu *c);
 void hle_game_031fedf0(Cpu *c);
 void hle_game_03200b70(Cpu *c);
 
-// Wave 20/21: Synchronize SoundUpdate (0x020512f0) deferred across AppSys::PostGSys,
-// AppSys::PostCtrlMgrCalc, and AppSys::PreCalc (called at start of next-frame SoundMgr::calc 0x02055e70).
+// Wave 20/21 + Tent Fanfare Fix: Synchronize SoundUpdate (0x020512f0) deferred across
+// AppSys::PostGSys and AppSys::PostCtrlMgrCalc before AppSys::PreCalc (0x01096808) / ActorMgr::calc.
 void game_hot_hle_t14_sync_deferred_sound(Cpu *c);
 
 // Wave W.4 Tent Light Fix 2A: Drain all pending/in-flight non-SoundUpdate AppJobMgr jobs

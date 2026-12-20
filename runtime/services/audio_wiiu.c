@@ -1476,6 +1476,36 @@ static inline bool voice_has_tail(const AudioRenderer *r, const Voice *v, int nc
     return false;
 }
 
+static void voice_apply_stop(AudioRenderer *r, Voice *v) {
+    int nch = v->chans > 6 ? 6 : v->chans;
+    if (nch > 0 && r->voices > 0) {
+        for (int i = 0; i < WB_COUNT; i++) {
+            int was_pending = (v->wb[i].sent == 0);
+            v->wb[i].sent = 1;
+            for (int c = 0; c < nch; c++) {
+                ChanState *cs = &r->chst[v->chan_ids[c] % r->voices];
+                if (cs->valid[i] || was_pending) {
+                    cs->wb_index = (cs->wb_index + 1u) % WB_COUNT;
+                    cs->consumed++;
+                }
+                cs->valid[i] = 0;
+            }
+        }
+        for (int c = 0; c < nch; c++) {
+            ChanState *cs = &r->chst[v->chan_ids[c] % r->voices];
+            cs->offset = 0; cs->played = 0; cs->fraction = 0; cs->loop_count = 0;
+            memset(cs->hist, 0, sizeof cs->hist);
+            memset(cs->bq, 0, sizeof cs->bq);
+            cs->pred_scale = cs->h0 = cs->h1 = 0;
+            cs->ima_addr = 0; cs->ima_pos = 0; cs->ima_pred = 0; cs->ima_step = 0; cs->ima_valid = 0;
+            cs->ima_loop_addr = 0; cs->ima_loop_pos = 0; cs->ima_loop_pred = 0; cs->ima_loop_step = 0; cs->ima_loop_valid = 0;
+            cs->tail_samples = 0; cs->tail_bq_frames = 0;
+        }
+    }
+    v->flush = 0;
+    v->play_state = 1;
+}
+
 static int voice_prepare(AudioRenderer *r, Voice *v) {
     int nch = v->chans > 6 ? 6 : v->chans;
     if (nch <= 0) return 0;
@@ -1514,25 +1544,7 @@ static int voice_prepare(AudioRenderer *r, Voice *v) {
         return voice_has_tail(r, v, nch) ? 1 : 0;
     }
     if (v->play_state == 2) {
-        for (int i = 0; i < WB_COUNT; i++) {
-            v->wb[i].sent = 1;
-            for (int c = 0; c < nch; c++) {
-                ChanState *cs = &r->chst[v->chan_ids[c] % r->voices];
-                if (cs->valid[i]) { cs->wb_index = (cs->wb_index + 1u) % WB_COUNT; cs->consumed++; }
-                cs->valid[i] = 0;
-            }
-        }
-        for (int c = 0; c < nch; c++) {
-            ChanState *cs = &r->chst[v->chan_ids[c] % r->voices];
-            cs->offset = 0; cs->played = 0; cs->fraction = 0; cs->loop_count = 0;
-            memset(cs->hist, 0, sizeof cs->hist);
-            memset(cs->bq, 0, sizeof cs->bq);
-            cs->pred_scale = cs->h0 = cs->h1 = 0;
-            cs->ima_addr = 0; cs->ima_pos = 0; cs->ima_pred = 0; cs->ima_step = 0; cs->ima_valid = 0;
-            cs->ima_loop_addr = 0; cs->ima_loop_pos = 0; cs->ima_loop_pred = 0; cs->ima_loop_step = 0; cs->ima_loop_valid = 0;
-            cs->tail_samples = 0; cs->tail_bq_frames = 0;
-        }
-        v->play_state = 1;
+        voice_apply_stop(r, v);
     }
     return 0;
 }
@@ -3704,7 +3716,10 @@ static void update_voice_be(AudioRenderer *r, Voice *v, const uint8_t *p, uint8_
     }
     v->in_use = 1;
     uint8_t ps = p[10];
-    if (ps == 0) v->play_state = 0;
+    if (ps == 0) {
+        if (v->play_state == 2) voice_apply_stop(r, v);
+        v->play_state = 0;
+    }
     else if (ps == 1) { if (v->play_state != 1) v->play_state = 2; }
     else if (ps == 2) v->play_state = 3;
 

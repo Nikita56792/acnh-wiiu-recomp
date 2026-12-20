@@ -831,11 +831,15 @@ ACNH_HOT void hle_game_031fedf0(Cpu *c) {
 //    Wave 20/21:
 //      - Actively steal & execute non-SoundUpdate queued jobs on Core 1's 2 MiB L2.
 //      - When called from AppSys::PostGSys (LR == 0x01096e58), or when SoundUpdate is
-//        already deferred at AppSys::PostCtrlMgrCalc (0x01096724) / AppSys::PreCalc
-//        (0x01096808), DO NOT steal SoundUpdate (0x020512f0), drain/wait all non-SoundUpdate
-//        jobs, and return immediately with ZERO wait once only SoundUpdate remains!
-//      - game_hot_hle_t14_sync_deferred_sound(c) syncs the deferred pool at the start of
-//        next-frame SoundMgr::calc (0x02055e70), giving SoundUpdate the full ~35 ms frame!
+//        already deferred at AppSys::PostCtrlMgrCalc (0x01096724), DO NOT steal
+//        SoundUpdate (0x020512f0), drain/wait all non-SoundUpdate jobs, and return
+//        immediately with ZERO wait once only SoundUpdate remains!
+//      - At AppSys::PreCalc (LR == 0x01096808), defer_sound is 0 so Frame N's SoundUpdate
+//        (which unconditionally wipes unlocked BGMMgr+0xd8 at 0x0204a440 -> 0x02046fa0!)
+//        ALWAYS finishes BEFORE Frame N+1's SoundMgr::preCalc / XLink::preCalc /
+//        ActorMgr::calc (prevents lost-update wiping one-shot tent CompFanfareState=0!).
+//      - game_hot_hle_t14_sync_deferred_sound(c) also remains as a defensive barrier at
+//        AppSys::PreCalc and next-frame SoundMgr::calc (0x02055e70).
 // ============================================================================
 
 #ifndef GAME_HOT_HLE_STANDALONE
@@ -1284,9 +1288,14 @@ ACNH_HOT void hle_game_031fe930(Cpu *c) {
         (uint64_t)pool == m_ld64(m, (uint32_t)app_jm + 8u) &&
         m_ld32(m, pool + 0x68u) == 2u) {
 
+        // Sync deferred SoundUpdate BEFORE AppSys::PreCalc (LR == 0x01096808) so Frame N's
+        // SoundUpdate (0x0204a440 -> 0x02046fa0 wiping unlocked BGMMgr+0xd8) never races
+        // Frame N+1's SoundMgr::preCalc / XLink::preCalc / ActorMgr::calc (e.g. one-shot
+        // tent placement CompFanfareState=0 at 0x01db38b0)! Still overlaps GPU swap +
+        // TaskMgr::beforeCalc + FrontFrameCalc + PostCtrlMgrCalc + PreSceneParalell.
         int defer_sound = (caller_lr == 0x01096e58ull ||
                            (__atomic_load_n(&s_deferred_sound_pool, __ATOMIC_ACQUIRE) == pool &&
-                            (caller_lr == 0x01096724ull || caller_lr == 0x01096808ull))) ? 1 : 0;
+                            caller_lr == 0x01096724ull)) ? 1 : 0;
 
     recheck_app_pool:
         if (t14_rt_unwinding()) {
