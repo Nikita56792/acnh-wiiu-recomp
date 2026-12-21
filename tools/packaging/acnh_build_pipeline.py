@@ -91,8 +91,9 @@ MAX_MAX_CODESIZE = 0x0E000000  # 224 MiB cap
 MAX_STAGED_FILES = 256
 MIN_SHADER_COUNT = 7000
 LIMIT_32BIT_PAK_BYTES = 2047 * 1024 * 1024
-META_ART_VERSION = 2
-BOOT_MOVIE_MAX_BYTES = 256 * 1024
+META_ART_VERSION = 3
+BOOT_MOVIE_MAX_BYTES = 81_920  # 80 KiB (0x14000) Cafe OS bootMovie.h264 hard ceiling
+BOOT_MOVIE_TARGET_MAX_BYTES = 78_000  # Safe encode target below retail (80,696 B) and 80 KiB cap
 
 TGA_FOOTER = b"\x00" * 8 + b"TRUEVISION-XFILE.\x00"
 TGA_SPECS: dict[str, tuple[int, int, int]] = {
@@ -1827,63 +1828,353 @@ def _h264_annexb_nal(nal_header: int, rbsp: bytes) -> bytes:
     return b"\x00\x00\x00\x01" + bytes([nal_header]) + bytes(epb)
 
 
-def synthesize_minimal_h264_annexb() -> bytes:
-    """Generate a 100% clean-room ITU-T H.264 Main L3.1 Annex-B single-frame IDR bitstream (16x16 I_PCM)."""
-    # 1. AUD (Access Unit Delimiter, primary_pic_type = 0 / I)
-    aud = b"\x00\x00\x00\x01\x09\x10"
+def _parse_h264_annexb_nals(data: bytes) -> list[tuple[int, int, bytes]]:
+    """Parse an H.264 Annex-B byte stream into [(start_code_offset, start_code_len, nal_bytes), ...]."""
+    nals: list[tuple[int, int, bytes]] = []
+    n = len(data)
+    starts: list[tuple[int, int]] = []
+    pos = 0
+    while pos < n:
+        idx = data.find(b"\x00\x00\x01", pos)
+        if idx < 0:
+            break
+        if idx > 0 and data[idx - 1] == 0:
+            # Ensure we do not overlap with the previous start code
+            if not starts or idx - 1 >= starts[-1][0] + starts[-1][1]:
+                starts.append((idx - 1, 4))
+            else:
+                starts.append((idx, 3))
+        else:
+            starts.append((idx, 3))
+        pos = idx + 3
 
-    # 2. SPS (Main Profile 77, constraint_set1_flag=1, Level 3.1, 16x16, pic_order_cnt_type=2)
+    for k, (sc_off, sc_len) in enumerate(starts):
+        nal_start = sc_off + sc_len
+        nal_end = starts[k + 1][0] if (k + 1) < len(starts) else n
+        nals.append((sc_off, sc_len, data[nal_start:nal_end]))
+    return nals
+
+
+def _normalize_h264_annexb(data: bytes) -> bytes:
+    """Strip AUD (9) and SEI (6) NAL units and normalize all remaining NAL start codes to 4-byte 00 00 00 01."""
+    out = bytearray()
+    for _sc_off, _sc_len, nal in _parse_h264_annexb_nals(data):
+        if not nal:
+            continue
+        nal_type = nal[0] & 0x1F
+        if nal_type in (6, 9):  # Strip SEI (x264 options text) and AUD (Cafe OS rejects leading AUD)
+            continue
+        out.extend(b"\x00\x00\x00\x01")
+        out.extend(nal)
+    return bytes(out)
+
+
+def _h264_rbsp_from_nal(nal: bytes) -> bytes:
+    """Remove H.264 emulation prevention bytes (00 00 03 -> 00 00) from NAL payload (after header byte)."""
+    payload = nal[1:]
+    out = bytearray()
+    i = 0
+    n = len(payload)
+    while i < n:
+        if i + 2 < n and payload[i] == 0 and payload[i + 1] == 0 and payload[i + 2] == 3:
+            out.extend((0, 0))
+            i += 3
+        else:
+            out.append(payload[i])
+            i += 1
+    return bytes(out)
+
+
+class _H264BitReader:
+    """Minimal ITU-T H.264 Exp-Golomb RBSP bit reader for strict Cafe OS SPS validation."""
+
+    def __init__(self, rbsp: bytes) -> None:
+        self._buf = rbsp
+        self._bit_pos = 0
+        self._total_bits = len(rbsp) * 8
+
+    def read_bits(self, nbits: int) -> int:
+        if self._bit_pos + nbits > self._total_bits:
+            raise ValueError("Unexpected end of H.264 SPS RBSP")
+        val = 0
+        for _ in range(nbits):
+            b = (self._buf[self._bit_pos >> 3] >> (7 - (self._bit_pos & 7))) & 1
+            val = (val << 1) | b
+            self._bit_pos += 1
+        return val
+
+    def read_ue(self) -> int:
+        zeros = 0
+        while self.read_bits(1) == 0:
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("Invalid Exp-Golomb code in H.264 SPS")
+        return ((1 << zeros) - 1) + (self.read_bits(zeros) if zeros else 0)
+
+    def read_se(self) -> int:
+        v = self.read_ue()
+        return (v + 1) // 2 if (v & 1) else -(v // 2)
+
+
+def _parse_h264_sps_info(sps_nal: bytes) -> dict[str, int]:
+    """Decode key Cafe OS invariants from an H.264 SPS NAL unit."""
+    br = _H264BitReader(_h264_rbsp_from_nal(sps_nal))
+    profile_idc = br.read_bits(8)
+    _constraints = br.read_bits(8)
+    level_idc = br.read_bits(8)
+    _sps_id = br.read_ue()
+
+    chroma_format_idc = 1
+    if profile_idc in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        chroma_format_idc = br.read_ue()
+        if chroma_format_idc == 3:
+            _sep_colour = br.read_bits(1)
+        _bd_luma = br.read_ue()
+        _bd_chroma = br.read_ue()
+        _qpprime = br.read_bits(1)
+        if br.read_bits(1):  # seq_scaling_matrix_present_flag
+            cnt = 12 if chroma_format_idc == 3 else 8
+            for idx in range(cnt):
+                if br.read_bits(1):
+                    sz = 16 if idx < 6 else 64
+                    last_scale = 8
+                    next_scale = 8
+                    for _ in range(sz):
+                        if next_scale != 0:
+                            delta = br.read_se()
+                            next_scale = (last_scale + delta + 256) % 256
+                        last_scale = last_scale if next_scale == 0 else next_scale
+
+    _log2_max_frame_num_m4 = br.read_ue()
+    poc_type = br.read_ue()
+    if poc_type == 0:
+        _log2_max_poc_lsb_m4 = br.read_ue()
+    elif poc_type == 1:
+        _delta_always_zero = br.read_bits(1)
+        _off_non_ref = br.read_se()
+        _off_top_bot = br.read_se()
+        cycle_len = br.read_ue()
+        for _ in range(cycle_len):
+            _ = br.read_se()
+
+    max_num_ref_frames = br.read_ue()
+    _gaps = br.read_bits(1)
+    pic_w_mbs = br.read_ue() + 1
+    pic_h_map_units = br.read_ue() + 1
+    frame_mbs_only = br.read_bits(1)
+    if not frame_mbs_only:
+        _mb_aff = br.read_bits(1)
+    _direct_8x8 = br.read_bits(1)
+    crop_left = crop_right = crop_top = crop_bottom = 0
+    if br.read_bits(1):  # frame_cropping_flag
+        crop_left = br.read_ue()
+        crop_right = br.read_ue()
+        crop_top = br.read_ue()
+        crop_bottom = br.read_ue()
+
+    sub_w = 2 if chroma_format_idc in (1, 2) else 1
+    sub_h = 2 if chroma_format_idc == 1 else 1
+    width = pic_w_mbs * 16 - (crop_left + crop_right) * sub_w
+    height = (2 - frame_mbs_only) * pic_h_map_units * 16 - (crop_top + crop_bottom) * sub_h * (2 - frame_mbs_only)
+
+    ar_present = 0
+    ar_idc = 0
+    sar_w = 1
+    sar_h = 1
+    if br.read_bits(1):  # vui_parameters_present_flag
+        ar_present = br.read_bits(1)
+        if ar_present:
+            ar_idc = br.read_bits(8)
+            if ar_idc == 255:
+                sar_w = br.read_bits(16)
+                sar_h = br.read_bits(16)
+
+    return {
+        "profile_idc": profile_idc,
+        "level_idc": level_idc,
+        "poc_type": poc_type,
+        "max_num_ref_frames": max_num_ref_frames,
+        "width": width,
+        "height": height,
+        "ar_present": ar_present,
+        "ar_idc": ar_idc,
+        "sar_w": sar_w,
+        "sar_h": sar_h,
+    }
+
+
+def _validate_boot_movie_h264_bytes(data: bytes, stage: str = "verify", label: str = "bootMovie.h264") -> dict[str, int]:
+    """Fail-closed Wii U Cafe OS H.264 Annex-B validator for meta/bootMovie.h264."""
+    sz = len(data)
+    _require(
+        0 < sz <= BOOT_MOVIE_MAX_BYTES,
+        stage,
+        f"{label} size {sz:,} B outside valid Wii U Cafe OS range (1..{BOOT_MOVIE_MAX_BYTES:,} B / 80 KiB)",
+    )
+    _require(
+        data.startswith(b"\x00\x00\x00\x01\x67"),
+        stage,
+        f"{label} must start at offset 0 with 4-byte start code + SPS (00 00 00 01 67), got {data[:8].hex()}",
+    )
+
+    nals = _parse_h264_annexb_nals(data)
+    _require(len(nals) >= 3, stage, f"{label} has too few H.264 Annex-B NAL units ({len(nals)})")
+    _require(nals[0][0] == 0 and nals[0][1] == 4, stage, f"{label} first NAL must start at byte 0 with 4-byte start code")
+
+    sps_nals: list[bytes] = []
+    pps_count = 0
+    idr_count = 0
+    vcl_count = 0
+    bad_vcl_sc = 0
+    aud_count = 0
+
+    for _sc_off, sc_len, nal in nals:
+        _require(len(nal) > 0, stage, f"{label} contains empty NAL unit")
+        nal_type = nal[0] & 0x1F
+        if nal_type == 9:
+            aud_count += 1
+        elif nal_type == 7:
+            sps_nals.append(nal)
+        elif nal_type == 8:
+            pps_count += 1
+        elif nal_type == 5:
+            idr_count += 1
+            vcl_count += 1
+            if sc_len != 4:
+                bad_vcl_sc += 1
+        elif nal_type in (1, 2, 3, 4):
+            vcl_count += 1
+            if sc_len != 4:
+                bad_vcl_sc += 1
+
+    _require(aud_count == 0, stage, f"{label} contains forbidden AUD NAL unit(s) (count={aud_count}; Cafe OS requires 0)")
+    _require(len(sps_nals) == 1, stage, f"{label} must have exactly 1 SPS NAL (single-GOP), found {len(sps_nals)}")
+    _require(pps_count == 1, stage, f"{label} must have exactly 1 PPS NAL (single-GOP), found {pps_count}")
+    _require(idr_count == 1, stage, f"{label} must have exactly 1 IDR NAL (single-GOP), found {idr_count}")
+    _require(
+        bad_vcl_sc == 0,
+        stage,
+        f"{label} has {bad_vcl_sc} VCL frame NAL(s) using 3-byte 00 00 01 start code instead of 4-byte 00 00 00 01",
+    )
+
+    try:
+        sps_info = _parse_h264_sps_info(sps_nals[0])
+    except Exception as exc:
+        raise PipelineError(stage, f"{label} failed SPS RBSP decode: {exc}") from exc
+
+    _require(
+        sps_info["width"] == 256 and sps_info["height"] == 128,
+        stage,
+        f"{label} SPS resolution must be 256x128, got {sps_info['width']}x{sps_info['height']}",
+    )
+    _require(
+        sps_info["level_idc"] <= 20,
+        stage,
+        f"{label} SPS level_idc must be <= 20 (Level 2.0), got {sps_info['level_idc']}",
+    )
+    _require(
+        sps_info["poc_type"] == 0,
+        stage,
+        f"{label} SPS pic_order_cnt_type must be 0, got {sps_info['poc_type']}",
+    )
+    if sps_info["ar_present"]:
+        _require(
+            sps_info["ar_idc"] == 1 or (sps_info["ar_idc"] == 255 and sps_info["sar_w"] == sps_info["sar_h"]),
+            stage,
+            f"{label} SPS has non-square SAR (ar_idc={sps_info['ar_idc']}, sar={sps_info['sar_w']}:{sps_info['sar_h']}); expected 1:1 or omitted",
+        )
+
+    sps_info["size_bytes"] = sz
+    sps_info["vcl_frames"] = vcl_count
+    return sps_info
+
+
+def synthesize_minimal_h264_annexb() -> bytes:
+    """Generate a 100% clean-room Cafe OS H.264 High@L2.0 Annex-B single-frame IDR (256x128, poc_type=0, 0 AUD)."""
+    # 1. SPS: High Profile (100), constraints=0x00, Level 2.0 (20), 256x128 (16x8 MBs), poc_type=0, 30000/1001 fps
     sps = _H264BitWriter()
-    sps.write_bits(77, 8)   # profile_idc = Main
-    sps.write_bits(0x40, 8) # constraint_set1_flag = 1
-    sps.write_bits(31, 8)   # level_idc = 3.1
-    sps.write_ue(0)         # seq_parameter_set_id
-    sps.write_ue(0)         # log2_max_frame_num_minus4 (4-bit frame_num)
-    sps.write_ue(2)         # pic_order_cnt_type = 2
-    sps.write_ue(0)         # max_num_ref_frames
-    sps.write_bit(0)        # gaps_in_frame_num_value_allowed_flag
-    sps.write_ue(0)         # pic_width_in_mbs_minus1 (1 MB = 16 px)
-    sps.write_ue(0)         # pic_height_in_map_units_minus1 (1 MB = 16 px)
-    sps.write_bit(1)        # frame_mbs_only_flag
-    sps.write_bit(1)        # direct_8x8_inference_flag
-    sps.write_bit(0)        # frame_cropping_flag
-    sps.write_bit(0)        # vui_parameters_present_flag
+    sps.write_bits(100, 8)    # profile_idc = High
+    sps.write_bits(0x00, 8)   # constraint_set flags = 0
+    sps.write_bits(20, 8)     # level_idc = 2.0
+    sps.write_ue(0)           # seq_parameter_set_id
+    sps.write_ue(1)           # chroma_format_idc = 1 (4:2:0)
+    sps.write_ue(0)           # bit_depth_luma_minus8 = 0
+    sps.write_ue(0)           # bit_depth_chroma_minus8 = 0
+    sps.write_bit(0)          # qpprime_y_zero_transform_bypass_flag = 0
+    sps.write_bit(0)          # seq_scaling_matrix_present_flag = 0
+    sps.write_ue(0)           # log2_max_frame_num_minus4 (4-bit frame_num)
+    sps.write_ue(0)           # pic_order_cnt_type = 0
+    sps.write_ue(2)           # log2_max_pic_order_cnt_lsb_minus4 (6-bit pic_order_cnt_lsb)
+    sps.write_ue(1)           # max_num_ref_frames = 1
+    sps.write_bit(0)          # gaps_in_frame_num_value_allowed_flag
+    sps.write_ue(15)          # pic_width_in_mbs_minus1 (16 MBs = 256 px)
+    sps.write_ue(7)           # pic_height_in_map_units_minus1 (8 MBs = 128 px)
+    sps.write_bit(1)          # frame_mbs_only_flag
+    sps.write_bit(1)          # direct_8x8_inference_flag
+    sps.write_bit(0)          # frame_cropping_flag
+    sps.write_bit(1)          # vui_parameters_present_flag = 1
+    sps.write_bit(0)          # aspect_ratio_info_present_flag = 0 (square SAR)
+    sps.write_bit(0)          # overscan_info_present_flag = 0
+    sps.write_bit(0)          # video_signal_type_present_flag = 0
+    sps.write_bit(0)          # chroma_loc_info_present_flag = 0
+    sps.write_bit(1)          # timing_info_present_flag = 1
+    sps.write_bits(1001, 32)  # num_units_in_tick
+    sps.write_bits(60000, 32) # time_scale (30000/1001 fps = 29.97)
+    sps.write_bit(0)          # fixed_frame_rate_flag = 0
+    sps.write_bit(0)          # nal_hrd_parameters_present_flag = 0
+    sps.write_bit(0)          # vcl_hrd_parameters_present_flag = 0
+    sps.write_bit(0)          # pic_struct_present_flag = 0
+    sps.write_bit(0)          # bitstream_restriction_flag = 0
     sps_nal = _h264_annexb_nal(0x67, sps.finish_rbsp())
 
-    # 3. PPS (CAVLC, single slice group)
+    # 2. PPS (CAVLC, single slice group)
     pps = _H264BitWriter()
-    pps.write_ue(0)         # pic_parameter_set_id
-    pps.write_ue(0)         # seq_parameter_set_id
-    pps.write_bit(0)        # entropy_coding_mode_flag (CAVLC)
-    pps.write_bit(0)        # bottom_field_pic_order_in_frame_present_flag
-    pps.write_ue(0)         # num_slice_groups_minus1
-    pps.write_ue(0)         # num_ref_idx_l0_default_active_minus1
-    pps.write_ue(0)         # num_ref_idx_l1_default_active_minus1
-    pps.write_bit(0)        # weighted_pred_flag
-    pps.write_bits(0, 2)    # weighted_bipred_idc
-    pps.write_se(0)         # pic_init_qp_minus26
-    pps.write_se(0)         # pic_init_qs_minus26
-    pps.write_se(0)         # chroma_qp_index_offset
-    pps.write_bit(0)        # deblocking_filter_control_present_flag
-    pps.write_bit(0)        # constrained_intra_pred_flag
-    pps.write_bit(0)        # redundant_pic_cnt_present_flag
+    pps.write_ue(0)           # pic_parameter_set_id
+    pps.write_ue(0)           # seq_parameter_set_id
+    pps.write_bit(0)          # entropy_coding_mode_flag (CAVLC)
+    pps.write_bit(0)          # bottom_field_pic_order_in_frame_present_flag
+    pps.write_ue(0)           # num_slice_groups_minus1
+    pps.write_ue(0)           # num_ref_idx_l0_default_active_minus1
+    pps.write_ue(0)           # num_ref_idx_l1_default_active_minus1
+    pps.write_bit(0)          # weighted_pred_flag
+    pps.write_bits(0, 2)      # weighted_bipred_idc
+    pps.write_se(0)           # pic_init_qp_minus26
+    pps.write_se(0)           # pic_init_qs_minus26
+    pps.write_se(0)           # chroma_qp_index_offset
+    pps.write_bit(0)          # deblocking_filter_control_present_flag
+    pps.write_bit(0)          # constrained_intra_pred_flag
+    pps.write_bit(0)          # redundant_pic_cnt_present_flag
     pps_nal = _h264_annexb_nal(0x68, pps.finish_rbsp())
 
-    # 4. IDR Slice (I_PCM 16x16 macroblock filled with soft island teal YCbCr)
+    # 3. IDR Slice: 16x8 I_PCM macroblocks (~49.4 KiB <= 80 KiB) painted with bright island sky/ocean/beach bands
     idr = _H264BitWriter()
-    idr.write_ue(0)         # first_mb_in_slice
-    idr.write_ue(7)         # slice_type = 7 (All-I)
-    idr.write_ue(0)         # pic_parameter_set_id
-    idr.write_bits(0, 4)    # frame_num
-    idr.write_ue(0)         # idr_pic_id
-    idr.write_bit(0)        # no_output_of_prior_pics_flag
-    idr.write_bit(0)        # long_term_reference_flag
-    idr.write_se(0)         # slice_qp_delta
-    idr.write_ue(25)        # mb_type = 25 (I_PCM)
-    idr.write_bytes(b"\xBA" * 256 + b"\x8A" * 64 + b"\x66" * 64)
+    idr.write_ue(0)           # first_mb_in_slice
+    idr.write_ue(7)           # slice_type = 7 (All-I)
+    idr.write_ue(0)           # pic_parameter_set_id
+    idr.write_bits(0, 4)      # frame_num (4 bits)
+    idr.write_ue(0)           # idr_pic_id
+    idr.write_bits(0, 6)      # pic_order_cnt_lsb (6 bits for poc_type=0, log2_max_poc_lsb_minus4=2)
+    idr.write_bit(0)          # no_output_of_prior_pics_flag
+    idr.write_bit(0)          # long_term_reference_flag
+    idr.write_se(0)           # slice_qp_delta
+    row_ycbcr = (
+        (0xB8, 0xA8, 0x6A),
+        (0xC2, 0xA4, 0x6E),
+        (0xCC, 0x9E, 0x72),
+        (0xD6, 0x98, 0x76),
+        (0xDF, 0x92, 0x7A),
+        (0xB4, 0x9A, 0x60),
+        (0xC0, 0x94, 0x64),
+        (0xDF, 0x6E, 0x8A),
+    )
+    for yv, cb, cr in row_ycbcr:
+        mb_pcm = bytes([yv]) * 256 + bytes([cb]) * 64 + bytes([cr]) * 64
+        for _mb_x in range(16):
+            idr.write_ue(25)  # mb_type = 25 (I_PCM)
+            idr.write_bytes(mb_pcm)
     idr_nal = _h264_annexb_nal(0x65, idr.finish_rbsp())
 
-    return aud + sps_nal + pps_nal + idr_nal
+    return sps_nal + pps_nal + idr_nal
 
 
 def _is_valid_h264_annexb(path: Path, min_bytes: int, max_bytes: int | None = None) -> bool:
@@ -1894,9 +2185,11 @@ def _is_valid_h264_annexb(path: Path, min_bytes: int, max_bytes: int | None = No
         return False
     if max_bytes is not None and sz > max_bytes:
         return False
-    with path.open("rb") as f:
-        head = f.read(16)
-    return head.startswith(b"\x00\x00\x00\x01") or head.startswith(b"\x00\x00\x01")
+    try:
+        _validate_boot_movie_h264_bytes(path.read_bytes(), stage="stage_title", label=path.name)
+        return True
+    except PipelineError:
+        return False
 
 
 def build_cleanroom_boot_movie(
@@ -1906,9 +2199,14 @@ def build_cleanroom_boot_movie(
     *,
     require_opening: bool = False,
 ) -> None:
-    """Generate Wii U Cafe OS bootMovie.h264 (256x128@30fps Main Level 2.0 Annex-B, ~80 KiB)."""
+    """Generate Cafe OS-compliant bootMovie.h264 (256x128@29.97fps High@L2.0, single-GOP, 0 AUD/SEI, <=78 KiB)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mov = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
+    x264_params = (
+        "aud=0:annexb=1:scenecut=0:keyint=150:min-keyint=150:"
+        "bframes=3:b-pyramid=normal:ref=3:8x8dct=1:threads=1"
+    )
+    bitrate_ladder = ("220k", "180k", "140k", "100k", "70k")
 
     if opening_movie and opening_movie.is_file():
         if not ffmpeg_bin:
@@ -1918,39 +2216,69 @@ def build_cleanroom_boot_movie(
                     f"Missing required ffmpeg binary to build bootMovie.h264 from {opening_movie}",
                 )
         else:
+            last_err = ""
+            last_sz = 0
             try:
-                _unlink_with_retry(tmp_mov)
-                proc = subprocess.run(
-                    [
-                        str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(opening_movie),
-                        "-t", "2.5", "-an",
-                        "-vf", "scale=256:128:flags=lanczos,format=yuv420p", "-r", "30",
-                        "-c:v", "libx264", "-profile:v", "main", "-level:v", "2.0",
-                        "-pix_fmt", "yuv420p", "-bf", "0", "-refs", "2",
-                        "-b:v", "250k", "-maxrate", "350k", "-bufsize", "500k",
-                        "-x264-params", "repeat-headers=1:aud=1:annexb=1",
-                        "-bsf:v", "h264_mp4toannexb", "-f", "h264",
-                        str(tmp_mov),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60,
-                    creationflags=_SUBPROCESS_FLAGS,
-                )
-                if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 1000, max_bytes=BOOT_MOVIE_MAX_BYTES):
-                    retry_win_io(os.replace, tmp_mov, out_path)
-                    return
+                # Seek to bright tropical beach & sky clip (t=58.0s, matches bootTvTex/bootDrcTex, 0 black frames),
+                # automatically falling back to t=0 if a shorter source video is supplied.
+                for seek_sec in ("58.0", None):
+                    seek_empty = False
+                    for bitrate in bitrate_ladder:
+                        _unlink_with_retry(tmp_mov)
+                        cmd = [
+                            str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
+                        ]
+                        if seek_sec is not None:
+                            cmd.extend(["-ss", seek_sec])
+                        cmd.extend([
+                            "-i", str(opening_movie),
+                            "-t", "2.2", "-an",
+                            "-vf", "scale=256:128:force_original_aspect_ratio=increase,crop=256:128,setsar=1,format=yuv420p",
+                            "-r", "30000/1001",
+                            "-c:v", "libx264", "-profile:v", "high", "-level:v", "2.0",
+                            "-pix_fmt", "yuv420p",
+                            "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate,
+                            "-x264-params", x264_params,
+                            "-f", "h264",
+                            str(tmp_mov),
+                        ])
+                        proc = subprocess.run(
+                            cmd,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=60,
+                            creationflags=_SUBPROCESS_FLAGS,
+                        )
+                        if proc.returncode != 0 or not tmp_mov.is_file() or tmp_mov.stat().st_size == 0:
+                            last_err = (proc.stderr or proc.stdout or "").strip()
+                            last_sz = tmp_mov.stat().st_size if tmp_mov.is_file() else 0
+                            seek_empty = True
+                            break
+
+                        norm = _normalize_h264_annexb(tmp_mov.read_bytes())
+                        last_sz = len(norm)
+                        if last_sz <= 1000:
+                            seek_empty = True
+                            break
+                        if last_sz <= BOOT_MOVIE_TARGET_MAX_BYTES:
+                            info = _validate_boot_movie_h264_bytes(norm, stage="stage_title", label="bootMovie.h264")
+                            if info.get("vcl_frames", 0) >= 2 or seek_sec is None:
+                                _atomic_write_bytes(out_path, norm)
+                                return
+                            seek_empty = True
+                            break
+                    if not seek_empty:
+                        # Seek produced frames, just exceeded size even at lowest bitrate
+                        break
+
                 if require_opening:
-                    err_tail = (proc.stderr or proc.stdout or "").strip()
-                    sz = tmp_mov.stat().st_size if tmp_mov.is_file() else 0
                     raise PipelineError(
                         "stage_title",
-                        f"ffmpeg failed to encode 256x128 L2.0 bootMovie.h264 from {opening_movie} "
-                        f"(exit={proc.returncode}, output_bytes={sz}, max_bytes={BOOT_MOVIE_MAX_BYTES}): {err_tail}",
+                        f"ffmpeg failed to encode Cafe OS-compliant 256x128 High@L2.0 bootMovie.h264 from {opening_movie} "
+                        f"(last_bytes={last_sz}, target_max={BOOT_MOVIE_TARGET_MAX_BYTES}, max_bytes={BOOT_MOVIE_MAX_BYTES}): {last_err}",
                     )
             except PipelineError:
                 raise
@@ -1965,37 +2293,45 @@ def build_cleanroom_boot_movie(
 
     if ffmpeg_bin:
         try:
-            _unlink_with_retry(tmp_mov)
-            proc = subprocess.run(
-                [
-                    str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=#7cd0da:s=256x128:r=30:d=2.5",
-                    "-r", "30", "-t", "2.5",
-                    "-c:v", "libx264", "-profile:v", "main", "-level:v", "2.0",
-                    "-pix_fmt", "yuv420p", "-bf", "0", "-refs", "2",
-                    "-b:v", "250k", "-maxrate", "350k", "-bufsize", "500k",
-                    "-x264-params", "repeat-headers=1:aud=1:annexb=1",
-                    "-bsf:v", "h264_mp4toannexb", "-f", "h264",
-                    str(tmp_mov),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                creationflags=_SUBPROCESS_FLAGS,
-            )
-            if proc.returncode == 0 and _is_valid_h264_annexb(tmp_mov, 200, max_bytes=BOOT_MOVIE_MAX_BYTES):
-                retry_win_io(os.replace, tmp_mov, out_path)
-                return
+            for bitrate in bitrate_ladder:
+                _unlink_with_retry(tmp_mov)
+                proc = subprocess.run(
+                    [
+                        str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=#7cd0da:s=256x128:r=30000/1001:d=2.2",
+                        "-t", "2.2",
+                        "-vf", "setsar=1,format=yuv420p",
+                        "-r", "30000/1001",
+                        "-c:v", "libx264", "-profile:v", "high", "-level:v", "2.0",
+                        "-pix_fmt", "yuv420p",
+                        "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate,
+                        "-x264-params", x264_params,
+                        "-f", "h264",
+                        str(tmp_mov),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    creationflags=_SUBPROCESS_FLAGS,
+                )
+                if proc.returncode == 0 and tmp_mov.is_file() and tmp_mov.stat().st_size > 200:
+                    norm = _normalize_h264_annexb(tmp_mov.read_bytes())
+                    if 200 < len(norm) <= BOOT_MOVIE_TARGET_MAX_BYTES:
+                        _validate_boot_movie_h264_bytes(norm, stage="stage_title", label="bootMovie.h264")
+                        _atomic_write_bytes(out_path, norm)
+                        return
         except Exception:
             pass
         finally:
             _unlink_with_retry(tmp_mov)
 
     # Pure-Python clean-room Annex-B H.264 IDR fallback (used only when OpeningMovie.webm is absent)
-    _atomic_write_bytes(out_path, synthesize_minimal_h264_annexb())
+    fallback = synthesize_minimal_h264_annexb()
+    _validate_boot_movie_h264_bytes(fallback, stage="stage_title", label="bootMovie.h264")
+    _atomic_write_bytes(out_path, fallback)
 
 
 generate_boot_movie = build_cleanroom_boot_movie
@@ -2202,19 +2538,7 @@ def validate_meta_binaries(meta_dir: Path, stage: str = "verify") -> None:
 
     mov_p = meta_dir / "bootMovie.h264"
     _require(mov_p.is_file() and not mov_p.is_symlink(), stage, "Missing bootMovie.h264")
-    mov_sz = mov_p.stat().st_size
-    _require(
-        0 < mov_sz <= BOOT_MOVIE_MAX_BYTES,
-        stage,
-        f"bootMovie.h264 size {mov_sz:,} B outside valid Wii U Cafe OS range (1..{BOOT_MOVIE_MAX_BYTES:,} B); "
-        "expected 256x128 Level 2.0 stream (not 720p)",
-    )
-    head = mov_p.read_bytes()[:16]
-    _require(
-        head.startswith(b"\x00\x00\x00\x01") or head.startswith(b"\x00\x00\x01"),
-        stage,
-        "bootMovie.h264 missing H.264 Annex-B NAL start code",
-    )
+    _validate_boot_movie_h264_bytes(mov_p.read_bytes(), stage=stage, label="bootMovie.h264")
 
 
 def verify_staged_title(
@@ -3649,7 +3973,8 @@ def stage_5_stage_title(
                 ckpt.save()
         else:
             needs_opening_upgrade = (
-                st.get("boot_movie_256x128") is not True
+                st.get("meta_art_version") != META_ART_VERSION
+                or st.get("boot_movie_256x128") is not True
                 or (
                     has_opening_webm
                     and (
@@ -3846,8 +4171,9 @@ def _validate_runtime_only_cache(
 ) -> None:
     """Strictly verify cached build outputs & checkpoint.json before --runtime-only refresh.
 
-    Rejects stale pre-1.5.1 caches (e.g. from Kit 1.4.1/1.5.0) lacking the current kit's
-    shader_variants.txt build, OpeningMovie transcode, or 256x128 Level 2.0 bootMovie.h264.
+    Rejects stale pre-1.5.2 caches (e.g. from Kit 1.4.1/1.5.0/1.5.1) lacking the current kit's
+    shader_variants.txt build, OpeningMovie transcode, or Cafe OS-compliant 256x128 High@L2.0
+    bootMovie.h264 (<= 80 KiB, 0 AUD, single-GOP, 4-byte VCL start codes).
     """
     reasons: list[str] = []
     stages = ckpt.data.get("stages", {}) if isinstance(ckpt.data, dict) else {}
@@ -3884,8 +4210,13 @@ def _validate_runtime_only_cache(
             f"(convert_romfs.movie_transcoded={romfs_st.get('movie_transcoded') if isinstance(romfs_st, dict) else None!r})"
         )
 
-    # 3. Cached meta/ must be verified 256x128 Level 2.0 bootMovie.h264 (<= 256 KiB)
+    # 3. Cached meta/ must be verified Cafe OS-compliant 256x128 High@L2.0 bootMovie.h264 (<= 80 KiB, META_ART_VERSION)
     title_st = stages.get("stage_title", {}) if isinstance(stages, dict) else {}
+    if not isinstance(title_st, dict) or title_st.get("meta_art_version") != META_ART_VERSION:
+        reasons.append(
+            f"cached meta art is stale (stage_title.meta_art_version="
+            f"{title_st.get('meta_art_version') if isinstance(title_st, dict) else None!r} != {META_ART_VERSION})"
+        )
     if not isinstance(title_st, dict) or title_st.get("boot_movie_256x128") is not True:
         reasons.append(
             "cached meta bootMovie.h264 is not verified 256x128 Level 2.0 "
@@ -3896,19 +4227,18 @@ def _validate_runtime_only_cache(
     out_bm = out_title_dir / "meta" / "bootMovie.h264"
     bm_check = work_bm if work_bm.is_file() else (out_bm if out_bm.is_file() else None)
     if bm_check is not None:
-        bm_sz = bm_check.stat().st_size
-        if bm_sz == 0 or bm_sz > BOOT_MOVIE_MAX_BYTES:
-            reasons.append(
-                f"{bm_check} has invalid/oversized bootMovie.h264 ({bm_sz:,} B > {BOOT_MOVIE_MAX_BYTES:,} B max for 256x128 L2.0)"
-            )
+        try:
+            _validate_boot_movie_h264_bytes(bm_check.read_bytes(), stage="runtime_only", label=str(bm_check))
+        except PipelineError as exc:
+            reasons.append(str(exc))
 
     if reasons:
         raise PipelineError(
             "runtime_only",
             "Refusing --runtime-only refresh against a stale or incomplete build cache: "
             + "; ".join(reasons)
-            + ". Run a full rebuild (without --runtime-only) to apply the Kit 1.5.1 "
-            "shaders, OpeningMovie transcode, and 256x128 Level 2.0 bootMovie.h264 fixes.",
+            + ". Run a full rebuild (without --runtime-only) to apply the Kit 1.5.2 "
+            "shaders, OpeningMovie transcode, and Cafe OS-compliant 256x128 High@L2.0 bootMovie.h264 fixes.",
         )
 
 

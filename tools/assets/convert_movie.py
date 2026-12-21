@@ -192,7 +192,7 @@ def convert_movie(
     duration_sec = audio_samples / 48000.0
 
     meta = {
-        "source": str(src),
+        "source": "Movie/OpeningMovie.webm",
         "video_file": out_h264.name,
         "video_bytes": out_h264.stat().st_size,
         "codec": vs.get("codec_name"),
