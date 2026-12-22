@@ -1,6 +1,6 @@
-# Hardware Benchmarks, Predictive Modeling & Verification (Wave W.10.2-safe)
+# Hardware Benchmarks, Predictive Modeling & Verification (Wave W.10.2)
 
-This document reports measured retail Nintendo Wii U performance, static binary and barrier budgets, the calibrated Wii U Hardware-Twin predictive model, memory and asset footprints, and the full automated verification matrix for **Wave W.10.2-safe** (`acnh-wiiu-recomp`).
+This document reports measured retail Nintendo Wii U performance, static binary and barrier budgets, the calibrated Wii U Hardware-Twin predictive model, memory and asset footprints, and the full automated verification matrix for **Wave W.10.2** (`acnh-wiiu-recomp`).
 
 **Target Hardware Baseline**
 - **CPU:** IBM Espresso 3-core PowerPC 750CL (Big-Endian) @ 1.243 GHz (`32 KiB` L1I / `32 KiB` L1D per core; `2 MiB` L2 on Core 1; `512 KiB` L2 on Core 0 and Core 2)
@@ -38,16 +38,16 @@ The Wave W.9 retail console run (`real_wiiu_wave_w9_test1`) established the veri
 - **Memory & Cache Health:** **`23 MiB`** median free MEM2 (`+15 MiB` vs W.8.2) with **`0 ORANGE`** warnings (down from `39`). Offloading Raw-LE VBO/IBO caches and rebuildable guest non-RT textures into the `30,260 KiB` Foreground Bucket (`MEM_BASE_HEAP_FG`) kept `mem2 = 0 KiB` across `617/617` VBO samples and reduced VBO evictions by `-43.8%`, texture evictions by `-48.3%`, and `cmdbuf` trim time by `-37.6%`.
 - **Stability & Saves:** **`0` crashes**, `7/7` Nook Miles opens (`3.67 s`, `-37%` vs W.8.2), `5/5` outdoor Flip dialogues without OOM cancellation, `0` audio `stale` frames, and `0` GamePad/Pro rumble regressions. The async Core 1 64 KiB LZ4 snapshot + Core 2 AES-128-CTR / 256 KiB DMA save pipeline (`ACNHSaveC2`) held Core 1 save stalls to **`0.33–0.43 s`** (down from `155.8 s` synchronous NAND writes in Wave T2) with **`15/15`** real-hardware FSA commits verified (`24/24` Murmur3 integrity regions PASS).
 
-### 1.3. Wave W.10 Experimental Results & Why W.10.2-safe Rolled Back Speculative Changes
+### 1.3. Wave W.10 Experimental Results & Why W.10.2 Rolled Back Speculative Changes
 
 Experimental Wave W.10 achieved higher retail framerates — **`22.03–22.55 FPS`** outdoor (`c1_active = 39.70 ms`) and **`26.29 FPS`** indoor (`DRS 96.9%`) with **FXAA 3.11 Console ON**, plus `2.78 s` Nook Miles opens and `t2w max = 1` — but exposed two retail-only stability regressions:
 
 1. **`UILoadC0` DSI Crash (`0x02ce3090`) on `cMyDesignEdit -> cMyDesignList` Exit:** Running `UILoad #0` (Core 0) and `UILoad #1` (Core 2) concurrently raced inside `eui::PaneFactory`, while elevating 18 `ldr` workers during `ui-destroy` and allowing lazy `TEX2D_TIER_XS_EXT` pools to fall back into `wiiu_mem2_alloc()` / `emergency_reclaim()` mid-draw risked shader UAF.
 2. **Building-Entry Black-Screen Stalls:** Pinning `UILoad` threads off Core 1 during `LOAD` transitions slowed `UIStageHeap -> StageUI` by `2.14x`, and aggressive `ui-destroy` boost / eviction churn interacted with scene teardown.
 
-**Wave W.10.2-safe (Option A)** deliberately chose stability over speculative throughput gains by restoring W.9's proven 37-minute zero-crash core while keeping all four isolated user-facing fixes and verified structural hardening:
+**Wave W.10.2 (Option A)** deliberately chose stability over speculative throughput gains by restoring W.9's proven 37-minute zero-crash core while keeping all four isolated user-facing fixes and verified structural hardening:
 
-| Category | Rolled Back to Proven W.9 Core | Retained in Wave W.10.2-safe |
+| Category | Rolled Back to Proven W.9 Core | Retained in Wave W.10.2 |
 |---|---|---|
 | **RPL Code Layout** | All 11 untouched W.9 RPLs restored (removed 20 unverified W.10 `-O2` `nn::ui2d`/`eui`/`UIAppMgr`/`cPost` promotions) | `0x029d81c0` preserved in `NO_DIRECT_CALL` (verified cross-RPL `rt_call` in W.9 `acnh_main_1.rpl`) |
 | **Cafe OS Scheduler** | Exact W.9 priorities & affinity (`UILoad=15@C0`, `ldr=16`, `fs=16`, `WORKER_3D_EXIT_DRAWS=42`); removed prio-14 `UILoad`, `AppJobW` join-boost, `ui-destroy` boost, `s_ui_boost_hot`, and `0x0254e020` hook | `kernel_notify_stage_loading()` on `UIStageHeap`/`Scene` transitions; `thr+0xb0` atomic lock-bit guard (`bit 0`) |
@@ -56,11 +56,11 @@ Experimental Wave W.10 achieved higher retail framerates — **`22.03–22.55 FP
 
 ---
 
-## 2. Static Binary & Barrier Budgets (`acnh.elf` — Wave W.10.2-safe)
+## 2. Static Binary & Barrier Budgets (`acnh.elf` — Wave W.10.2)
 
 Espresso is an in-order dual-issue PowerPC 750CL core with small L1 caches (`32 KiB` I/D) and a `2 MiB` Core 1 L2 cache; redundant memory barriers, oversized hot sections, and empty RPL relocations directly degrade frame times and boot latency.
 
-| Metric | W.10.2-safe Measured | Gate Budget / Contract | Engineering Notes |
+| Metric | W.10.2 Measured | Gate Budget / Contract | Engineering Notes |
 |---|---:|---:|---|
 | **`acnh.rpx` Binary Size** | `4,163,484 B` | Cafe OS Code Area `<= 152 MiB` (13 modules) | SHA-256 `629daa33a6fe754e...`; `.text.hot` packed to `1.32 MiB` (fits inside Core 1 `2 MiB` L2) |
 | **`acnh.elf` `lwsync`** | **`1,851`** | Part of weighted ceiling | Down from `3,660` (pre-W.6) and `2,344` (W.7) via `cmpw; bne-; isync` acquire and lock-free `g_acnh_perf_flags` |
@@ -98,9 +98,9 @@ The model translates Cemu 6-phase `[ACNH/C1]` telemetry (`amc`, `mdl`, `rdr`, `s
 
 | # | Gate Name | Kind | Contract Enforced |
 |---:|---|---|---|
-| 1 | `TWIN_HOT_RPL_COVERAGE` | Static | `acnh_hot_0.rpl` retains required coverage of the `4,140`-function hot set (`3,230` fns in W.10.2-safe) |
-| 2 | `TWIN_HOT_RPL_TEXT_BUDGET` | Static | `acnh_hot_0.rpl` uncompressed `.text <= 3.50 MiB` (`3.375 MiB` in W.10.2-safe) |
-| 3 | `TWIN_BARRIER_BUDGET` | Static | `acnh.elf` weighted barriers `<= 3,700.0` (`3,479.5` in W.10.2-safe) |
+| 1 | `TWIN_HOT_RPL_COVERAGE` | Static | `acnh_hot_0.rpl` retains required coverage of the `4,140`-function hot set (`3,230` fns in W.10.2) |
+| 2 | `TWIN_HOT_RPL_TEXT_BUDGET` | Static | `acnh_hot_0.rpl` uncompressed `.text <= 3.50 MiB` (`3.375 MiB` in W.10.2) |
+| 3 | `TWIN_BARRIER_BUDGET` | Static | `acnh.elf` weighted barriers `<= 3,700.0` (`3,479.5` in W.10.2) |
 | 4 | `TWIN_TB32_INLINE` | Static | `acnh_read_tb32()` compiles to exact 2-instruction `noinline` `mftb r3; blr` |
 | 5 | `TWIN_C1_ACTIVE_REGRESSION` | Dynamic | Cemu Island Tour `c1_active_ms` does not regress past calibrated ceiling |
 | 6 | `TWIN_RENDER_SMP_ACTIVE` | Dynamic | Core 0/2 Render SMP helper work remains active (`rnd_smp >= 1.2 ms` when `rdr >= 4.0 ms`) |
@@ -138,7 +138,7 @@ Memory geometry is declaratively defined in `specs/memory_budget.toml` and verif
 
 ### 4.2. Asset, RomFS & Shader Packaging Footprint
 
-| Asset Subsystem | Before / Unpacked | Packaged (W.10.2-safe) | Savings / Verification |
+| Asset Subsystem | Before / Unpacked | Packaged (W.10.2) | Savings / Verification |
 |---|---:|---:|---|
 | **RomFS WRFX v2 (`romfs_0..2.pak`)** | `6,563.5 MiB` virtual (`3,511.8 MiB` pre-V packed) | **`3,352.8 MiB`** (`3` `.pak`, `66,793` files, `237` dirs) | **`-3,210.7 MiB`** vs virtual (`-159.0 MiB` vs pre-V); 64B-aligned; Tier 0 (`3,888` boot files, `274.8 MiB`) + Tier 1 (`7,602` title/island files, `690.4 MiB`) clustered at byte 0 of `romfs_0.pak`; `1 MiB` direct FSA DMA; `66,211/66,211` non-BARS files bit-identical |
 | **Audio Banks (`582/582` `.bars`)** | `282.46 MiB` raw | **`121.99 MiB`** (offline IMA-ADPCM) | **`-160.47 MiB`** via verbatim `bars_compress_ima_adpcm()`; `wiiu_bars_ima.bin` reduced to `32 B` `BIMA v1` stub (`count=0`, `0 ms` startup, `0` `10 MiB` MEM2 decode spikes) |
@@ -148,9 +148,9 @@ Memory geometry is declaratively defined in `specs/memory_budget.toml` and verif
 
 ---
 
-## 5. Verification Matrix — Wave W.10.2-safe
+## 5. Verification Matrix — Wave W.10.2
 
-Every check below passed on the staged **Wave W.10.2-safe** build (`acnh.rpx` `4,163,484 B`, SHA-256 `629daa33a6fe754e...`):
+Every check below passed on the staged **Wave W.10.2** build (`acnh.rpx` `4,163,484 B`, SHA-256 `629daa33a6fe754e...`):
 
 | Tier | Verification Tool / Suite | Status | Verified Result |
 |---|---|---|---|
@@ -161,6 +161,6 @@ Every check below passed on the staged **Wave W.10.2-safe** build (`acnh.rpx` `4
 | **Tier-0** | `tools/verify_romfs_completeness.py` | **PASS** | WRFX v2 (`66,793` files, `237` dirs, `3` `.pak`, `6,563.5 MiB` virtual), **`8/8`** skip-policy rules, **`6/6`** provider hooks, **`136/136`** `FldOut*_pbc`, **`14/14`** locale `MsgHeapTextRes` margins |
 | **Hardware-Twin** | `tools/wiiu_hardware_twin.py audit-binary --strict` | **PASS (`4/4`)** | `acnh_hot_0.rpl` `3,230 fns / 3.375 MiB <= 3.50 MiB`; barriers `lwsync=1,851`, `hwsync=211`, `isync=2,202`, `weighted=3,479.5 <= 3,700.0`; `acnh_read_tb32 = 2 insns` |
 | **Sanitizers** | `tools/run_smp_san_suite.py` + `test_t22_render_smp` | **PASS (`10/10` + `6/6`)** | Zero data races or memory errors under ThreadSanitizer and AddressSanitizer + UBSan across all SMP / Dekker / `t22` quarantine suites |
-| **Tier-1 Host** | Targeted W.10.2-safe Unit Suites | **PASS (`100%`)** | `test_touch_screen_hid` **`10/10`**, `test_gx2_drs_cas` **`10/10`**, `test_cmdbuf_trim_storm` **`13/13`** (W.9 `8.0M`/`150f`), `test_gx2_replay_wavej` **`9/9`** (W.9 `FS=32/VS=384/GMEM=48`), `test_tex2d_pool` **`9/9`** |
-| **E2E Cemu** | Island Tour Certification (`wave_w10_2_safe_island_tour_cert`) | **PASS** | `phase = DONE`; **`0`** fatal / OOM / `fb-tex` / `ORANGE` / `t22-smp` / `t2w` / audio `stale`; **`24/24` Murmur3** save integrity regions **PASS**; visual gates **PASS** |
+| **Tier-1 Host** | Targeted W.10.2 Unit Suites | **PASS (`100%`)** | `test_touch_screen_hid` **`10/10`**, `test_gx2_drs_cas` **`10/10`**, `test_cmdbuf_trim_storm` **`13/13`** (W.9 `8.0M`/`150f`), `test_gx2_replay_wavej` **`9/9`** (W.9 `FS=32/VS=384/GMEM=48`), `test_tex2d_pool` **`9/9`** |
+| **E2E Cemu** | Island Tour Certification (`wave_w10_2_island_tour_cert`) | **PASS** | `phase = DONE`; **`0`** fatal / OOM / `fb-tex` / `ORANGE` / `t22-smp` / `t2w` / audio `stale`; **`24/24` Murmur3** save integrity regions **PASS**; visual gates **PASS** |
 | **Packaging** | `tools/packaging/pack_console.py` (WUP Crypto Verify) | **PASS** | **CRYPTO-VERIFIED PASS** (`AES-CBC + TMD + H0–H3 + FST`), **`32` files**, **`3,626.9 MiB`** |

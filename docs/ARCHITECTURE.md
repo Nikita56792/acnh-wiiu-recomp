@@ -3,7 +3,7 @@
 > **Reusable Engine Documentation:** This document covers the game-specific architecture of **acnh-wiiu-recomp** (*Animal Crossing: New Horizons* v1.0.0, TitleID `01006F8002326000` → Wii U `0005000021AC0001` / `WUP-P-ACNH`). For the title-agnostic AArch64-to-PowerPC static lifter, generic HOS/Cafe OS runtime primitives, and reusable Maxwell-to-Latte shader translation toolchain, see the companion **[`switch-wiiu-recomp`](../../switch-wiiu-recomp/README.md)** repository (`docs/ARCHITECTURE.md`).
 
 **Target Hardware:** Nintendo Wii U — IBM Espresso PowerPC 750CL (3 Big-Endian cores @ 1.243 GHz; Core 1 L2 = `2 MiB`, Core 0 & Core 2 L2 = `512 KiB`), AMD Latte R600/R700 GPU @ 550 MHz (320 ALUs / 16 TMUs), `32 MiB` MEM1 eDRAM, `1,024 MiB` MEM2 DDR3 (~`855 MiB` retail / ~`844 MiB` Aroma pre-arena available; enforced minimum floor `842 MiB`).  
-**Baseline Release:** Wave W.10.2-safe (W.9 Rock-Solid Core + 4 Isolated User Fixes).
+**Baseline Release:** Wave W.10.2 (W.9 Rock-Solid Core + 4 Isolated User Fixes).
 
 ---
 
@@ -262,7 +262,7 @@ flowchart LR
 
 - **Wii U Hardware-Twin (`tools/wiiu_hardware_twin.py` + `audit-binary --strict`):** A 3-point real-hardware calibrated performance model (`k_game_base = 2.5143`, `k_oth_base = 1.1881`; validated against real Wii U W.9 logs with **`-0.67 ms / -1.4%`** prediction error) combined with **4/4 static binary gates** enforcing `acnh_hot_0.rpl` `.text <= 3.50 MiB` (`3.375 MiB`), barrier ceilings (`weighted = 3,479.5 <= 3,700`), and W.9 scheduler/pool contracts.
 - **Automated Cemu 2.6 E2E Certification (`tools/packaging/test_cemu.py`):** Drives scripted headless/visual playthroughs across three certification profiles:
-  1. **Island Tour (`wave_w10_2_safe_island_tour_cert`):** Dense 5-star island walk, interiors, Nook Miles, MyDesign, and save/reload (`phase=DONE`, `0` fatal / OOM / `fb-tex` / `ORANGE` / `t22-smp` / `t2w` / `stale`, **24/24 MurmurHash3 PASS** via `tools/check_save_integrity.py`, visual PASS).
+  1. **Island Tour (`wave_w10_2_island_tour_cert`):** Dense 5-star island walk, interiors, Nook Miles, MyDesign, and save/reload (`phase=DONE`, `0` fatal / OOM / `fb-tex` / `ORANGE` / `t22-smp` / `t2w` / `stale`, **24/24 MurmurHash3 PASS** via `tools/check_save_integrity.py`, visual PASS).
   2. **Timing-Twin (`--wiiu-timing-twin` + `--retail-844m-frag`):** Reproduces real Wii U `~15 MB/s` storage latency and retail `844 MiB` MEM2 fragmentation (`24/24` Murmur3 PASS, `0` OOM).
   3. **Fresh New Game (`cDeparture → cCharaMake → cOpeningMovie → ISLAND_ARRIVAL`):** Exercises character creation, `h264.rpl` `1280×720` video playback (`status=100`), `movie_slab` reclamation, and island landing (`0` RT OOM / `fb-tex` / `ORANGE`, visual PASS).
 - **WUP Packaging (`tools/packaging/pack_console.py`):** Produces a crypto-verified retail Wii U WUP installer (`32` files, `3,626.9 MiB`) ready for console installation.

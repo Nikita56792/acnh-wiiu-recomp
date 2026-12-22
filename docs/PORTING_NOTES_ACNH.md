@@ -1,6 +1,6 @@
 # Animal Crossing: New Horizons — Wii U Clean-Room Porting Notes
 
-This document summarizes the ACNH-specific systems engineering challenges encountered while bringing *Animal Crossing: New Horizons* (v1.0.0, ARM64 / Nintendo Switch) to retail Wii U hardware (tri-core 1.243 GHz PowerPC 750CL Espresso, Latte R600-family GPU, 32 MiB MEM1 eDRAM, ~844–855 MiB usable MEM2 DDR3), along with the clean-room runtime solutions validated through Waves Q, T, W.9, W.10, W.10.2-safe, and W.10.3-safe.
+This document summarizes the ACNH-specific systems engineering challenges encountered while bringing *Animal Crossing: New Horizons* (v1.0.0, ARM64 / Nintendo Switch) to retail Wii U hardware (tri-core 1.243 GHz PowerPC 750CL Espresso, Latte R600-family GPU, 32 MiB MEM1 eDRAM, ~844–855 MiB usable MEM2 DDR3), along with the clean-room runtime solutions validated through Waves Q, T, W.9, W.10, W.10.2, and W.10.3.
 
 ---
 
@@ -159,9 +159,9 @@ All heap partition sizes are generated from a single TOML source of truth and ve
 
 ---
 
-## 6. Reliability Engineering Lesson: W.10 / W.10.1 vs W.10.2-safe
+## 6. Reliability Engineering Lesson: W.10 / W.10.1 vs W.10.2
 
-The progression from Wave W.9 (`37 min` real Wii U soak, `0` crashes, `18.70 FPS` `MainField`, `23 MiB` free MEM2) through Waves W.10, W.10.1, and W.10.2-safe produced one of the most important operational lessons of the port.
+The progression from Wave W.9 (`37 min` real Wii U soak, `0` crashes, `18.70 FPS` `MainField`, `23 MiB` free MEM2) through Waves W.10, W.10.1, and W.10.2 produced one of the most important operational lessons of the port.
 
 ### What Happened in W.10 and W.10.1
 Wave W.10 bundled four cleanly scoped user fixes (FXAA 3.11 + `62.5%` DRS, live `MyDesign` strokes, `cBoard` stylus fix, HOME Menu UI canvas persistence) together with aggressive, multi-subsystem performance experiments:
@@ -171,13 +171,13 @@ Wave W.10 bundled four cleanly scoped user fixes (FXAA 3.11 + `62.5%` DRS, live 
 
 Although W.10 posted strong raw FPS on real Wii U (`MainField` `22.03 FPS`, `Indoor` `26.29 FPS`), hardware testing immediately hit a `UILoadC0` DSI crash at `0x02ce3090` exiting `cMyDesignEdit` and long black screens entering buildings. **W.10.1** hotfixed both immediate symptoms (re-serializing `UILoad #0/#1`, blocking lazy `XS_EXT` fallback to `emergency_reclaim()`, unlocking `0x7` affinity in `LOAD` mode, cutting building-entry `3D -> LOAD` lag from `1.43 s` to `0.06 s`), but left the speculative scheduler, memory-churn, and RPL surface tangled together.
 
-### The W.10.2-safe Discipline ("Option A")
-Rather than layering more hotfixes onto a speculative diff, **W.10.2-safe** restored engineering ground truth:
-- **Archive Every Known-Good & Pre-Rollback Artifact**: Archived W.10.1 (`build/archive/w10_1_pre_rollback/code/`) and W.10.2-safe (`build/archive/w10_2_safe/code/`) and restored all **11 untouched W.9 RPLs** from `build/rpls/` (removing all 20 speculative `-O2` UI promotions while keeping `0x029d81c0` in `NO_DIRECT_CALL`).
+### The W.10.2 Discipline ("Option A")
+Rather than layering more hotfixes onto a speculative diff, **W.10.2** restored engineering ground truth:
+- **Archive Every Known-Good & Pre-Rollback Artifact**: Archived W.10.1 (`build/archive/w10_1_pre_rollback/code/`) and W.10.2 (`build/archive/w10_2/code/`) and restored all **11 untouched W.9 RPLs** from `build/rpls/` (removing all 20 speculative `-O2` UI promotions while keeping `0x029d81c0` in `NO_DIRECT_CALL`).
 - **Preserve the Proven Cafe OS Priority Ladder**: Restored W.9's exact scheduler (`UILoad = 15 @ Core 0`, `ldr = 16`, `fs = 16`, `WORKER_3D_EXIT_DRAWS = 42`, zero prio-14 preemption of Core 0 frame workers, no `ui-destroy` boost or `AppJobW` join-boost).
 - **Revert Speculative Churn, Cherry-Pick Only Proven Fixes**: Restored W.9 `mem2-cmdbuf` (`8.0 MiB`) and `FS=32 / VS=384 / GMEM=48` pool caps while keeping strictly the **4 isolated user fixes** (FXAA/DRS, live `MyDesign`, `cBoard` stylus, HOME Menu UI canvas) plus **verified safety invariants** (2-zone HEAD/TAIL `movie_slab` RT allocation, `t22` Dekker/quarantine/`t22_mask_busy_helper_cores()`, Cemu 2.6 `rA=0 lwarx/stwcx.` Dekker, `kernel_notify_stage_loading()`, and `thr+0xb0` lock-bit-0 validation).
 
-### Wave W.10.3-safe: Tent-Exit UI Draw / Worker1 Concurrency Fix
+### Wave W.10.3: Tent-Exit UI Draw / Worker1 Concurrency Fix
 Targeted concurrency hardening eliminated residual Tent-exit races between async UI workers and `eui::Draw` / `UIStageHeap` teardown across five runtime files:
 - **`runtime/core/kernel.c`**: Permanently serialized both `UILoad #0` and `UILoad #1` onto a single core in all modes (`0x1` Core 1 in `LOAD`, `0x2` Core 0 in `3D`) and initialized `thread_start()` affinity through `kernel_worker_affinity_for_thread()`, eliminating cross-core `eui::PaneFactory` / `UIStageHeap` races during transitions.
 - **`runtime/core/loader.c`**: Added a `WIIU_CORE_MAIN` UI teardown join guard (`t12_eui_calc_join_if_pending()`) in both `ExpHeap::destroyAndGetAllocatableSize` and `~ExpHeap` D2/D0 destructors for `UIStageHeap`, `StageUI`, `Scene`, UI child heaps, `c*`, `PageHolder_*`, and `Layout/` heaps.

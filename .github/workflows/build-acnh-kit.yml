@@ -4,7 +4,7 @@
 # ROMs, ExeFS/RomFS binaries, encryption keys, or personal developer paths:
 #
 #   1. Artifact A: ACNH_WiiU_Runtime_<runtime_version>.zip (~4.2 MB)
-#      - acnh.rpx (NoLog release build), acnh_rt.rpl, acnh_rt.def
+#      - acnh.rpx (release build), acnh_rt.rpl, acnh_rt.def
 #      - Clean XML templates only (app.xml, cos.xml, meta.xml)
 #      - Clean runtime C headers (runtime/include/**/*.h) + runtime_manifest.json
 #
@@ -38,7 +38,7 @@ on:
       runtime_version:
         description: "Runtime pack version tag (ACNH_WiiU_Runtime_<runtime_version>.zip)"
         required: true
-        default: "W.10.4-safe-nolog"
+        default: "W.10.5"
         type: string
       mirror_base_url:
         description: "Base mirror URL written into acnh-builder-kit-manifest.json"
@@ -130,7 +130,7 @@ jobs:
           # Ensure WUT and Wii U compression portlibs (zlib, lz4, zstd) are installed
           dkp-pacman -Sy --noconfirm --needed wut wut-tools ppc-zlib ppc-lz4 ppc-zstd || true
 
-      - name: Build Cafe OS NoLog runtime binaries (acnh_nolog.rpx, acnh_rt.rpl, acnh_rt.def)
+      - name: Build Cafe OS release runtime binaries (acnh_nolog.rpx, acnh_rt.rpl, acnh_rt.def)
         shell: bash
         run: |
           set -euo pipefail

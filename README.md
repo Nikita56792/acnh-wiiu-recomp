@@ -2,7 +2,7 @@
 
 Static recompilation port of ***Animal Crossing: New Horizons* (Nintendo Switch v1.0.0 → Nintendo Wii U)** — Title ID `0005000021AC0001` (`WUP-P-ACNH`) — targeting retail Cafe OS hardware (Espresso 3-core PowerPC 750CL @ 1.243 GHz + Latte R600/R700 GPU @ 550 MHz, 32 MiB MEM1 eDRAM, 1 GiB MEM2 DDR3).
 
-- **Current Milestone:** **Wave W.10.5-safe** (`2026-12-20`) — builds on W.10.3-safe (W.9 37-minute zero-crash retail core + 4 isolated user fixes + Tent-exit UI Draw / Worker1 concurrency fix) with deferred `SoundUpdate` preCalc synchronization and `audren` `voice_apply_stop` stop→play reset fix
+- **Current Milestone:** **Wave W.10.5** (`2026-12-20`) — builds on W.10.3 (W.9 37-minute zero-crash retail core + 4 isolated user fixes + Tent-exit UI Draw / Worker1 concurrency fix) with deferred `SoundUpdate` preCalc synchronization and `audren` `voice_apply_stop` stop→play reset fix
 - **Gameplay Video:** [Animal Crossing: New Horizons Wii U port (YouTube)](https://www.youtube.com/watch?v=qVywyFRl4sI)
 - **Source Target:** *Animal Crossing: New Horizons* v1.0.0 (`01006F8002326000`, AArch64 Little-Endian, NVN)
 - **Companion Framework & Porting Handbook:** [`switch-wiiu-recomp`](https://github.com/Nikita56792/switch-wiiu-recomp) — reusable Switch-to-Wii U static recompilation architecture, toolchain patterns, and hardware porting methodology distilled from this port
@@ -21,7 +21,7 @@ Watch on YouTube: [https://www.youtube.com/watch?v=qVywyFRl4sI](https://www.yout
 
 ## 1. Status & Retail Wii U Hardware Benchmarks
 
-Wave **W.10.3-safe** builds on **Wave W.10.2-safe (Option A)** — pairing the verified **Wave W.9** retail console core (37 minutes of continuous play on physical Wii U hardware with zero crashes, zero `ORANGE` memory warnings, and verified saves) with four targeted user-facing fixes, safe synchronization hardening, and the **Tent-exit UI Draw / Worker1 concurrency fix**, without speculative scheduler or memory-pool churn.
+Wave **W.10.3** builds on **Wave W.10.2 (Option A)** — pairing the verified **Wave W.9** retail console core (37 minutes of continuous play on physical Wii U hardware with zero crashes, zero `ORANGE` memory warnings, and verified saves) with four targeted user-facing fixes, safe synchronization hardening, and the **Tent-exit UI Draw / Worker1 concurrency fix**, without speculative scheduler or memory-pool churn.
 
 ### Retail Wii U Hardware Measurements (Wave W.9 Baseline — 37 min, 0 Crashes)
 
@@ -37,7 +37,7 @@ Measured directly on physical retail Wii U hardware (`sd:/acnh_wiiu.log`, 37-min
 | **Nook Miles (`cSonkatsuResultMain`)** | `5.82 s` (crash) | **`3.67 s` (`7/7`, 0 crashes)** | **`-37%`** load latency; `0` `fatal-guard` / `oob-guard` |
 | **Audio (`48 kHz` AX DSP)** | `stale = 0` | **`stale = 0`** | 100% voice & ocean ambience stability with Paired-Singles mixer |
 
-### What Wave W.10.2-safe / W.10.3-safe Add Over the W.9 Core
+### What Wave W.10.2 / W.10.3 Add Over the W.9 Core
 
 1. **1-Pass Luma-FXAA 3.11 Console + DRS Floor Adjustment:** Branchless FXAA 3.11 Console (`ps_gprs = 9`, `0` stack, `0` R600 audit errors) enabled down to `DRS >= 62.5%` with DRS-aware GPU hysteresis, tent recovery to **`87.5%` + FXAA**, and Direct 576p HW Scanout when FXAA steps down.
 2. **Live MyDesign Brush Strokes (`cMyDesignEdit`):** CPU-writable linear texture tracking (`linear_hash`, `backend_pool_written`, `0x029d81c0` dirty hook) renders brush strokes in 1 frame on the 2D preview, 3D easel, and grid prior to saving.
@@ -47,7 +47,7 @@ Measured directly on physical retail Wii U hardware (`sd:/acnh_wiiu.log`, 37-min
    - All critical Dekker synchronization barriers (`t12`, `t19`, `t22`, `audio_wiiu`, `gx2_device`, `cmdbuf`) hardened with `rA = 0` `lwarx`/`stwcx.` atomic sequences (eliminating a Cemu 2.6 NOP-`hwsync` JIT bug while cutting `acnh.elf` `hwsync` count `274 → 211` and weighted barriers `3,665 → 3,479.5`).
    - 2-zone HEAD/TAIL `movie_slab` RT allocation, `t22_mask_busy_helper_cores()` invariant, `kernel_notify_stage_loading()`, and `thr+0xb0` bit-0 lock guard.
    - **Wii U Hardware-Twin** (`tools/wiiu_hardware_twin.py`): calibrated against paired physical Wii U and Cemu logs (**`RMSE = 0.805 FPS`** initial W.6/W.7 fit; refined to `0.611 FPS` on 3-wave W.6/W.7/W.8.2 phase calibration, predicting real W.9 hardware within **`-0.67 ms / -1.4%`**).
-6. **Tent-Exit UI Draw / Worker1 Concurrency Hardening (Wave W.10.3-safe):**
+6. **Tent-Exit UI Draw / Worker1 Concurrency Hardening (Wave W.10.3):**
    - Permanently serializes `UILoad #0/#1` onto a single Espresso core in all modes (`0x1` Core 1 in `LOAD`, `0x2` Core 0 in `3D`) and joins in-flight async `eui::Calc` on Core 1 before UI/Scene `ExpHeap` teardown (`loader.c`) and at `RenderDisplay::draw` entry (`t30_ui_draw.c`).
    - Closes EUI worker state/manager switch races (seq_cst `xchg`/fence post-publish re-checks and bounded idle drain on `mgr` switch, plus `draws >= 180` gating in `t12_sys.c`), removes the `eui::Screen::Draw` `ReadWriteLock` bypass, adds `Pane::Draw`/`LayoutEx::draw` pointer/vtable guards (`t30_ui_draw.c`), and validates layer/vtable invariants on the `0x02a29050` job path (`t10.c`).
 
@@ -153,7 +153,7 @@ Measured directly on physical retail Wii U hardware (`sd:/acnh_wiiu.log`, 37-min
 └── docs/
     ├── ARCHITECTURE.md             # Deep dive: recompiler, 3-core SMP, NVN→GX2, memory budget
     ├── HARDWARE_BENCHMARKS.md      # Retail Wii U wave-by-wave measurements & Hardware-Twin fit
-    ├── PORTING_NOTES_ACNH.md       # ACNH-specific bugs, postmortems, HLE invariants & W.10.2-safe notes
+    ├── PORTING_NOTES_ACNH.md       # ACNH-specific bugs, postmortems, HLE invariants & W.10.2 notes
     └── TOOLS_AND_WORKFLOW.md       # Full build, shader/RomFS pipeline, Cemu E2E & SD deploy reference
 ```
 
@@ -161,7 +161,7 @@ Measured directly on physical retail Wii U hardware (`sd:/acnh_wiiu.log`, 37-min
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Static recompiler internals, Espresso 3-core SMP topology, NVN→GX2 pipeline, shader architecture, and 14-language memory layout.
 - [`docs/HARDWARE_BENCHMARKS.md`](docs/HARDWARE_BENCHMARKS.md) — Wave-by-wave physical retail Wii U telemetry, W.9 37-minute baseline breakdown, and Wii U Hardware-Twin calibration.
-- [`docs/PORTING_NOTES_ACNH.md`](docs/PORTING_NOTES_ACNH.md) — ACNH-specific engine bugs, HLE invariants, postmortems, and Wave W.10.2-safe (Option A) engineering notes.
+- [`docs/PORTING_NOTES_ACNH.md`](docs/PORTING_NOTES_ACNH.md) — ACNH-specific engine bugs, HLE invariants, postmortems, and Wave W.10.2 (Option A) engineering notes.
 - [`docs/TOOLS_AND_WORKFLOW.md`](docs/TOOLS_AND_WORKFLOW.md) — Complete build, RPL packing, shader/RomFS asset pipeline, Cemu E2E certification, and retail WUP/SD deployment workflow.
 
 ---
